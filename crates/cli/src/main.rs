@@ -1,40 +1,55 @@
-//! loom-fuzz 二进制：闭环管线串联（issue #7）。
+//! `loom-fuzz` CLI — thin orchestrator over `bridge`, `engine`, `oracle`, and `pocgen`.
 //!
-//! - `loom-fuzz run`：模式 A/B 装载 HitSet → xlayer 展开 → seed 编译
-//!   → fuzz 定向执行（每 hit 一个独立会话——CFG 目标不同）→ oracle
-//!   三值判决 → 落盘 fuzz_report.json + 每个 confirmed hit 的
-//!   poc.json。退出码恒 0（判决如实落盘，无见证只降级不过滤）；
-//!   输入/装载错误 fail-closed 退出 2 并指明缺什么。
-//! - `loom-fuzz replay <poc.json>`：用 poc 的确定性参数重建会话重跑
-//!   判决；退出码 0 = verdict 与 poc 记录一致，1 = 不一致。
+//! Subcommands:
+//! - `loom-fuzz run`: Analyze bytecode/`.lep`/manifest -> detect via LoomQL -> fuzz with
+//!   live oracle gating -> emit `report.json`, `poc-*.json`, and optional Foundry PoCs.
+//! - `loom-fuzz replay`: Re-execute `poc.json` under `DiagnosticInspector` and verify verdict parity.
+//! - `loom-fuzz exploit`: Synthesize a Foundry PoC project from `poc.json` and run `forge test`.
+//! - `loom-fuzz bench`: Measure single-core and multi-core `exec/s` throughput.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use alloy_primitives::U256;
+use alloy_primitives::{Address, Bytes, U256};
 use clap::{Parser, Subcommand};
 
-use loom_fuzz_fuzz::{DistanceTable, ExecConfig};
-use loom_fuzz_oracle::{
-    build_poc, coverage, hex_u256, replay, Budgets, FuzzReport, Guidance, Hit, HitEntry, HitReport,
-    Poc, Verdict, REPORT_FORMAT,
+use loom_fuzz_bridge::eval::word_from_address;
+use loom_fuzz_bridge::loom_evm::term::model::Term;
+use loom_fuzz_bridge::loom_evm::word::Word;
+use loom_fuzz_bridge::{
+    default_packs_dir, AnalysisBundle, ContractInput, ContractUnit, DetectOptions, FuzzAnalysis,
+    Hit, HitFilter, TargetSite, VulnFamily,
 };
-use loom_fuzz_seed::{compile, locate, HitView, Target};
-use loom_fuzz_seed::{Input as SeedInput, Tail};
-use loom_fuzz_shard::Shard;
-use loom_fuzz_xlayer::Xlayer;
+use loom_fuzz_engine::{
+    build_fast_guidance_from_cfg, callback_driver_runtime, exec_diagnostic_sequence,
+    from_bridge_hit, run_campaign, run_multi_target_campaign, BaseState, BytecodeCache,
+    Deployment, EngineConfig, EngineInput, ForkConfig, ForkDb, FuzzReport as EngineFuzzReport,
+    MultiTargetConfig, OracleDecision, RawDepGraph, TargetSpec, TxSequence, TxStep,
+    FALLBACK_SELECTOR,
+};
+use loom_fuzz_oracle::{
+    addr_hex, build_poc, build_report, bytes_hex, coverage_from_counts, hex_addr, hex_bytes,
+    hex_word, judge_with, quick_check_with, Budgets, HitEntry, HitReport, JudgeContext, Poc,
+    PocBuildOptions, PocDeployment, PocFork, ThroughputStats, Verdict,
+};
+use loom_fuzz_pocgen::{generate_exploit_with, synthesize_project, ExploitParams};
 
-use loom_fuzz_cli::{load_from_cli, load_from_shard, render_node};
-
-const CONTRACT_ADDRESS: [u8; 20] = [0x22; 20];
+use loom_fuzz_cli::convert::{
+    attach_known_codes, diagnostic_to_witness, parse_address, parse_deploy_spec,
+    parse_seed_calldata, parse_selector, parse_u256, read_code_hex_file, read_prestate_json,
+    resolve_fork_block, resolve_proxy_impl_addr, DEFAULT_CALLBACK_DRIVER_ADDR,
+    DEFAULT_CALLER_ADDR, DEFAULT_CONTRACT_ADDR,
+};
 
 #[derive(Parser)]
 #[command(
     name = "loom-fuzz",
     version,
-    about = "loom-evm 检测命中的见证闭环：种子 → 定向执行 → 族 oracle 三值判决"
+    about = "Program-analysis-guided EVM vulnerability fuzzer & Foundry PoC synthesizer"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -42,126 +57,194 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
-#[allow(clippy::large_enum_variant)] // 子命令旗面天然不均
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
-    /// 跑完整闭环：装载 → seed → fuzz → oracle → fuzz_report.json (+ poc.json)
-    Run {
-        /// .lst shard（模式 B 必需；模式 A 也要，步序 → pc 映射来源）
-        #[arg(long)]
-        shard: PathBuf,
-        /// 运行时字节码 hex 文件
-        #[arg(long)]
-        code: PathBuf,
-        /// 检测 pack（给 --loom-bin 走模式 A；可多次——
-        /// arbitrary_call.lq / approval_drain.lq 并集查询，#20）。
-        #[arg(long = "pack")]
-        pack: Vec<PathBuf>,
-        /// loom 二进制路径（模式 A）
-        #[arg(long)]
-        loom_bin: Option<PathBuf>,
-        /// prestate 槽值 JSON（hex → hex 的 map）
-        #[arg(long)]
-        prestate: Option<PathBuf>,
-        /// 确定性种子
-        #[arg(long, default_value_t = 0xC0FF_EE00_0000_0001)]
-        seed: u64,
-        /// runs 预算上限（默认 60_000——时间预算先到为准；显式小
-        /// 预算用于定向测试）
-        #[arg(long, default_value_t = 60_000)]
-        max_runs: u64,
-        /// 时间预算（秒）
-        #[arg(
-            long = "time-budget",
-            alias = "time-budget-secs",
-            default_value_t = 300
-        )]
-        time_budget_secs: u64,
-        /// 每 run 的 tx gas limit
-        #[arg(long, default_value_t = 1_000_000)]
-        gas_per_tx: u64,
-        /// 值字典补充词（0x-hex，可重复）。M0 补法：shard 无
-        /// registry/白名单事实段，注册表常量由调用方从 prestate
-        /// 语义补充（docs/architecture.md 值字典定义）。
-        #[arg(long = "dict-word")]
-        dict_word: Vec<String>,
-        /// 种子语料（完整 calldata 0x-hex，可重复）——AFL 种子语料
-        /// 同款概念：calldata 原形态直接进初始种子群体（与
-        /// --dict-word 的单槽填充互补；已知攻击/合法形态的通用
-        /// 注入点，引擎零个案）。规范化：selector + 全 32B 头词 +
-        /// 余字节尾；形态正确的语料 run 1 即到场，并经同一路径
-        /// mutate/判决。
-        #[arg(long = "seed-calldata")]
-        seed_calldata: Vec<String>,
-        /// 产物目录（fuzz_report.json / poc-*.json）
-        #[arg(long, default_value = ".")]
-        out: PathBuf,
-        /// confirmed 的 hit 顺手生成 L2 exploit 工程（pocgen）并跑
-        /// forge test（--emit-poc <dir>）；L2 无法机械组装的 hit 如实
-        /// 标注"诚实降级"并继续（不中断 run）
-        #[arg(long)]
-        emit_poc: Option<PathBuf>,
-        /// fork JSON-RPC URL（issue #73/#75：CLI 只有 fork 一条线路；
-        /// 缺省回退 env BLOCKMACHINE_RPC_URL，再缺 fail-closed 报错；
-        /// 本地 anvil 空 devnet 也是合法目标——空存储是 fork 的特例）。
-        #[arg(long)]
-        fork_url: Option<String>,
-        /// pin block（数字/"latest"——latest 先解析成具体块号，确定性
-        /// 前提）。
-        #[arg(long, default_value = "latest")]
-        fork_block: String,
-        /// fork 后部署攻击合约（可多次）：`<addr>:<runtime-hex 或
-        /// responder 或 responder-sender 或 forwarder>`（responder =
-        /// 任何 call 返回 0x01…，responder-sender = 返回 msg.sender，
-        /// ABI 右对齐；forwarder = 攻击代理入口——fallback 原样 CALL
-        /// 转发 calldata 到分析合约，机械模板零个案，#34）。多值 =
-        /// 多合约在场（合约表 = victim + 各部署）。
-        #[arg(long = "deploy")]
-        deploy: Vec<String>,
-        /// 顶层交易入口合约地址（issue #34）：须在合约表内（分析
-        /// 合约地址或某个 --deploy 地址）——caller 轮换 ATTACKER →
-        /// 入口合约 → victim 的装载形态（deputy 场景 caller 守卫
-        /// 绕过）。缺省 = 直接 call 分析合约（单步默认不变）。
-        #[arg(long)]
-        entry: Option<String>,
-        /// 调用序列长度上限（issue #35）：1 = 单步默认（与旧行为
-        /// 完全等价）；>1 时搜索在步级提案之上机械组装多步序列
-        /// （append / splice / 步内变异），状态跨步持久。
-        #[arg(long, default_value_t = 1)]
-        max_steps: u32,
-        /// 分析合约的链上真实地址：fork 态必须在真实地址上执行（否则
-        /// 合约自身状态错位）——CLI 强制。
-        #[arg(long)]
-        contract_addr: Option<String>,
-    },
-    /// L2 exploit 影响层：poc.json → Foundry 工程 + forge test（绿灯 = 终判）
-    Exploit {
-        /// confirmed 的 poc.json
-        poc: PathBuf,
-        /// 运行时字节码 hex 文件
-        #[arg(long)]
-        code: PathBuf,
-        /// 工程输出目录
-        #[arg(long)]
-        out: PathBuf,
-        /// 生成 fork 模式工程（BlockMachine：run.sh + fork profile）
-        #[arg(long)]
-        fork: bool,
-    },
-    /// 重放 poc.json：重建会话重跑判决，打印 verdict JSON
-    Replay {
-        /// poc.json 路径
-        poc: PathBuf,
-        /// 运行时字节码 hex 文件
-        #[arg(long)]
-        code: PathBuf,
-        /// prestate 槽值 JSON（覆盖 poc 内嵌 prestate）
-        #[arg(long)]
-        prestate: Option<PathBuf>,
-    },
+    /// Analyze target contract(s), fuzz detected hits with live oracle gating, emit report + PoCs.
+    Run(RunArgs),
+    /// Deterministically replay a `poc.json` witness and verify verdict parity (exit 0 = match).
+    Replay(ReplayArgs),
+    /// Synthesize a self-contained Foundry PoC project from a confirmed `poc.json`.
+    Exploit(ExploitArgs),
+    /// Benchmark single-core and multi-core EVM execution throughput (`exec/s`).
+    Bench(BenchArgs),
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    /// Runtime bytecode hex file (single contract, or proxy when paired with `--impl`).
+    #[arg(long)]
+    code: Option<PathBuf>,
+    /// Pre-compiled `loom-evm` v0.20 `.lep` shard file(s).
+    #[arg(long = "shard")]
+    shard: Vec<PathBuf>,
+    /// Optional implementation / facet / route file (`.lep` or runtime hex) paired with proxy.
+    #[arg(long = "impl")]
+    impl_file: Option<PathBuf>,
+    /// Explicit on-chain address for `--impl` (in `--fork` mode, auto-reads EIP-1967 proxy slot if omitted).
+    #[arg(long = "impl-addr")]
+    impl_addr: Option<String>,
+    /// Multi-contract `loom-evm` `DeploymentManifest` JSON file.
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+
+    /// Vulnerability family to detect (repeatable; e.g. arbitrary_call, access_control, reentrancy, unchecked_call, all).
+    #[arg(long = "family")]
+    family: Vec<String>,
+    /// Run all 23 built-in LoomQL detection packs.
+    #[arg(long)]
+    all_families: bool,
+    /// Custom `.lq` pack file(s) to evaluate.
+    #[arg(long = "pack")]
+    pack: Vec<PathBuf>,
+    /// Filter hits to specific 4-byte selector(s) (`0x12345678`, repeatable).
+    #[arg(long = "selector")]
+    selector: Vec<String>,
+    /// Override path to `loom-evm/packs/detect/`.
+    #[arg(long)]
+    packs_dir: Option<PathBuf>,
+
+    /// Victim storage/execution address (`0x...`, defaults to `0x22..22` in offline mode).
+    #[arg(long)]
+    contract_addr: Option<String>,
+    /// Prestate storage overrides JSON file (`{ "0xslot": "0xval" }`).
+    #[arg(long)]
+    prestate: Option<PathBuf>,
+    /// Deploy auxiliary contract (`<addr>:<responder|responder-sender|forwarder|hex-or-file>`, repeatable).
+    #[arg(long = "deploy")]
+    deploy: Vec<String>,
+    /// Optional top-level transaction entry contract (must be victim or a `--deploy` address).
+    #[arg(long)]
+    entry: Option<String>,
+    /// Extra 256-bit constant/address word(s) injected into the static dictionary (`0x...`, repeatable).
+    #[arg(long = "dict-word")]
+    dict_word: Vec<String>,
+    /// Seed calldata corpus entry (`<0x-hex>[@<wei>]`, repeatable).
+    #[arg(long = "seed-calldata")]
+    seed_calldata: Vec<String>,
+
+    /// Enable fork mode using `BLOCKMACHINE_RPC_URL` / `BLOCKMACHINE_API_KEY` from environment.
+    #[arg(long)]
+    fork: bool,
+    /// Explicit JSON-RPC URL for fork mode.
+    #[arg(long)]
+    fork_url: Option<String>,
+    /// Fork block number (decimal, hex, or `"latest"`).
+    #[arg(long, default_value = "latest")]
+    fork_block: String,
+    /// Explicit Bearer API key for fork RPC (overrides `BLOCKMACHINE_API_KEY`).
+    #[arg(long)]
+    fork_api_key: Option<String>,
+    /// Optional persistent on-disk fork RPC cache directory.
+    #[arg(long)]
+    fork_cache_dir: Option<PathBuf>,
+
+    /// Maximum fuzzing runs per hit.
+    #[arg(long, default_value_t = 20_000)]
+    max_runs: u64,
+    /// Per-hit time budget in seconds (used for single-target runs or auto total budget).
+    #[arg(long = "time-budget", alias = "time-budget-secs", default_value_t = 60)]
+    time_budget_secs: u64,
+    /// Shared wall-clock time budget in seconds across all hits via interleaved UCB1 bandit scheduling (`0` = `time_budget * hits`).
+    #[arg(long = "total-time-budget", default_value_t = 0)]
+    total_time_budget_secs: u64,
+    /// Per-slice execution quantum in milliseconds for multi-target UCB1 bandit scheduling.
+    #[arg(long = "slice-ms", default_value_t = 500)]
+    slice_ms: u64,
+    /// Gas limit per transaction step.
+    #[arg(long, default_value_t = 10_000_000)]
+    gas_per_tx: u64,
+    /// Maximum transaction sequence length (`1` = single-tx, `>1` = stateful CoW multi-tx).
+    #[arg(long, default_value_t = 1)]
+    max_steps: usize,
+    /// Parallel worker threads (`1` = strictly deterministic).
+    #[arg(long, default_value_t = 1)]
+    jobs: usize,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Emit Foundry PoC projects for confirmed hits into `<dir>` and run `forge test`.
+    #[arg(long)]
+    emit_poc: Option<PathBuf>,
+    /// Output directory for `report.json` and `poc-*.json`.
+    #[arg(long, default_value = ".")]
+    out: PathBuf,
+    /// Maximum number of feasible hits to fuzz (0 = unlimited).
+    #[arg(long, default_value_t = 0)]
+    max_hits: usize,
+}
+
+#[derive(clap::Args)]
+struct ReplayArgs {
+    /// Path to `poc.json` (`loom-fuzz-poc@2`).
+    poc: PathBuf,
+    /// Runtime bytecode hex file (optional if `--shard` or `--manifest` is provided).
+    #[arg(long)]
+    code: Option<PathBuf>,
+    /// `.lep` shard file (optional; embeds bytecode + `ep::Graph` for guard verification).
+    #[arg(long)]
+    shard: Option<PathBuf>,
+    /// Multi-contract `deployment.json` manifest (selects exact `poc.hit_meta.contract` shard).
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+    /// Optional prestate JSON overriding the prestate embedded in `poc.json`.
+    #[arg(long)]
+    prestate: Option<PathBuf>,
+    /// Override fork RPC URL.
+    #[arg(long)]
+    fork_url: Option<String>,
+    /// Override fork block number.
+    #[arg(long)]
+    fork_block: Option<u64>,
+    /// Explicit Bearer API key for fork RPC.
+    #[arg(long)]
+    fork_api_key: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct ExploitArgs {
+    /// Confirmed `poc.json` (`loom-fuzz-poc@2`).
+    poc: PathBuf,
+    /// Runtime bytecode hex file (optional if `--shard` or `--manifest` is provided).
+    #[arg(long)]
+    code: Option<PathBuf>,
+    /// `.lep` shard file (alternative to `--code`).
+    #[arg(long)]
+    shard: Option<PathBuf>,
+    /// Multi-contract `deployment.json` manifest (selects exact `poc.hit_meta.contract` shard).
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+    /// Output directory for the generated Foundry project.
+    #[arg(long)]
+    out: PathBuf,
+    /// Emit fork-direct project (`ProfitTest` + `run.sh`).
+    #[arg(long)]
+    fork: bool,
+    /// Synthesize project files without invoking `forge test`.
+    #[arg(long)]
+    no_forge: bool,
+}
+
+#[derive(clap::Args)]
+struct BenchArgs {
+    /// Runtime bytecode hex file.
+    #[arg(long)]
+    code: Option<PathBuf>,
+    /// `.lep` shard file (alternative to `--code`).
+    #[arg(long)]
+    shard: Option<PathBuf>,
+    /// Number of runs per worker configuration.
+    #[arg(long, default_value_t = 50_000)]
+    runs: u64,
+    /// Comma-separated thread counts to benchmark (e.g. `1,4`).
+    #[arg(long, default_value = "1,4")]
+    jobs: String,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
 }
 
 fn main() -> ExitCode {
-    match run() {
+    match dispatch() {
         Ok(code) => code,
         Err(e) => {
             eprintln!("loom-fuzz: {e}");
@@ -170,897 +253,1246 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<ExitCode, String> {
+fn dispatch() -> Result<ExitCode, String> {
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Run {
-            shard,
-            code,
-            pack,
-            loom_bin,
-            prestate,
-            seed,
-            max_runs,
-            time_budget_secs,
-            gas_per_tx,
-            dict_word,
-            seed_calldata,
-            out,
-            emit_poc,
-            fork_url,
-            fork_block,
-            deploy,
-            entry,
-            max_steps,
-            contract_addr,
-        } => cmd_run(
-            &shard,
-            &code,
-            &pack,
-            loom_bin.as_deref(),
-            prestate.as_deref(),
-            seed,
-            max_runs,
-            time_budget_secs,
-            gas_per_tx,
-            &dict_word,
-            &seed_calldata,
-            &out,
-            emit_poc.as_deref(),
-            fork_url.as_deref(),
-            &fork_block,
-            &deploy,
-            entry.as_deref(),
-            max_steps,
-            contract_addr.as_deref(),
-        ),
-        Cmd::Exploit {
-            poc,
-            code,
-            out,
-            fork,
-        } => cmd_exploit(&poc, &code, &out, fork),
-        Cmd::Replay {
-            poc,
-            code,
-            prestate,
-        } => cmd_replay(&poc, &code, prestate.as_deref()),
+        Cmd::Run(args) => cmd_run(args),
+        Cmd::Replay(args) => cmd_replay(args),
+        Cmd::Exploit(args) => cmd_exploit(args),
+        Cmd::Bench(args) => cmd_bench(args),
     }
 }
 
-/// prestate JSON（hex → hex 的 map）读取解析（fail-closed）。
-fn read_prestate(path: Option<&Path>) -> Result<BTreeMap<U256, U256>, String> {
-    let Some(path) = path else {
-        return Ok(BTreeMap::new());
-    };
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("无法读取 prestate {}: {e}", path.display()))?;
-    let raw: BTreeMap<String, String> = serde_json::from_str(&text)
-        .map_err(|e| format!("prestate {} 不是 JSON map: {e}", path.display()))?;
-    raw.into_iter()
-        .map(|(k, v)| Ok((hex_u256(&k)?, hex_u256(&v)?)))
-        .collect()
+fn is_lep_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lep"))
 }
 
-#[allow(clippy::too_many_arguments)] // 管线参数即 CLI 旗面，成组传递无益
-fn cmd_run(
-    shard_path: &Path,
-    code_path: &Path,
-    packs: &[PathBuf],
-    loom_bin: Option<&Path>,
-    prestate_path: Option<&Path>,
-    seed: u64,
-    max_runs: u64,
-    time_budget_secs: u64,
-    gas_per_tx: u64,
-    dict_words: &[String],
-    seed_calldatas: &[String],
-    out_dir: &Path,
-    emit_poc: Option<&Path>,
-    fork_url: Option<&str>,
-    fork_block: &str,
-    deploy_flags: &[String],
-    entry_flag: Option<&str>,
-    max_steps: u32,
-    contract_addr: Option<&str>,
-) -> Result<ExitCode, String> {
-    // 装载（模式 A 需 pack+loom-bin 成对；只给一个 = fail-closed）。
-    let hitset = match (packs.is_empty(), loom_bin) {
-        (false, Some(bin)) => {
-            let pack_refs: Vec<&Path> = packs.iter().map(PathBuf::as_path).collect();
-            load_from_cli(bin, &pack_refs, shard_path, code_path)
-                .map_err(|e| format!("模式 A 装载失败: {e}"))?
-        }
-        (true, None) => {
-            load_from_shard(shard_path, code_path).map_err(|e| format!("模式 B 装载失败: {e}"))?
-        }
-        (false, None) => return Err("给了 --pack 缺 --loom-bin（模式 A 需要成对）".to_string()),
-        (true, Some(_)) => return Err("给了 --loom-bin 缺 --pack（模式 A 需要成对）".to_string()),
+fn load_contract_input(path: &Path, addr: [u8; 20], role: &str) -> ContractInput {
+    let input = if is_lep_path(path) {
+        ContractInput::from_lep_path(path)
+    } else {
+        ContractInput::from_runtime_hex_path(path)
     };
-    let prestate = read_prestate(prestate_path)?;
-    // on-demand fork：pin block（latest → eth_blockNumber 具体块号）+
-    // 执行地址归位（fork 态强制 --contract-addr，否则合约自身状态
-    // 错位——fail-closed）。
-    let key = std::env::var("BLOCKMACHINE_API_KEY").unwrap_or_default();
-    // fork 唯一线路（issue #73/#75）：CLI 不存在 genesis 分支——
-    // 空存储是 fork 的特例（本地 anvil 空 devnet 即"genesis"），
-    // 引擎层不再为产品维护第二条执行线。--fork-url 缺省回退 env
-    // BLOCKMACHINE_RPC_URL，再缺 fail-closed。
-    let url = fork_url
-        .map(str::to_string)
-        .or_else(|| std::env::var("BLOCKMACHINE_RPC_URL").ok())
-        .ok_or_else(|| {
-            "CLI 只有 fork 一条线路（issue #75）：请给 --fork-url 或设 env BLOCKMACHINE_RPC_URL（本地 anvil 空 devnet 也是合法目标）"
-                .to_string()
-        })?;
-    let block_number = loom_fuzz_fuzz::pin_block(&url, &key, fork_block)?;
-    let fork = Some(loom_fuzz_fuzz::ForkConfig {
-        rpc_url: url,
-        block_number,
-    });
-    if fork.is_some() && contract_addr.is_none() {
-        return Err(
-            "fork 态必须 --contract-addr <真实地址>（执行地址归位，否则合约自身状态错位）"
-                .to_string(),
-        );
+    input.with_address(addr).with_role(role)
+}
+
+fn load_run_bundle(
+    args: &RunArgs,
+    contract_addr: [u8; 20],
+    impl_addr_override: Option<[u8; 20]>,
+) -> Result<AnalysisBundle, String> {
+    if let Some(manifest) = &args.manifest {
+        return AnalysisBundle::from_manifest_file(manifest)
+            .map_err(|e| format!("failed to load manifest {}: {e}", manifest.display()));
     }
-    let exec_address: [u8; 20] = match contract_addr {
-        Some(a) => {
-            let b = loom_fuzz_oracle::hex_bytes(a)?;
-            if b.len() != 20 {
-                return Err(format!("--contract-addr 非 20 字节: {a:?}"));
-            }
-            let mut addr = [0u8; 20];
-            addr.copy_from_slice(&b);
-            addr
-        }
-        None => CONTRACT_ADDRESS,
-    };
-    // fork 后部署：`<addr>:<runtime-hex|responder|responder-sender|
-    // forwarder>`。多值 = 合约表多成员（#34）；forwarder = 机械攻击
-    // 代理入口（fallback 原样 CALL 转发 calldata 到分析合约，victim
-    // 帧 msg.sender = 代理合约）。
-    let mut deployments: Vec<loom_fuzz_fuzz::Deployment> = Vec::new();
-    for d in deploy_flags {
-        let (addr, spec) = d.split_once(':').ok_or_else(|| {
-            format!("--deploy 形态应为 <addr>:<runtime-hex|responder|responder-sender|forwarder>: {d:?}")
-        })?;
-        let address_bytes = loom_fuzz_oracle::hex_bytes(addr)?;
-        if address_bytes.len() != 20 {
-            return Err(format!("--deploy 地址非 20 字节: {addr:?}"));
-        }
-        let mut address = [0u8; 20];
-        address.copy_from_slice(&address_bytes);
-        let runtime = match spec {
-            "responder" => loom_fuzz_fuzz::responder_runtime({
-                let mut w = [0u8; 32];
-                w[31] = 1;
-                w
-            }),
-            "responder-sender" => loom_fuzz_fuzz::responder_runtime_sender(),
-            "forwarder" => loom_fuzz_fuzz::forwarder_runtime(exec_address),
-            hex => loom_fuzz_oracle::hex_bytes(hex)?,
+
+    let mut inputs: Vec<ContractInput> = Vec::new();
+    let mut links: Vec<(u32, u32)> = Vec::new();
+
+    if let Some(code_path) = &args.code {
+        let role = if args.impl_file.is_some() {
+            "proxy"
+        } else {
+            "victim"
         };
-        deployments.push(loom_fuzz_fuzz::Deployment { address, runtime });
+        inputs.push(load_contract_input(code_path, contract_addr, role));
     }
-    // 入口合约（issue #34）：须在合约表内——victim 或某个部署地址，
-    // 否则 fail-closed（不硬猜目标）。缺省 None = 直接 call victim。
-    let entry: Option<[u8; 20]> = match entry_flag {
-        Some(a) => {
-            let b = loom_fuzz_oracle::hex_bytes(a)?;
-            if b.len() != 20 {
-                return Err(format!("--entry 非 20 字节地址: {a:?}"));
-            }
-            let mut addr = [0u8; 20];
-            addr.copy_from_slice(&b);
-            if addr != exec_address && !deployments.iter().any(|d| d.address == addr) {
-                return Err(format!(
-                    "--entry 地址 {a} 不在合约表内（须 = --contract-addr 或某个 --deploy 地址）"
-                ));
-            }
-            Some(addr)
-        }
-        None => None,
-    };
-    let dict_extra: Vec<U256> = dict_words
-        .iter()
-        .map(|w| hex_u256(w))
-        .collect::<Result<_, _>>()?;
 
-    // shard/xlayer（seed 编译与 locate 用；装载已各自做过一次，
-    // 此处为管线步重建——纯文件解析，确定性）。
-    let shard_bytes = std::fs::read(shard_path).map_err(|e| format!("无法读取 shard: {e}"))?;
-    let shard = Shard::from_bytes(&shard_bytes).map_err(|e| format!("shard 解析失败: {e}"))?;
-    let view = Xlayer::new(&shard);
-
-    // 多合约函数表种子基座（issue #57）：shard 函数表每函数的守卫
-    // 流渲染 → derive_headwidth → head_words_cap（无守卫函数走
-    // cap(None)=4 有依据默认，见 headwidth.rs）→ ABI 基座 Input；
-    // 合约表成员（victim + --deploy）笛卡尔进步级池——非 victim
-    // 函数从零起步即有步素材（对标 Echidna/Foundry invariant 跨
-    // 合约调用序列；制导仍来自 loom 事实）。
-    let func_table: Vec<u32> = {
-        let mut seen = std::collections::BTreeSet::new();
-        shard
-            .functions()
-            .iter()
-            .filter_map(|f| f.selector)
-            .filter(|s| seen.insert(*s))
-            .collect()
-    };
-    let pool_seeds: Vec<loom_fuzz_fuzz::Step> = {
-        let mut frng = loom_fuzz_fuzz::Rng::new(seed ^ 0x570D_57F0_0D5E_ED00);
-        let dict = loom_fuzz_seed::ValueDictionary {
-            words: dict_extra.clone(),
+    for (i, sp) in args.shard.iter().enumerate() {
+        let addr = if inputs.is_empty() && i == 0 {
+            contract_addr
+        } else {
+            let mut a = [0u8; 20];
+            a[19] = (i + 1) as u8;
+            a
         };
-        let mut members: Vec<[u8; 20]> = vec![exec_address];
-        members.extend(deployments.iter().map(|d| d.address));
-        let mut out = Vec::new();
-        for member in members {
-            for (f_idx, f) in shard.functions().iter().enumerate() {
-                let Some(sel) = f.selector else { continue };
-                let head_words = view
-                    .expand(f_idx)
-                    .map(|entries| {
-                        let guards: Vec<(String, bool)> = entries
-                            .iter()
-                            .filter_map(|e| match e {
-                                loom_fuzz_xlayer::XEntry::Guard { cond, polarity, .. } => {
-                                    Some((render_node(&view, *cond), *polarity))
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                        loom_fuzz_seed::head_words_cap(
-                            loom_fuzz_seed::derive_headwidth(&guards).calldata_min_bytes,
-                        )
-                    })
-                    .unwrap_or(4);
-                let input = loom_fuzz_fuzz::random_input(&mut frng, sel, head_words, Some(&dict));
-                out.push(loom_fuzz_fuzz::Step {
-                    target: member,
-                    input,
-                });
-            }
-        }
-        out
-    };
-
-    // 补充字典词进每个 hit 的编译字典（registry 常量补法）。
-    let mut reports: Vec<HitReport> = Vec::new();
-    let mut hit_entries: Vec<HitEntry> = Vec::new();
-    let mut assumptions: Vec<String> = Vec::new();
-    let mut corpus_total = 0usize;
-    let mut guided_runs_total = 0u64;
-    let mut baseline: Option<u64> = None;
-    let mut baseline_seen = false;
-
-    for hit in &hitset.hits {
-        let hit_view = CliHitView(hit);
-        // fail-soft（issue #69）：单 hit 定位失败（shard 有 selector
-        // 未恢复函数，0xffffffff 哨兵命中是常态）不中止整个 run——
-        // 该 hit 如实报 unreachable（reason 写明），循环继续，报告
-        // 照常写出。
-        let func = match locate(&shard, &view, &hit_view) {
-            Some(f) => f,
-            None => {
-                reports.push(HitReport {
-                    verdict: Verdict::Unreachable,
-                    hit: hit.clone(),
-                    witness: None,
-                    reason: "函数定位失败（shard 无该 selector 展开流），跳过搜索".to_string(),
-                });
-                continue;
-            }
-        };
-        let target = Target {
-            hit: &hit_view,
-            func,
-        };
-        let mut seed_out = compile(&shard, &view, &hitset.code, &target);
-        for w in &dict_extra {
-            if !seed_out.dict.words.contains(w) {
-                seed_out.dict.words.push(*w);
-            }
-        }
-        for a in &seed_out.assumptions {
-            if !assumptions.contains(a) {
-                assumptions.push(a.clone());
-            }
-        }
-
-        // 头宽事实推导（issue #48）：msg.data.length 下界守卫推出
-        // calldata 最小字节数 → 基座/字典变体的头词枚举上限由事实
-        // 定（anyswap ≥4+0x120 → 9 词），不再盲扫 1..=12；动态头
-        // 证据（界依赖 calldata 词的守卫）送执行器作 abifix 零槽
-        // 合成的启用依据。
-        // 守卫存储依赖闭包（issue #54）：守卫槽 → 写者函数集；
-        // 执行器给写守卫槽的步 fitness 信用（setup 步制导）。
-        let guard_slots = {
-            let guards: Vec<(String, bool)> = hit
-                .dominating_guards
-                .iter()
-                .map(|g| (g.cond.clone(), g.polarity))
-                .collect();
-            loom_fuzz_seed::parse_guard_slots(&guards)
-        };
-        let guard_writers = writer_closure(&shard, &guard_slots);
-        if !guard_writers.is_empty() {
-            assumptions.push(format!(
-                "守卫存储闭包：槽 {:?} 的写者函数 {guard_writers:#x?}（issue #54 辅助靶子）",
-                guard_slots
-            ));
-        }
-
-        let head_facts = {
-            let guards: Vec<(String, bool)> = hit
-                .dominating_guards
-                .iter()
-                .map(|g| (g.cond.clone(), g.polarity))
-                .collect();
-            loom_fuzz_seed::derive_headwidth(&guards)
-        };
-        let head_cap = loom_fuzz_seed::head_words_cap(head_facts.calldata_min_bytes);
-
-        let cfg = ExecConfig {
-            code: hitset.code.clone(),
-            address: exec_address,
-            prestate: prestate.clone(),
-            seed_rng: seed,
-            max_runs,
-            time_budget: Duration::from_secs(time_budget_secs),
-            gas_per_tx,
-            run_baseline: !baseline_seen,
-            fork: fork.clone(),
-            deployments: deployments.clone(),
-            entry,
-            max_steps,
-            dynamic_head_evidence: head_facts.dynamic_head_evidence,
-            guard_slots: guard_slots
-                .iter()
-                .filter_map(|s| match s {
-                    loom_fuzz_seed::GuardSlot::Const(c) => Some(*c),
-                    _ => None,
-                })
-                .collect(),
-            guard_writers: guard_writers.clone(),
-            func_table: func_table.clone(),
-            pool_seeds: pool_seeds.clone(),
-            // revert 归因上下文：支配 guard（装载端已渲染 cond）。
-            guard_context: hit
-                .dominating_guards
-                .iter()
-                .map(|g| loom_fuzz_fuzz::GuardContext {
-                    pc: g.pc,
-                    cond: g.cond.clone(),
-                })
-                .collect(),
-        };
-        // ABI 形态基座种子：seed 编译器 M0 不产动态尾（其 assumption
-        // 如实记录），管线泛型补 n = 1..=头宽上限（事实推导，issue
-        // #48）个零参槽 + 指针尾（末槽 = 头宽）+ 定长动态尾的基座——
-        // 动态参数的指针槽正确性由此进搜索空间（docs/architecture.md
-        // 职责边界），非 fixture 特设。
-        let mut seeds = seed_out.inputs.clone();
-        seeds.extend(abi_base_seeds(hit.selector, head_cap));
-        // dict-word 常量同时作"首槽候选种子"进场：registry 常量的
-        // 文档化用途（shard 无此事实段，调用方补充）——(address,
-        // bytes) 形参基座（首槽 = 常量、二槽 = 0x40 指针 + 定长尾），
-        // 由执行验证而非假设。全量字典词不这样做（组合爆炸），仅
-        // 调用方显式补充的少数常量。
-        for w in &dict_extra {
-            seeds.push(registry_candidate_seed(hit.selector, *w));
-            seeds.extend(dict_slot_variants(hit.selector, *w, head_cap));
-            // 基座变体：常量落槽在 **ABI 形态基座**上（带指针尾）——
-            // 动态形参函数（vvisr deposit 的 bytes 形参）裸头变体
-            // 死在解码器，组合（常量×基座尾）只能等进化碰运气。
-            for base in abi_base_seeds(hit.selector, head_cap) {
-                for k in 0..base.head.len() {
-                    let mut variant = base.clone();
-                    variant.head[k] = w.to_be_bytes::<32>();
-                    seeds.push(variant);
-                }
-            }
-        }
-        // 全槽字典基座（issue #25）：**全字典词** × 槽位变体——
-        // 与 --dict-word 的保留通道同机制，覆盖字典里的运行时/静态
-        // 词（token 地址、阈值常量等）。规模上限 64：超了按字典序
-        // 截断并记 assumption（落 fuzz_report）。
-        let (base, note) =
-            full_dict_base(seeds.len(), hit.selector, &seed_out.dict.words, head_cap);
-        seeds.extend(base);
-        if let Some(note) = note {
-            if !seed_out.assumptions.contains(&note) {
-                seed_out.assumptions.push(note);
-            }
-        }
-        // 种子语料（issue #41，--seed-calldata）：完整 calldata 原形态
-        // 直接进种子群体——规范化（selector + 全 32B 头词 + 余字节
-        // 尾）后与编译/字典种子同一路径进场（mutate/判决无特判）。
-        // 与 --dict-word 的分工：字典词填单槽（形态靠搜索拼），语料
-        // 给完整形态（已知攻击/合法笔的通用注入点）。
-        for (i, sc) in seed_calldatas.iter().enumerate() {
-            let (hex, value) =
-                parse_seed_calldata(sc).map_err(|e| format!("--seed-calldata[{i}] {e}"))?;
-            let input = seed_calldata_input_with_value(hex, value)
-                .map_err(|e| format!("--seed-calldata[{i}] {e}"))?;
-            seeds.push(input);
-        }
-        // 搜索（issue #25/#29）：DictionaryProposer 为唯一路线——字典
-        // 基座 + 多槽协同变异，反馈窗（corpus 精英 + revert 归因）驱动
-        // 进化；判决独立，replay 不经搜索层。种子包成单步调用序列
-        // （issue #35：step.target = 入口合约或 victim——entry 的生效
-        // 形态；max_steps > 1 时进化环的组装算子在步级提案之上机械
-        // 扩展多步序列）。
-        let seed_target = entry.unwrap_or(exec_address);
-        let seeds: Vec<loom_fuzz_fuzz::TxSequence> = seeds
-            .iter()
-            .map(|s| loom_fuzz_fuzz::TxSequence::single(seed_target, s.clone()))
-            .collect();
-        let session = loom_fuzz_fuzz::run_targeted(&cfg, &target, &seeds, &seed_out.dict);
-        let calldatas: Vec<Vec<u8>> = session
-            .best_steps
-            .as_ref()
-            .ok_or("会话无 best_steps（契约外：一 run 未执行）")?
-            .steps
-            .iter()
-            .map(|s| loom_fuzz_oracle::calldata_of(&s.input))
-            .collect();
-        let report = loom_fuzz_oracle::judge_with(
-            hit,
-            &session,
-            &calldatas,
-            &loom_fuzz_oracle::JudgeInput {
-                view: Some(&view),
-                expected_evidence: None,
-            },
-        );
-        corpus_total += session.corpus_size;
-        guided_runs_total += session.best_runs;
-        if cfg.run_baseline {
-            baseline = session.baseline_runs_to_reach;
-            baseline_seen = true;
-        }
-        {
-            let mut entry = HitEntry::from_report(&report);
-            entry.best_runs = session.best_runs;
-            hit_entries.push(entry);
-        }
-
-        // confirmed → poc.json 落盘。
-        if report.verdict == Verdict::Confirmed {
-            let filename = format!("poc-{}-{}.json", hit.selector, report.hit.step);
-            let poc = build_poc(&report, &cfg, seed, max_runs, time_budget_secs, &filename)
-                .map_err(|e| format!("构造 poc 失败: {e}"))?;
-            let json =
-                serde_json::to_vec_pretty(&poc).map_err(|e| format!("序列化 poc 失败: {e}"))?;
-            std::fs::create_dir_all(out_dir)
-                .map_err(|e| format!("无法创建输出目录 {}: {e}", out_dir.display()))?;
-            std::fs::write(out_dir.join(&filename), json)
-                .map_err(|e| format!("写 poc 失败: {e}"))?;
-            println!(
-                "confirmed: {} ({} runs) → {filename}",
-                hit.selector, session.best_runs
-            );
-            if let Some(dir) = emit_poc {
-                let code_text = std::fs::read_to_string(code_path)
-                    .map_err(|e| format!("无法读取 code: {e}"))?;
-                let exploit_dir = dir.join(format!("exploit-{}-{}", hit.selector, hit.step));
-                // L2 诚实降级（issue #28）：头形可解析但无通用价值影响
-                // 组装路径的命中（如 anySwapOut 伪动态头）如实标注并继续
-                // ——L1 confirmed 与 poc 落盘不受影响，与 run 的"退出码
-                // 恒 0、降级不过滤"语义一致。
-                match loom_fuzz_pocgen::generate_exploit(
-                    &poc,
-                    code_text.trim(),
-                    &exploit_dir,
-                    false,
-                ) {
-                    Ok((path, summary)) => {
-                        println!("forge test 绿灯: {}", path.display());
-                        println!("{summary}");
-                    }
-                    Err(e) => println!("L2 诚实降级: {e}"),
-                }
+        let role = if inputs.is_empty() && i == 0 {
+            if args.impl_file.is_some() {
+                "proxy"
+            } else {
+                "victim"
             }
         } else {
-            println!("{}: {} — {}", hit.selector, report.verdict, report.reason);
-        }
-        reports.push(report);
+            "aux"
+        };
+        inputs.push(load_contract_input(sp, addr, role));
     }
 
-    // fuzz_report.json（hits 为空也照落——如实空报告）。
-    let table = DistanceTable::new(&hitset.code, &[]);
-    let report = FuzzReport {
-        format: REPORT_FORMAT.to_string(),
-        seed,
-        budgets: Budgets {
-            max_runs,
-            time_budget_secs,
-            gas_per_tx,
-        },
-        hits: hit_entries,
-        coverage: coverage(&reports, table.executable_pc_count()),
-        corpus: corpus_total,
-        assumptions,
-        guidance: Guidance {
-            guided_best_runs_total: guided_runs_total,
-            baseline_runs_to_reach: baseline,
-        },
-    };
-    std::fs::create_dir_all(out_dir)
-        .map_err(|e| format!("无法创建输出目录 {}: {e}", out_dir.display()))?;
-    let json =
-        serde_json::to_vec_pretty(&report).map_err(|e| format!("序列化 fuzz_report 失败: {e}"))?;
-    std::fs::write(out_dir.join("fuzz_report.json"), &json)
-        .map_err(|e| format!("写 fuzz_report 失败: {e}"))?;
-    println!(
-        "fuzz_report.json: {} hits, coverage {}%",
-        report.hits.len(),
-        report.coverage.percent
-    );
-    Ok(ExitCode::SUCCESS)
+    if let Some(impl_path) = &args.impl_file {
+        let impl_idx = inputs.len() as u32;
+        let impl_addr = impl_addr_override.unwrap_or_else(|| {
+            let mut a = [0u8; 20];
+            a[0] = 0x11;
+            a[19] = 0x11;
+            a
+        });
+        inputs.push(load_contract_input(impl_path, impl_addr, "implementation"));
+        if impl_idx > 0 {
+            links.push((0, impl_idx));
+        }
+    }
+
+    if inputs.is_empty() {
+        return Err(
+            "no target specified: pass --code <bytecode.hex>, --shard <file.lep>, or --manifest <file.json>"
+                .into(),
+        );
+    }
+
+    AnalysisBundle::load(inputs, links).map_err(|e| format!("failed to analyze contract bundle: {e}"))
 }
 
-/// 补充常量的槽位扫描变体：n ∈ 1..=12 词头、第 k 槽 = 常量、其余
-/// 零、无尾——"哪个槽该填哪个常量"由执行验证（不假设 ABI 形参
-/// 位置；如 anyswap 的 code-size 守卫要求某槽 = 带码地址）。
-/// 种子的字典序键（去重/截断用；与 seed crate 的 sort_key 同形）。
-fn seed_sort_key(s: &SeedInput) -> Vec<u8> {
-    let mut key = Vec::with_capacity(4 + 20 + 32 + s.head.len() * 32 + 8);
-    key.extend_from_slice(&s.selector.to_be_bytes());
-    key.extend_from_slice(&s.caller);
-    key.extend_from_slice(&s.value.to_be_bytes::<32>());
-    for word in &s.head {
-        key.extend_from_slice(word);
-    }
-    match &s.tail {
-        Tail::Empty => key.push(0),
-        Tail::Bytes(b) => {
-            key.push(1);
-            key.extend_from_slice(&(b.len() as u64).to_be_bytes());
-            key.extend_from_slice(b);
-        }
-        Tail::Free => key.push(2),
-    }
-    key
-}
-
-/// `max_n` = 头词枚举上限（issue #48：由 msg.data.length 守卫事实
-/// 推导的 head_words_cap；保底 4）。
-fn dict_slot_variants(selector: u32, word: U256, max_n: usize) -> Vec<SeedInput> {
-    let mut out = Vec::new();
-    for n in 1..=max_n {
-        for k in 0..n {
-            let mut head = vec![[0u8; 32]; n];
-            head[k] = word.to_be_bytes::<32>();
-            out.push(SeedInput {
-                selector,
-                caller: [0x33; 20],
-                value: U256::ZERO,
-                head,
-                tail: Tail::Empty,
-            });
+/// Merges dynamically synthesized deployments (e.g. concolic return-value stubs) over base
+/// deployments, overriding any initial passive stub at the same address.
+fn merge_deployments(base: &[Deployment], synthesized: &[Deployment]) -> Vec<Deployment> {
+    let mut out: Vec<Deployment> = base.to_vec();
+    for syn in synthesized {
+        if let Some(existing) = out.iter_mut().find(|d| d.address == syn.address) {
+            existing.runtime = syn.runtime.clone();
+            if !syn.balance.is_zero() {
+                existing.balance = syn.balance;
+            }
+        } else {
+            out.push(syn.clone());
         }
     }
     out
 }
 
-/// registry 常量候选种子（见调用点注释）：(address, bytes) 形参
-/// ABI 基座，首槽 = 常量。
-fn registry_candidate_seed(selector: u32, word: U256) -> SeedInput {
-    let mut pointer = [0u8; 32];
-    pointer[31] = 0x40;
-    SeedInput {
-        selector,
-        caller: [0x33; 20],
-        value: U256::ZERO,
-        head: vec![word.to_be_bytes::<32>(), pointer],
-        tail: abi_tail(),
+/// Returns `true` for internal helper hits (`selector.is_none()`) that cannot be invoked directly
+/// as an external entrypoint (e.g. `helper@0x...` or non-selector hits on contracts without fallback).
+fn is_uncallable_helper(hit: &Hit, unit: &ContractUnit) -> bool {
+    if hit.selector.is_some() {
+        return false;
     }
+    if hit.func_display.starts_with("helper@") {
+        return true;
+    }
+    let has_fallback = unit.program.entries().keys().any(|k| {
+        k.eq_ignore_ascii_case("fallback") || k.eq_ignore_ascii_case("receive")
+    });
+    !has_fallback
 }
 
-/// --seed-calldata 规范化（issue #41）：完整 calldata → 种子 Input
-/// （selector 4B + 全 32B 头词 + 余字节尾；caller 取管线缺省形——
-/// 与编译/字典种子同基座；value 经 `@<wei>` 后缀携带，见
-/// [`parse_seed_calldata`]）。fail-closed：非法 hex / 不足 4 字节。
-fn seed_calldata_input_with_value(sc: &str, value: U256) -> Result<SeedInput, String> {
-    let bytes = loom_fuzz_oracle::hex_bytes(sc).map_err(|e| format!("非合法 hex: {e}"))?;
-    if bytes.len() < 4 {
-        return Err("不足 4 字节 selector".to_string());
+fn parse_families(args: &RunArgs) -> Result<Vec<VulnFamily>, String> {
+    if args.all_families || args.family.iter().any(|f| f.eq_ignore_ascii_case("all")) {
+        return Ok(VulnFamily::all());
     }
-    loom_fuzz_oracle::input_from_calldata([0x33; 20], value, &bytes)
-        .map_err(|e| format!("规范化失败: {e}"))
-}
-
-/// 写者闭包（issue #54）：消费 shard may-summary 的 writes_s
-/// （(func, slot 表达式)——loom 预筛事实段；展开流 entries 只有
-/// input_read 效果，写事实在 SUMM 段），槽表达式树含守卫基槽
-/// （mapping 的 BASE 或常量槽值）的函数 selector 集——写守卫族槽
-/// 的函数 = 辅助目标（loom 事实驱动，零个案）。
-fn writer_closure(shard: &Shard, slots: &[loom_fuzz_seed::GuardSlot]) -> Vec<u32> {
-    use std::collections::BTreeSet;
-    let bases: BTreeSet<alloy_primitives::U256> = slots.iter().map(|s| s.base_key()).collect();
-    if bases.is_empty() {
-        return Vec::new();
+    if args.family.is_empty() {
+        if !args.pack.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![
+            VulnFamily::ArbitraryCall,
+            VulnFamily::ArbitraryDelegatecall,
+            VulnFamily::AccessControl,
+            VulnFamily::Reentrancy,
+            VulnFamily::UncheckedCall,
+        ]);
     }
-    let mut writers = BTreeSet::new();
-    for (func, slot) in &shard.summaries().writes_s {
-        if expr_touches_base(shard.exprs(), *slot, &bases) {
-            if let Some(sel) = shard.functions()[*func as usize].selector {
-                writers.insert(sel);
+    let mut out = Vec::with_capacity(args.family.len());
+    for raw in &args.family {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let fam = VulnFamily::from_name(part).ok_or_else(|| {
+                format!("unknown --family {part:?} (use e.g. arbitrary_call, access_control, reentrancy, unchecked_call, own_funds_payment, slippage, all)")
+            })?;
+            if !out.contains(&fam) {
+                out.push(fam);
             }
         }
     }
-    writers.into_iter().collect()
+    Ok(out)
 }
 
-/// 表达式树深度优先匹配：任一 Const 节点 ∈ 守卫基槽集即命中
-/// （mapping(BASE, key) 的基槽与常量槽同规则）。
-fn expr_touches_base(
-    exprs: &[loom_fuzz_shard::ExprNode],
-    id: u32,
-    bases: &std::collections::BTreeSet<alloy_primitives::U256>,
-) -> bool {
-    let Some(node) = exprs.get(id as usize) else {
-        return false;
-    };
-    match node {
-        loom_fuzz_shard::ExprNode::Const(w) => {
-            bases.contains(&alloy_primitives::U256::from_be_bytes(*w))
+fn cmd_run(args: RunArgs) -> Result<ExitCode, String> {
+    let total_started = Instant::now();
+
+    // 1. Resolve fork configuration if requested.
+    let fork_url = args.fork_url.clone().or_else(|| {
+        if args.fork {
+            std::env::var("BLOCKMACHINE_RPC_URL").ok()
+        } else {
+            None
         }
-        loom_fuzz_shard::ExprNode::Unary(_, a) | loom_fuzz_shard::ExprNode::Cast(a, _) => {
-            expr_touches_base(exprs, *a, bases)
-        }
-        loom_fuzz_shard::ExprNode::Binary(_, a, b) | loom_fuzz_shard::ExprNode::Cmp(_, a, b) => {
-            expr_touches_base(exprs, *a, bases) || expr_touches_base(exprs, *b, bases)
-        }
-        loom_fuzz_shard::ExprNode::Ternary(_, a, b, c) => {
-            expr_touches_base(exprs, *a, bases)
-                || expr_touches_base(exprs, *b, bases)
-                || expr_touches_base(exprs, *c, bases)
-        }
-        loom_fuzz_shard::ExprNode::Nary(_, ids) => {
-            ids.iter().any(|i| expr_touches_base(exprs, *i, bases))
-        }
-        _ => false,
+    });
+    if args.fork && fork_url.is_none() {
+        return Err("--fork requires --fork-url or BLOCKMACHINE_RPC_URL env var".into());
     }
-}
+    let api_key = args
+        .fork_api_key
+        .clone()
+        .or_else(|| std::env::var("BLOCKMACHINE_API_KEY").ok())
+        .unwrap_or_default();
 
-/// 解析 `--seed-calldata` 项的 `@value` 后缀（缺省 0）：返回
-/// (hex, value)。fail-closed：多个 @ / 非十进制值如实报错。
-fn parse_seed_calldata(spec: &str) -> Result<(&str, U256), String> {
-    let Some((hex, wei)) = spec.split_once('@') else {
-        return Ok((spec, U256::ZERO));
+    let (fork_cfg, fork_db_opt, pinned_block, pinned_ts) = if let Some(url) = fork_url {
+        let blk = resolve_fork_block(&url, &api_key, &args.fork_block)?;
+        let fc = ForkConfig {
+            rpc_url: url,
+            block_number: blk,
+            api_key: (!api_key.is_empty()).then_some(api_key.clone()),
+            disk_cache_dir: args.fork_cache_dir.clone(),
+        };
+        let fdb = ForkDb::shared(&fc, Arc::new(BytecodeCache::new()))?;
+        let p = fdb.pinned();
+        (Some(fc), Some(fdb), p.number, p.timestamp)
+    } else {
+        (None, None, 18_000_000, 1_700_000_000)
     };
-    if hex.is_empty() || wei.is_empty() || !wei.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("形态应为 <0x-hex>[@<wei-十进制>]: {spec:?}"));
+
+    // 2. Contract address & bundle loading.
+    let contract_addr: [u8; 20] = match &args.contract_addr {
+        Some(s) => parse_address(s)?.into(),
+        None => {
+            if fork_cfg.is_some() && args.manifest.is_none() {
+                return Err(
+                    "fork mode requires --contract-addr <0x...> (or --manifest with addresses)".into(),
+                );
+            }
+            DEFAULT_CONTRACT_ADDR
+        }
+    };
+    let victim_addr = Address::from(contract_addr);
+
+    let impl_addr_override: Option<[u8; 20]> = if let Some(s) = &args.impl_addr {
+        Some(parse_address(s)?.into())
+    } else if args.impl_file.is_some() {
+        let hint_sel = args
+            .selector
+            .first()
+            .and_then(|s| parse_selector(s).ok())
+            .map(u32::from_be_bytes);
+        if let Some(fdb) = &fork_db_opt {
+            if let Some(resolved) = fdb.resolve_proxy_impl(victim_addr, hint_sel) {
+                let raw: [u8; 20] = resolved.into();
+                println!(
+                    "Resolved --impl address from on-chain proxy/beacon/diamond: {}",
+                    addr_hex(raw)
+                );
+                Some(raw)
+            } else if let Some(fc) = &fork_cfg {
+                match resolve_proxy_impl_addr(&fc.rpc_url, &api_key, pinned_block, contract_addr) {
+                    Ok(Some(resolved)) => {
+                        println!(
+                            "Resolved --impl address from proxy slot: {}",
+                            addr_hex(resolved)
+                        );
+                        Some(resolved)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let bundle = load_run_bundle(&args, contract_addr, impl_addr_override)?;
+
+    // 3. Parse prestate, deployments, entry, dict words, selector filters.
+    let prestate = match &args.prestate {
+        Some(p) => read_prestate_json(p)?,
+        None => BTreeMap::new(),
+    };
+
+    let mut deployments: Vec<Deployment> = Vec::with_capacity(args.deploy.len());
+    for spec in &args.deploy {
+        deployments.push(parse_deploy_spec(spec, victim_addr)?);
     }
-    let value: u128 = wei
-        .parse()
-        .map_err(|_| format!("value 超 u128 或非十进制: {spec:?}"))?;
-    Ok((hex, U256::from(value)))
-}
 
-/// 定长动态尾（len=4 + "loom" 前缀 32B 块）。**长度 = oracle
-/// trivial 下限的推导值**：臂 3/臂 1 的证据 input 判定要求 ≥4B
-/// 防空匹配——尾内容长度 4 是下限推导，"loom" 前缀本身无语义
-/// （issue #49 保留并注明依据）。
-fn abi_tail() -> Tail {
-    let mut tail = U256::from(4u64).to_be_bytes::<32>().to_vec();
-    let mut block = [0u8; 32];
-    block[..4].copy_from_slice(b"loom");
-    tail.extend_from_slice(&block);
-    Tail::Bytes(tail)
-}
-
-/// ABI 形态基座种子（见调用点注释）。tail = len 字（=4）+ 32B 块
-/// 含 "loom" 前缀——≥4 字节，满足 oracle 的 trivial 长度下限。
-/// n 到 `max_n`（issue #48 由 msg.data.length 守卫事实推导：如
-/// anyswap ≥4+0x120 → 9 词、LiFi ≥0x104 → 8 词），替代 #41/#46 的
-/// 1..=12 盲扫枚举；无事实函数保底 4（既有行为的保守下限）。
-fn abi_base_seeds(selector: u32, max_n: usize) -> Vec<SeedInput> {
-    let tail_bytes = match abi_tail() {
-        Tail::Bytes(b) => b,
-        _ => unreachable!("abi_tail 恒 Bytes"),
+    let entry_addr = match &args.entry {
+        Some(s) => {
+            let a = parse_address(s)?;
+            if a != victim_addr && !deployments.iter().any(|d| d.address == a) {
+                return Err(format!(
+                    "--entry {} is not in the contract table (must match --contract-addr or a --deploy address)",
+                    addr_hex(a.into())
+                ));
+            }
+            Some(a)
+        }
+        None => None,
     };
-    (1..=max_n)
-        .flat_map(|n| {
-            // 双假设：指针槽 = 头宽（ABI 标准形）**或全零**（动态形参
-            // 偏移 0/未用形——vvisr deposit 实测 winning witness 是
-            // word2=0 + 尾原样在场）。两个形态都进搜索空间。
-            let pointer = {
-                let mut head = vec![[0u8; 32]; n];
-                head[n - 1] = U256::from(n as u64 * 0x20).to_be_bytes::<32>();
-                head
+
+    let mut extra_dict: Vec<U256> = Vec::with_capacity(args.dict_word.len());
+    for w in &args.dict_word {
+        extra_dict.push(parse_u256(w)?);
+    }
+
+    let selector_filters: Vec<[u8; 4]> = args
+        .selector
+        .iter()
+        .map(|s| parse_selector(s))
+        .collect::<Result<_, _>>()?;
+
+    // 4. Run lazy, pre-filtered in-process LoomQL detection + inter-contract CallGraphClosure +
+    //    fast RawDepGraph + pure-bytecode ABI decompilation + ReducedProduct seeding via `bridge`.
+    let families = parse_families(&args)?;
+    let detect_opts = DetectOptions {
+        packs_dir: args.packs_dir.clone().unwrap_or_else(default_packs_dir),
+        families: families.clone(),
+        custom_pack_paths: args.pack.clone(),
+        ..DetectOptions::default()
+    };
+    let hit_filter = HitFilter {
+        selectors: if selector_filters.is_empty() {
+            None
+        } else {
+            Some(selector_filters.iter().copied().collect())
+        },
+        families: if families.is_empty() {
+            None
+        } else {
+            Some(families.iter().cloned().collect())
+        },
+        deduplicate: true,
+        skip_uncallable_helpers: true,
+        call_graph_closure: true,
+    };
+    let analysis = FuzzAnalysis::analyze_filtered(bundle, &detect_opts, &hit_filter)
+        .map_err(|e| format!("static analysis failed: {e}"))?;
+
+    let caller_addr = Address::from(DEFAULT_CALLER_ADDR);
+    let callers = vec![caller_addr, Address::from([0x44; 20])];
+    let mut attacker_addrs: Vec<[u8; 20]> = vec![DEFAULT_CALLER_ADDR, [0x44; 20]];
+    for d in &deployments {
+        attacker_addrs.push(d.address.into());
+    }
+
+    // Parse manual seed calldata entries (if any).
+    let seed_target = entry_addr.unwrap_or(victim_addr);
+    let mut user_seeds: Vec<TxSequence> = Vec::with_capacity(args.seed_calldata.len());
+    for sc in &args.seed_calldata {
+        let st = parse_seed_calldata(sc, seed_target, caller_addr)?;
+        user_seeds.push(TxSequence::single(st));
+    }
+
+    // 5. Prepare feasible targets and fuzz with live oracle gating (UCB1 interleaved bandit when
+    //    multiple targets or `--total-time-budget > 0`, streaming confirmed `poc-*.json` immediately).
+    let mut hit_reports: Vec<HitReport> = Vec::new();
+    let mut hit_entries: Vec<HitEntry> = Vec::new();
+    let mut seen_hits: BTreeSet<(u32, VulnFamily, Option<[u8; 4]>, u32)> = BTreeSet::new();
+    let mut session_visited_pcs: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut total_runs: u64 = 0;
+    let mut corpus_total: usize = 0;
+    let mut static_pruned: usize = 0;
+    let mut skipped_helpers: usize = 0;
+    let mut dedup_skipped: usize = 0;
+
+    std::fs::create_dir_all(&args.out)
+        .map_err(|e| format!("failed to create output dir {}: {e}", args.out.display()))?;
+
+    struct PreparedTarget {
+        hit_idx: usize,
+        eng_in: EngineInput,
+        seed: u64,
+    }
+
+    let mut prepared: Vec<PreparedTarget> = Vec::new();
+    let mut shared_deployments = deployments.clone();
+    let mut shared_attackers = attacker_addrs.clone();
+
+    let synthetic_impl = Address::from({
+        let mut a = [0u8; 20];
+        a[0] = 0x11;
+        a[19] = 0x11;
+        a
+    });
+
+    for (hit_idx, hit) in analysis.detection.hits.iter().enumerate() {
+        let unit = analysis
+            .bundle
+            .contract(hit.contract)
+            .ok_or("hit contract index out of range")?;
+        if is_uncallable_helper(hit, unit) {
+            skipped_helpers += 1;
+            continue;
+        }
+        let dedup_key = (hit.contract, hit.family.clone(), hit.selector, hit.target.pc);
+        if seen_hits.contains(&dedup_key) {
+            dedup_skipped += 1;
+            continue;
+        }
+
+        let plan = &analysis.seed_plans[hit_idx];
+        if !plan.feasible {
+            static_pruned += 1;
+            let report = HitReport {
+                verdict: Verdict::Unreachable {
+                    reason: "statically pruned as UNSAT by ReducedProduct".into(),
+                },
+                hit: hit.clone(),
+                trace: None,
             };
-            let zero = vec![[0u8; 32]; n];
-            [pointer, zero].into_iter().map(|head| SeedInput {
-                selector,
-                caller: [0x33; 20],
-                value: U256::ZERO,
-                head,
-                tail: Tail::Bytes(tail_bytes.clone()),
+            hit_entries.push(HitEntry::from_report(&report, 0, None));
+            hit_reports.push(report);
+            continue;
+        }
+        seen_hits.insert(dedup_key);
+
+        if args.max_hits > 0 && prepared.len() >= args.max_hits {
+            break;
+        }
+
+        let victim_storage_override = Some(victim_addr);
+        let Some(mut eng_in) =
+            from_bridge_hit(&analysis, hit_idx, callers.clone(), victim_storage_override)
+        else {
+            continue;
+        };
+
+        // In fork mode with multi-contract manifests/proxies, auto-resolve unset/synthetic
+        // implementation/facet addresses directly from on-chain EIP-1967/OZ/Beacon/Diamond state.
+        if let Some(fdb) = &fork_db_opt {
+            if hit.contract > 0
+                && (eng_in.target.victim_code_address == Address::ZERO
+                    || eng_in.target.victim_code_address == synthetic_impl)
+            {
+                if let Some(resolved) = fdb.resolve_proxy_impl(
+                    eng_in.target.victim_address,
+                    hit.selector.map(u32::from_be_bytes),
+                ) {
+                    eng_in.target.victim_code_address = resolved;
+                    if let Some(g) = Arc::get_mut(&mut eng_in.guidance) {
+                        g.victim_code_addr = resolved;
+                    }
+                }
+            }
+        }
+
+        // Merge CLI extra dict words and deployment addresses into static_dict.
+        for &w in &extra_dict {
+            if !eng_in.target.static_dict.contains(&w) {
+                eng_in.target.static_dict.push(w);
+            }
+        }
+        for d in &deployments {
+            let aw = U256::from_be_slice(d.address.as_slice());
+            if !eng_in.target.static_dict.contains(&aw) {
+                eng_in.target.static_dict.push(aw);
+            }
+        }
+
+        // Route deterministic seeds through `--entry` if set, and append manual user seeds.
+        if let Some(entry) = entry_addr {
+            for seq in &mut eng_in.initial_seeds {
+                for st in &mut seq.steps {
+                    if st.target == victim_addr {
+                        st.target = entry;
+                    }
+                }
+            }
+        }
+        eng_in.initial_seeds.extend(user_seeds.iter().cloned());
+
+        // Auto-deploy programmable reentrant callback driver for Reentrancy / ReadOnlyReentrancy
+        // (and callback-predicate hits) when no custom contract occupies DEFAULT_CALLBACK_DRIVER_ADDR.
+        let needs_callback = matches!(
+            hit.family,
+            VulnFamily::Reentrancy | VulnFamily::ReadOnlyReentrancy
+        ) || hit.predicate.contains("callback");
+        if needs_callback {
+            let cb_addr = Address::from(DEFAULT_CALLBACK_DRIVER_ADDR);
+            if !shared_deployments.iter().any(|d| d.address == cb_addr) {
+                let reenter_cd: Vec<u8> = eng_in
+                    .initial_seeds
+                    .first()
+                    .and_then(|s| s.steps.last())
+                    .map(|st| st.calldata.clone())
+                    .unwrap_or_else(|| {
+                        let mut cd = Vec::with_capacity(36);
+                        if let Some(sel) = hit.selector {
+                            cd.extend_from_slice(&sel);
+                            cd.extend_from_slice(&[0u8; 32]);
+                        }
+                        cd
+                    });
+                shared_deployments.push(Deployment {
+                    address: cb_addr,
+                    runtime: Bytes::from(callback_driver_runtime(
+                        eng_in.target.victim_address,
+                        &reenter_cd,
+                    )),
+                    balance: U256::from(u128::MAX),
+                });
+            }
+            if !eng_in.target.callers.contains(&cb_addr) {
+                eng_in.target.callers.push(cb_addr);
+            }
+            let cb_word = U256::from_be_slice(cb_addr.as_slice());
+            if !eng_in.target.static_dict.contains(&cb_word) {
+                eng_in.target.static_dict.push(cb_word);
+            }
+            if !shared_attackers.contains(&DEFAULT_CALLBACK_DRIVER_ADDR) {
+                shared_attackers.push(DEFAULT_CALLBACK_DRIVER_ADDR);
+            }
+        }
+
+        if eng_in.target.victim_code_address != eng_in.target.victim_address
+            && fork_cfg.is_none()
+        {
+            if let Some(proxy_unit) = analysis.bundle.contract(0) {
+                if proxy_unit.index != hit.contract
+                    && !shared_deployments
+                        .iter()
+                        .any(|d| d.address == eng_in.target.victim_address)
+                {
+                    shared_deployments.push(Deployment {
+                        address: eng_in.target.victim_address,
+                        runtime: Bytes::copy_from_slice(proxy_unit.runtime_code()),
+                        balance: U256::ZERO,
+                    });
+                }
+            }
+        }
+
+        prepared.push(PreparedTarget {
+            hit_idx,
+            eng_in,
+            seed: args.seed.wrapping_add(hit_idx as u64),
+        });
+    }
+
+    // In fork mode, automatically enable >= 2 steps so stateful RAW-slice chains &
+    // local-fork provisioned setup chains work without requiring manual `--max-steps 2`.
+    let effective_max_steps = if fork_cfg.is_some() {
+        args.max_steps.max(2)
+    } else {
+        args.max_steps.max(1)
+    };
+
+    // Helper: judge one finished campaign report, persist synthesized concolic stubs into `poc.json`,
+    // stream confirmed PoCs immediately to disk, and optionally emit Foundry exploits.
+    let judge_and_emit = |hit_idx: usize,
+                          campaign: &EngineFuzzReport,
+                          seed_used: u64,
+                          already_emitted_poc: Option<&String>|
+     -> Result<(HitReport, Option<String>), String> {
+        let hit = &analysis.detection.hits[hit_idx];
+        let unit = analysis
+            .bundle
+            .contract(hit.contract)
+            .ok_or("hit contract index out of range")?;
+        let graph = unit.program.graph();
+        let unit_runtime = unit.runtime_code();
+        let effective_deployments =
+            merge_deployments(&shared_deployments, &campaign.synthesized_deployments);
+
+        let report = match (&campaign.best_sequence, &campaign.best_trace) {
+            (Some(seq), Some(dtrace)) => {
+                let mut wt =
+                    diagnostic_to_witness(seq, dtrace, &prestate, pinned_block, pinned_ts);
+                attach_known_codes(&mut wt, unit_runtime, &effective_deployments);
+                let jctx = JudgeContext {
+                    graph: Some(graph),
+                    truncated: dtrace.truncated,
+                    attacker_addrs: &shared_attackers,
+                    privileged_addrs: &[],
+                    chain_id: 1,
+                    unknown_reads_missing: true,
+                };
+                judge_with(hit, &wt, &jctx)
+            }
+            _ => HitReport {
+                verdict: Verdict::Unreachable {
+                    reason: format!(
+                        "budget exhausted without reaching target pc 0x{:x} ({} runs)",
+                        hit.target.pc, campaign.runs_completed
+                    ),
+                },
+                hit: hit.clone(),
+                trace: None,
+            },
+        };
+
+        let runs_used = campaign.runs_to_confirm.unwrap_or(campaign.runs_completed);
+        let mut poc_file_opt = already_emitted_poc.cloned();
+
+        if report.verdict.is_confirmed() && poc_file_opt.is_none() {
+            let sel_tag = hit
+                .selector
+                .map(|s| format!("{:08x}", u32::from_be_bytes(s)))
+                .unwrap_or_else(|| "fallback".into());
+            let poc_name = format!("poc-c{}-{sel_tag}-{:x}.json", hit.contract, hit.target.pc);
+            let poc_opts = PocBuildOptions {
+                seed: seed_used,
+                max_runs: args.max_runs,
+                time_budget_secs: args.time_budget_secs,
+                fork: fork_cfg.as_ref().map(|f| PocFork {
+                    rpc_url: f.rpc_url.clone(),
+                    block_number: f.block_number,
+                    timestamp: pinned_ts,
+                }),
+                deployments: effective_deployments
+                    .iter()
+                    .map(|d| PocDeployment {
+                        address: addr_hex(d.address.into()),
+                        runtime_hex: bytes_hex(d.runtime.as_ref()),
+                    })
+                    .collect(),
+                entry: entry_addr.map(Into::into),
+                poc_filename: poc_name.clone(),
+            };
+            let poc = build_poc(&report, &poc_opts)
+                .map_err(|e| format!("failed to build poc artifact: {e}"))?;
+            let poc_json = serde_json::to_vec_pretty(&poc)
+                .map_err(|e| format!("failed to serialize poc: {e}"))?;
+            std::fs::write(args.out.join(&poc_name), poc_json)
+                .map_err(|e| format!("failed to write {poc_name}: {e}"))?;
+
+            println!(
+                "[CONFIRMED] {:?} {} @pc=0x{:x} ({runs_used} runs, {:.0} exec/s) -> {poc_name}",
+                hit.family, hit.func_display, hit.target.pc, campaign.execs_per_sec
+            );
+            let _ = std::io::stdout().flush();
+            poc_file_opt = Some(poc_name);
+
+            if let Some(emit_dir) = &args.emit_poc {
+                let code_hex = bytes_hex(unit.runtime_code());
+                let exploit_dir = emit_dir.join(format!("exploit-{sel_tag}-{:x}", hit.target.pc));
+                let params = ExploitParams::default();
+                match generate_exploit_with(
+                    &poc,
+                    &code_hex,
+                    &exploit_dir,
+                    fork_cfg.is_some(),
+                    &params,
+                ) {
+                    Ok((path, summary)) => {
+                        println!(
+                            "  [FORGE PASS] {} — {}",
+                            path.display(),
+                            summary.lines().last().unwrap_or("ok")
+                        );
+                    }
+                    Err(e) => {
+                        println!("  [POCGEN DEGRADED] {e}");
+                    }
+                }
+                let _ = std::io::stdout().flush();
+            }
+        } else if !report.verdict.is_confirmed() && already_emitted_poc.is_none() {
+            println!(
+                "[{}] {:?} {} @pc=0x{:x} ({runs_used} runs, {:.0} exec/s) — {}",
+                report.verdict.status_str().to_uppercase(),
+                hit.family,
+                hit.func_display,
+                hit.target.pc,
+                campaign.execs_per_sec,
+                report.verdict.reason()
+            );
+            let _ = std::io::stdout().flush();
+        }
+
+        Ok((report, poc_file_opt))
+    };
+
+    if prepared.len() > 1 || (prepared.len() == 1 && args.total_time_budget_secs > 0) {
+        let total_budget_secs = if args.total_time_budget_secs > 0 {
+            args.total_time_budget_secs
+        } else {
+            args.time_budget_secs
+                .saturating_mul(prepared.len().max(1) as u64)
+        };
+        let hit_indices: Vec<usize> = prepared.iter().map(|p| p.hit_idx).collect();
+        let target_seeds: Vec<u64> = prepared.iter().map(|p| p.seed).collect();
+        let eng_inputs: Vec<EngineInput> = prepared.into_iter().map(|p| p.eng_in).collect();
+
+        let base_cfg = EngineConfig {
+            seed: args.seed,
+            max_runs: args.max_runs,
+            time_budget: Duration::from_secs(total_budget_secs),
+            gas_per_tx: args.gas_per_tx,
+            max_steps: effective_max_steps,
+            jobs: args.jobs.max(1),
+            block_timestamp: pinned_ts,
+            block_number: pinned_block,
+            prestate: prestate.clone(),
+            deployments: shared_deployments.clone(),
+            fork: fork_cfg.clone(),
+            ..EngineConfig::default()
+        };
+        let multi_cfg = MultiTargetConfig {
+            base_config: base_cfg,
+            total_time_budget: Duration::from_secs(total_budget_secs),
+            slice_duration: Duration::from_millis(args.slice_ms.max(20)),
+            max_runs_per_target: args.max_runs,
+            ucb_c: 1.2,
+            skip_infeasible: true,
+        };
+
+        let target_oracle_ctx: Vec<(
+            &Hit,
+            &[u8],
+            &loom_fuzz_bridge::loom_evm::ep::graph::Graph,
+        )> = hit_indices
+            .iter()
+            .map(|&hi| {
+                let hit = &analysis.detection.hits[hi];
+                let unit = analysis
+                    .bundle
+                    .contract(hit.contract)
+                    .expect("hit contract index in range");
+                (hit, unit.runtime_code(), unit.program.graph())
             })
-        })
-        .collect()
-}
+            .collect();
 
-struct CliHitView<'a>(&'a Hit);
+        let mut streamed_pocs: Vec<Option<String>> = vec![None; hit_indices.len()];
+        let mut stream_err: Option<String> = None;
 
-impl HitView for CliHitView<'_> {
-    fn selector(&self) -> u32 {
-        self.0.selector
-    }
-    fn target_pcs(&self) -> &[u32] {
-        &self.0.target_pcs
-    }
-    fn evidence(&self) -> &str {
-        &self.0.evidence
-    }
-}
+        let reports = run_multi_target_campaign(
+            eng_inputs,
+            multi_cfg,
+            |t_idx, seq, dtrace| {
+                let (hit, unit_runtime, graph) = target_oracle_ctx[t_idx];
+                let mut wt =
+                    diagnostic_to_witness(seq, dtrace, &prestate, pinned_block, pinned_ts);
+                attach_known_codes(&mut wt, unit_runtime, &shared_deployments);
+                let jctx = JudgeContext {
+                    graph: Some(graph),
+                    truncated: dtrace.truncated,
+                    attacker_addrs: &shared_attackers,
+                    privileged_addrs: &[],
+                    chain_id: 1,
+                    unknown_reads_missing: true,
+                };
+                if quick_check_with(hit, &wt, &jctx) {
+                    OracleDecision::Confirmed
+                } else {
+                    OracleDecision::DegenerateArrival
+                }
+            },
+            |t_idx, rep| {
+                if stream_err.is_some() {
+                    return;
+                }
+                match judge_and_emit(hit_indices[t_idx], rep, target_seeds[t_idx], None) {
+                    Ok((_, poc_opt)) => {
+                        streamed_pocs[t_idx] = poc_opt;
+                    }
+                    Err(e) => {
+                        stream_err = Some(e);
+                    }
+                }
+            },
+        );
+        if let Some(e) = stream_err {
+            return Err(e);
+        }
 
-fn cmd_exploit(
-    poc_path: &Path,
-    code_path: &Path,
-    out_dir: &Path,
-    fork: bool,
-) -> Result<ExitCode, String> {
-    let text = std::fs::read_to_string(poc_path)
-        .map_err(|e| format!("无法读取 poc {}: {e}", poc_path.display()))?;
-    let poc: Poc = serde_json::from_str(&text).map_err(|e| format!("poc JSON 解析失败: {e}"))?;
-    let code_text = std::fs::read_to_string(code_path)
-        .map_err(|e| format!("无法读取 code {}: {e}", code_path.display()))?;
-    let (path, summary) = loom_fuzz_pocgen::generate_exploit(&poc, code_text.trim(), out_dir, fork)
-        .map_err(|e| format!("L2 exploit 生成/forge 失败: {e}"))?;
-    println!("forge test 绿灯: {}", path.display());
-    println!("{summary}");
+        for (t_idx, campaign) in reports.iter().enumerate() {
+            let hit_idx = hit_indices[t_idx];
+            let hit = &analysis.detection.hits[hit_idx];
+            total_runs += campaign.runs_completed;
+            corpus_total += campaign.snapshots_created;
+            for &pc in &campaign.visited_pcs {
+                session_visited_pcs.insert((hit.contract, pc));
+            }
+            if let Some(dtrace) = &campaign.best_trace {
+                for &pc in &dtrace.visited_pcs {
+                    session_visited_pcs.insert((hit.contract, pc));
+                }
+            }
+            let (report, poc_file_opt) = judge_and_emit(
+                hit_idx,
+                campaign,
+                target_seeds[t_idx],
+                streamed_pocs[t_idx].as_ref(),
+            )?;
+            let runs_used = campaign.runs_to_confirm.unwrap_or(campaign.runs_completed);
+            hit_entries.push(HitEntry::from_report(&report, runs_used, poc_file_opt));
+            hit_reports.push(report);
+        }
+    } else if let Some(item) = prepared.into_iter().next() {
+        let hit_idx = item.hit_idx;
+        let hit = &analysis.detection.hits[hit_idx];
+        let unit = analysis
+            .bundle
+            .contract(hit.contract)
+            .ok_or("hit contract index out of range")?;
+        let graph = unit.program.graph();
+        let unit_runtime = unit.runtime_code();
+
+        let eng_cfg = EngineConfig {
+            seed: item.seed,
+            max_runs: args.max_runs,
+            time_budget: Duration::from_secs(args.time_budget_secs),
+            gas_per_tx: args.gas_per_tx,
+            max_steps: effective_max_steps,
+            jobs: args.jobs.max(1),
+            block_timestamp: pinned_ts,
+            block_number: pinned_block,
+            prestate: prestate.clone(),
+            deployments: shared_deployments.clone(),
+            fork: fork_cfg.clone(),
+            ..EngineConfig::default()
+        };
+
+        let campaign = run_campaign(
+            &eng_cfg,
+            &item.eng_in.target,
+            Some(item.eng_in.guidance),
+            &item.eng_in.raw_graph,
+            &item.eng_in.guard_slots,
+            &item.eng_in.initial_seeds,
+            |seq, dtrace| {
+                let mut wt =
+                    diagnostic_to_witness(seq, dtrace, &prestate, pinned_block, pinned_ts);
+                attach_known_codes(&mut wt, unit_runtime, &shared_deployments);
+                let jctx = JudgeContext {
+                    graph: Some(graph),
+                    truncated: dtrace.truncated,
+                    attacker_addrs: &shared_attackers,
+                    privileged_addrs: &[],
+                    chain_id: 1,
+                    unknown_reads_missing: true,
+                };
+                if quick_check_with(hit, &wt, &jctx) {
+                    OracleDecision::Confirmed
+                } else {
+                    OracleDecision::DegenerateArrival
+                }
+            },
+        );
+
+        total_runs += campaign.runs_completed;
+        corpus_total += campaign.snapshots_created;
+        for &pc in &campaign.visited_pcs {
+            session_visited_pcs.insert((hit.contract, pc));
+        }
+        if let Some(dtrace) = &campaign.best_trace {
+            for &pc in &dtrace.visited_pcs {
+                session_visited_pcs.insert((hit.contract, pc));
+            }
+        }
+        let (report, poc_file_opt) = judge_and_emit(hit_idx, &campaign, item.seed, None)?;
+        let runs_used = campaign.runs_to_confirm.unwrap_or(campaign.runs_completed);
+        hit_entries.push(HitEntry::from_report(&report, runs_used, poc_file_opt));
+        hit_reports.push(report);
+    }
+
+    // 6. Write report.json.
+    for r in &hit_reports {
+        if let Some(trace) = &r.trace {
+            for step in &trace.steps {
+                for &pc in &step.hit_pcs_in_target_frame {
+                    session_visited_pcs.insert((r.hit.contract, pc));
+                }
+            }
+        }
+    }
+    let total_pcs: usize = analysis
+        .bundle
+        .contracts
+        .iter()
+        .map(|c| c.icfg.functions.values().map(|f| f.pcs.len()).sum::<usize>())
+        .sum();
+    let cov = coverage_from_counts(session_visited_pcs.len(), total_pcs);
+    let elapsed_ms = total_started.elapsed().as_millis() as u64;
+    let fuzz_report = build_report(
+        args.seed,
+        Budgets {
+            max_runs: args.max_runs,
+            time_budget_secs: args.time_budget_secs,
+            gas_per_tx: args.gas_per_tx,
+            max_steps: args.max_steps as u32,
+            jobs: args.jobs.max(1),
+        },
+        hit_entries,
+        cov,
+        ThroughputStats {
+            total_runs,
+            elapsed_ms,
+            execs_per_sec: 0.0,
+            corpus_size: corpus_total,
+            static_pruned_hits: static_pruned,
+        },
+    );
+
+    let report_json = serde_json::to_vec_pretty(&fuzz_report)
+        .map_err(|e| format!("failed to serialize report.json: {e}"))?;
+    std::fs::write(args.out.join("report.json"), report_json)
+        .map_err(|e| format!("failed to write report.json: {e}"))?;
+
+    println!(
+        "Summary: {} confirmed, {} unreachable, {} inconclusive ({} statically pruned, {} dupes skipped, {} helpers skipped) | {} total runs ({:.0} exec/s) -> {}",
+        fuzz_report.counts.confirmed,
+        fuzz_report.counts.unreachable,
+        fuzz_report.counts.inconclusive,
+        static_pruned,
+        dedup_skipped,
+        skipped_helpers,
+        total_runs,
+        fuzz_report.throughput.execs_per_sec,
+        args.out.join("report.json").display()
+    );
+
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_replay(
-    poc_path: &Path,
-    code_path: &Path,
-    prestate_path: Option<&Path>,
-) -> Result<ExitCode, String> {
-    let text = std::fs::read_to_string(poc_path)
-        .map_err(|e| format!("无法读取 poc {}: {e}", poc_path.display()))?;
-    let poc: Poc = serde_json::from_str(&text).map_err(|e| format!("poc JSON 解析失败: {e}"))?;
-    let code_text = std::fs::read_to_string(code_path)
-        .map_err(|e| format!("无法读取 code {}: {e}", code_path.display()))?;
-    let code_hex = code_text.trim().trim_start_matches("0x");
-    if code_hex.len() % 2 != 0 || !code_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("code {} 不是合法 hex", code_path.display()));
+fn cmd_replay(args: ReplayArgs) -> Result<ExitCode, String> {
+    let text = std::fs::read_to_string(&args.poc)
+        .map_err(|e| format!("failed to read {}: {e}", args.poc.display()))?;
+    let poc: Poc = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid poc.json {}: {e}", args.poc.display()))?;
+
+    let contract_addr = poc
+        .decode_contract_addr()
+        .map_err(|e| format!("poc contract_addr: {e}"))?;
+    let victim_code_addr = poc
+        .decode_victim_code_addr()
+        .map_err(|e| format!("poc victim_code_addr: {e}"))?;
+
+    // Load runtime bytecode (and optional ep::Graph when --manifest or --shard is given).
+    let (runtime_bytes, opt_bundle, unit_idx) = match (&args.manifest, &args.shard, &args.code) {
+        (Some(mp), _, _) => {
+            let b = AnalysisBundle::from_manifest_file(mp)
+                .map_err(|e| format!("failed to load manifest {}: {e}", mp.display()))?;
+            let idx = (poc.hit_meta.contract as usize).min(b.contracts.len().saturating_sub(1));
+            let bytes = b.contracts[idx].runtime_code().to_vec();
+            (bytes, Some(b), idx)
+        }
+        (None, Some(sp), _) => {
+            let b = AnalysisBundle::load(
+                vec![ContractInput::from_lep_path(sp).with_address(victim_code_addr)],
+                Vec::new(),
+            )
+            .map_err(|e| format!("failed to load shard {}: {e}", sp.display()))?;
+            let bytes = b.contracts[0].runtime_code().to_vec();
+            (bytes, Some(b), 0)
+        }
+        (None, None, Some(cp)) => {
+            let (_, bytes) = read_code_hex_file(cp)?;
+            (bytes, None, 0)
+        }
+        (None, None, None) => {
+            return Err(
+                "replay requires --code <bytecode.hex>, --shard <file.lep>, or --manifest <file.json>"
+                    .into(),
+            );
+        }
+    };
+
+    let prestate: BTreeMap<U256, U256> = match &args.prestate {
+        Some(p) => read_prestate_json(p)?,
+        None => poc
+            .decode_prestate()
+            .map_err(|e| format!("poc prestate: {e}"))?
+            .into_iter()
+            .map(|(k, v)| (U256::from_be_bytes(k), U256::from_be_bytes(v)))
+            .collect(),
+    };
+
+    let ora_steps = poc
+        .decode_steps()
+        .map_err(|e| format!("poc steps: {e}"))?;
+    let seq = TxSequence {
+        steps: ora_steps
+            .iter()
+            .map(|s| TxStep {
+                target: Address::from(s.target),
+                caller: Address::from(s.caller),
+                value: U256::from_be_bytes(s.value),
+                calldata: s.calldata.clone(),
+            })
+            .collect(),
+    };
+
+    let mut deployments = Vec::with_capacity(poc.deployments.len());
+    let mut attacker_addrs: Vec<[u8; 20]> = ora_steps.iter().map(|s| s.caller).collect();
+    for d in &poc.deployments {
+        let addr = parse_address(&d.address)?;
+        let rt = hex_bytes(&d.runtime_hex)?;
+        attacker_addrs.push(addr.into());
+        deployments.push(Deployment {
+            address: addr,
+            runtime: Bytes::from(rt),
+            balance: U256::from(u128::MAX),
+        });
     }
-    let code: Vec<u8> = (0..code_hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&code_hex[i..i + 2], 16).expect("逐字符已验证"))
-        .collect();
-    // --prestate 缺省用 poc 内嵌布置（None）；给了才覆盖。
-    let prestate_override = prestate_path.map(|p| read_prestate(Some(p))).transpose()?;
-    let report = replay(&poc, &code, prestate_override).map_err(|e| format!("重放失败: {e}"))?;
-    let out = serde_json::json!({
-        "verdict": report.verdict.to_string(),
-        "reason": report.reason,
-        "poc_verdict": poc.verdict,
-    });
-    println!("{}", serde_json::to_string(&out).expect("JSON 序列化"));
-    Ok(if report.verdict.to_string() == poc.verdict {
-        ExitCode::SUCCESS
+
+    let api_key = args
+        .fork_api_key
+        .clone()
+        .or_else(|| std::env::var("BLOCKMACHINE_API_KEY").ok())
+        .unwrap_or_default();
+    let fork_cfg = match (&args.fork_url, &poc.fork) {
+        (Some(url), pf) => Some(ForkConfig {
+            rpc_url: url.clone(),
+            block_number: args
+                .fork_block
+                .or_else(|| pf.as_ref().map(|f| f.block_number))
+                .unwrap_or(18_000_000),
+            api_key: (!api_key.is_empty()).then_some(api_key.clone()),
+            disk_cache_dir: None,
+        }),
+        (None, Some(pf)) => Some(ForkConfig {
+            rpc_url: pf.rpc_url.clone(),
+            block_number: args.fork_block.unwrap_or(pf.block_number),
+            api_key: (!api_key.is_empty()).then_some(api_key.clone()),
+            disk_cache_dir: None,
+        }),
+        (None, None) => None,
+    };
+
+    let bytecodes = Arc::new(BytecodeCache::new());
+    let (fork_db, blk_num, blk_ts) = if let Some(fc) = &fork_cfg {
+        let fdb = ForkDb::shared(fc, bytecodes.clone())?;
+        let p = fdb.pinned();
+        (Some(fdb), p.number, p.timestamp)
     } else {
-        ExitCode::FAILURE
-    })
-}
+        (
+            None,
+            poc.fork.as_ref().map_or(18_000_000, |f| f.block_number),
+            poc.fork.as_ref().map_or(1_700_000_000, |f| f.timestamp),
+        )
+    };
 
-/// 全槽字典基座：全字典词 × 槽位变体（裸头 + 带尾基座），执行
-/// 验证选槽。规模上限 64（`reserved` = 保留通道已占额度，超出
-/// 部分按字典序截断，返回截断 assumption）。
-fn full_dict_base(
-    reserved: usize,
-    selector: u32,
-    dict_words: &[U256],
-    max_n: usize,
-) -> (Vec<SeedInput>, Option<String>) {
-    const BASE_CAP: usize = 64;
-    let mut candidates: Vec<SeedInput> = Vec::new();
-    for w in dict_words {
-        candidates.extend(dict_slot_variants(selector, *w, max_n));
-        for base in abi_base_seeds(selector, max_n) {
-            for k in 0..base.head.len() {
-                let mut variant = base.clone();
-                variant.head[k] = w.to_be_bytes::<32>();
-                candidates.push(variant);
-            }
+    let callers: Vec<Address> = seq.steps.iter().map(|s| s.caller).collect();
+    let base = BaseState::build(
+        Address::from(contract_addr),
+        Address::from(victim_code_addr),
+        &runtime_bytes,
+        &prestate,
+        &deployments,
+        &callers,
+        bytecodes,
+        fork_db,
+    );
+
+    let sel_bytes = poc
+        .hit_meta
+        .selector
+        .as_deref()
+        .map(parse_selector)
+        .transpose()?;
+    let sel_u32 = sel_bytes.map(u32::from_be_bytes).unwrap_or(FALLBACK_SELECTOR);
+
+    let target = TargetSpec {
+        victim_address: Address::from(contract_addr),
+        victim_code_address: Address::from(victim_code_addr),
+        victim_code: Bytes::from(runtime_bytes),
+        selector: sel_u32,
+        target_pcs: vec![poc.hit_meta.target_pc],
+        static_dict: Vec::new(),
+        callers,
+        schemas: BTreeMap::new(),
+        guard_terms: Vec::new(),
+    };
+    let cfg = EngineConfig {
+        seed: poc.seed,
+        gas_per_tx: 10_000_000,
+        block_number: blk_num,
+        block_timestamp: blk_ts,
+        prestate: prestate.clone(),
+        deployments,
+        fork: fork_cfg,
+        ..EngineConfig::default()
+    };
+
+    let dtrace = exec_diagnostic_sequence(base, &cfg, &target, &seq);
+    let mut wt = diagnostic_to_witness(&seq, &dtrace, &prestate, blk_num, blk_ts);
+    attach_known_codes(&mut wt, target.victim_code.as_ref(), &cfg.deployments);
+
+    let mut effect_args: BTreeMap<String, Term> = BTreeMap::new();
+    if let Some(slot_hex) = &poc.evidence.convicting_write_slot {
+        if let Ok(slot) = hex_word(slot_hex) {
+            effect_args.insert("slot".into(), Term::Const { value: Word(slot) });
         }
     }
-    // 去重（字节序键）+ 字典序截断到剩余额度。
-    candidates.sort_by_key(seed_sort_key);
-    candidates.dedup_by_key(|s| seed_sort_key(s));
-    let budget = BASE_CAP.saturating_sub(reserved);
-    let total = candidates.len();
-    let note = (total > budget).then(|| {
-        format!(
-            "全槽字典基座：词×槽变体 {total} 超上限额度 {budget}（保留通道 {reserved}），按字典序截断，未收录变体留搜索空间"
-        )
+    if let Some(target_hex) = &poc.evidence.evaluated_target {
+        if let Ok(addr) = hex_addr(target_hex) {
+            effect_args.insert(
+                "target".into(),
+                Term::Const {
+                    value: word_from_address(addr),
+                },
+            );
+        }
+    }
+
+    let hit = Hit {
+        contract: poc.hit_meta.contract,
+        address: victim_code_addr,
+        selector: sel_bytes,
+        func_display: poc.hit_meta.func_display.clone(),
+        family: poc.hit_meta.family.clone(),
+        predicate: poc.hit_meta.predicate.clone(),
+        target: TargetSite {
+            node_id: None,
+            raw_node: poc.hit_meta.target_node.clone(),
+            pc: poc.hit_meta.target_pc,
+            op: None,
+            effect_kind: None,
+            effect_args,
+        },
+        secondary_sites: Vec::new(),
+        dominating_guards: Vec::new(),
+        explain_guards: Vec::new(),
+        raw_row: Vec::new(),
+    };
+
+    let graph = opt_bundle.as_ref().map(|b| b.contracts[unit_idx].program.graph());
+    let jctx = JudgeContext {
+        graph,
+        truncated: dtrace.truncated,
+        attacker_addrs: &attacker_addrs,
+        privileged_addrs: &[],
+        chain_id: 1,
+        unknown_reads_missing: true,
+    };
+    let report = judge_with(&hit, &wt, &jctx);
+
+    let out = serde_json::json!({
+        "verdict": report.verdict.status_str(),
+        "poc_verdict": poc.verdict,
+        "reason": report.verdict.reason(),
+        "matches": report.verdict.status_str() == poc.verdict,
     });
-    (candidates.into_iter().take(budget).collect(), note)
+    println!("{}", serde_json::to_string_pretty(&out).expect("json"));
+
+    if report.verdict.status_str() == poc.verdict {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
+    }
 }
 
-#[cfg(test)]
-mod seed_base_tests {
-    use super::*;
-
-    #[test]
-    fn seed_calldata_input_normalizes_and_validates() {
-        // 规范化：selector + 全 32B 头词 + 余字节尾原样保留。
-        let mut cd = vec![0xde, 0xad, 0xbe, 0xef];
-        cd.extend_from_slice(&[0xaau8; 64]);
-        cd.extend_from_slice(&[1, 2, 3]);
-        let input = seed_calldata_input_with_value(
-            &format!(
-                "0x{}",
-                cd.iter().fold(String::new(), |mut s, b| {
-                    use std::fmt::Write as _;
-                    let _ = write!(s, "{b:02x}");
-                    s
-                }),
-            ),
-            U256::ZERO,
-        )
-        .unwrap();
-        assert_eq!(input.selector, 0xdeadbeef);
-        assert_eq!(input.caller, [0x33; 20]);
-        assert_eq!(input.head.len(), 2);
-        assert_eq!(input.head[0], [0xaau8; 32]);
-        match &input.tail {
-            Tail::Bytes(t) => assert_eq!(t, &vec![1, 2, 3]),
-            _ => panic!("尾应 Bytes"),
+fn cmd_exploit(args: ExploitArgs) -> Result<ExitCode, String> {
+    let text = std::fs::read_to_string(&args.poc)
+        .map_err(|e| format!("failed to read {}: {e}", args.poc.display()))?;
+    let poc: Poc = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid poc.json {}: {e}", args.poc.display()))?;
+    let code_hex = match (&args.manifest, &args.shard, &args.code) {
+        (Some(mp), _, _) => {
+            let b = AnalysisBundle::from_manifest_file(mp)
+                .map_err(|e| format!("failed to load manifest {}: {e}", mp.display()))?;
+            let idx = (poc.hit_meta.contract as usize).min(b.contracts.len().saturating_sub(1));
+            bytes_hex(b.contracts[idx].runtime_code())
         }
-        // 序列化回 calldata 逐字节一致（原形态保留）。
-        assert_eq!(loom_fuzz_oracle::calldata_of(&input), cd);
-        // fail-closed：非法 hex / 短 calldata。
-        assert!(seed_calldata_input_with_value("0xzz", U256::ZERO).is_err());
-        assert!(seed_calldata_input_with_value("0x0102", U256::ZERO).is_err());
+        (None, Some(sp), _) => {
+            let b = AnalysisBundle::from_lep_file(sp)
+                .map_err(|e| format!("failed to load shard {}: {e}", sp.display()))?;
+            bytes_hex(b.contracts[0].runtime_code())
+        }
+        (None, None, Some(cp)) => read_code_hex_file(cp)?.0,
+        (None, None, None) => {
+            return Err(
+                "exploit requires --code <bytecode.hex>, --shard <file.lep>, or --manifest <file.json>"
+                    .into(),
+            );
+        }
+    };
+
+    let params = ExploitParams {
+        run_forge: !args.no_forge,
+        ..ExploitParams::default()
+    };
+
+    if args.no_forge {
+        let dir = synthesize_project(&poc, &code_hex, &args.out, args.fork, &params)
+            .map_err(|e| format!("exploit synthesis failed: {e}"))?;
+        println!("Synthesized Foundry project (forge skipped): {}", dir.display());
+    } else {
+        let (dir, summary) =
+            generate_exploit_with(&poc, &code_hex, &args.out, args.fork, &params)
+                .map_err(|e| format!("exploit generation / forge test failed: {e}"))?;
+        println!("forge test PASS: {}", dir.display());
+        println!("{summary}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_bench(args: BenchArgs) -> Result<ExitCode, String> {
+    let bundle = match (&args.shard, &args.code) {
+        (Some(sp), _) => AnalysisBundle::from_lep_file(sp)
+            .map_err(|e| format!("failed to load shard {}: {e}", sp.display()))?,
+        (None, Some(cp)) => AnalysisBundle::from_runtime_hex_file(cp)
+            .map_err(|e| format!("failed to load code {}: {e}", cp.display()))?,
+        (None, None) => {
+            return Err("bench requires --code <bytecode.hex> or --shard <file.lep>".into());
+        }
+    };
+
+    let unit = &bundle.contracts[0];
+    let victim = Address::from(DEFAULT_CONTRACT_ADDR);
+    let sel = unit
+        .program
+        .entries()
+        .keys()
+        .filter_map(|k| loom_fuzz_bridge::parse_selector_key(k).map(u32::from_be_bytes))
+        .next()
+        .unwrap_or(FALLBACK_SELECTOR);
+
+    let target_pcs = vec![u32::MAX - 1]; // unreachable target so full run budget executes!
+    let guidance = Arc::new(build_fast_guidance_from_cfg(
+        &unit.cfg,
+        unit.runtime_code(),
+        victim,
+        victim,
+        sel,
+        &target_pcs,
+    ));
+    let raw_graph = RawDepGraph::new();
+    let target = TargetSpec {
+        victim_address: victim,
+        victim_code_address: victim,
+        victim_code: Bytes::copy_from_slice(unit.runtime_code()),
+        selector: sel,
+        target_pcs,
+        static_dict: Vec::new(),
+        callers: vec![Address::from(DEFAULT_CALLER_ADDR)],
+        schemas: BTreeMap::new(),
+        guard_terms: Vec::new(),
+    };
+
+    let job_counts: Vec<usize> = args
+        .jobs
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| format!("invalid --jobs entry: {s:?}"))
+        })
+        .collect::<Result<_, _>>()?;
+
+    println!(
+        "Benchmarking {} bytes (selector 0x{sel:08x}, {} runs per config):",
+        unit.runtime_code().len(),
+        args.runs
+    );
+    for jobs in job_counts {
+        let cfg = EngineConfig {
+            seed: args.seed,
+            max_runs: args.runs,
+            time_budget: Duration::from_secs(60),
+            max_steps: 1,
+            jobs: jobs.max(1),
+            ..EngineConfig::default()
+        };
+        let rep = run_campaign(
+            &cfg,
+            &target,
+            Some(guidance.clone()),
+            &raw_graph,
+            &[],
+            &[],
+            |_, _| OracleDecision::DegenerateArrival,
+        );
+        println!(
+            "  jobs={:<2} | {:>8} runs in {:>7.2} ms | {:>10.0} exec/s",
+            jobs.max(1),
+            rep.runs_completed,
+            rep.elapsed.as_secs_f64() * 1000.0,
+            rep.execs_per_sec
+        );
     }
 
-    #[test]
-    fn seed_calldata_at_value_suffix() {
-        // issue #41 TeamFinance：`<hex>@<wei>` 后缀解析（payable 前置步
-        // 的通用携带）；缺省 0；fail-closed。
-        let cd = "0xdeadbeef";
-        assert_eq!(parse_seed_calldata(cd).unwrap(), (cd, U256::ZERO));
-        let (hex, v) = parse_seed_calldata("0xdeadbeef@500000000000000000").unwrap();
-        assert_eq!(hex, "0xdeadbeef");
-        assert_eq!(v, U256::from(500000000000000000u128));
-        let input = seed_calldata_input_with_value(hex, v).unwrap();
-        assert_eq!(input.value, U256::from(500000000000000000u128));
-        assert!(parse_seed_calldata("0xdeadbeef@abc").is_err());
-        assert!(parse_seed_calldata("0xdeadbeef@@1").is_err());
-        assert!(parse_seed_calldata("@1").is_err());
-    }
-
-    #[test]
-    fn full_dict_base_caps_at_64_with_assumption() {
-        // 500 个词 × 9 槽 × 2 族 ≫ 64：截断 + assumption。
-        let words: Vec<U256> = (0..500u64).map(U256::from).collect();
-        let (seeds, note) = full_dict_base(10, 0xdeadbeef, &words, 9);
-        assert!(seeds.len() <= 54, "截断到 64-reserved");
-        assert!(note.unwrap().contains("按字典序截断"));
-        // 确定性：同输入同输出。
-        let (seeds2, _) = full_dict_base(10, 0xdeadbeef, &words, 9);
-        assert_eq!(seeds, seeds2);
-    }
-
-    #[test]
-    fn full_dict_base_two_words_truncates_deterministically() {
-        // 每词 ≥99 变体（9 裸头 + 9×10 槽基座×两族），2 词 ≫ 64：
-        // 必截断（assumption 如实），且截断确定性。
-        let words = vec![U256::from(1u64), U256::from(0x42u64)];
-        let (seeds, note) = full_dict_base(0, 0xdeadbeef, &words, 9);
-        assert!(note.unwrap().contains("按字典序截断"));
-        assert!(!seeds.is_empty());
-        assert!(seeds.len() <= 64);
-        let (seeds2, _) = full_dict_base(0, 0xdeadbeef, &words, 9);
-        assert_eq!(seeds, seeds2);
-    }
+    Ok(ExitCode::SUCCESS)
 }

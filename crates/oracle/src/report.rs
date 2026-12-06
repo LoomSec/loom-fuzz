@@ -1,184 +1,157 @@
-//! fuzz_report.json：会话级落盘报告（覆盖统计 + 判决 + 未触发假设，
-//! 全部落盘可重放，docs/architecture.md 管线末端）。
-//!
-//! 覆盖口径（如实记录）：visited = 各 hit 报告所基于 trace 的
-//! visited_pcs 并集；total = CFG 可执行指令 pc 数（fuzz crate 的
-//! DistanceTable 访问器）。这不是"全 corpus 探索并集"——那需要
-//! 会话保留每 run trace（体积与价值不匹配），M0 取报告口径并写明。
+//! Session-level fuzz report (`fuzz_report.json`) schema & aggregation helpers.
 
 use std::collections::BTreeSet;
 
+use loom_fuzz_bridge::detect::VulnFamily;
 use serde::{Deserialize, Serialize};
 
+use crate::trace::bytes_hex;
 use crate::verdict::HitReport;
 
-pub const REPORT_FORMAT: &str = "loom-fuzz-report@1";
+/// Schema identifier for session-level report artifacts.
+pub const REPORT_FORMAT: &str = "loom-fuzz-report@2";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FuzzReport {
-    pub format: String,
-    pub seed: u64,
-    pub budgets: Budgets,
-    /// per-hit 判决。
-    pub hits: Vec<HitEntry>,
-    pub coverage: Coverage,
-    /// corpus 规模（管线各会话 corpus 去重后的输入总数）。
-    pub corpus: usize,
-    /// seed 编译器的全量未触发/不可解假设（跨 hit 去重保留序）。
-    pub assumptions: Vec<String>,
-    pub guidance: Guidance,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Execution budget configuration recorded in `fuzz_report.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Budgets {
     pub max_runs: u64,
     pub time_budget_secs: u64,
     pub gas_per_tx: u64,
+    pub max_steps: u32,
+    pub jobs: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Code coverage summary over the victim bytecode.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Coverage {
     pub visited_pcs: usize,
     pub total_pcs: usize,
     pub percent: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Guidance {
-    /// 制导会话命中所用 runs（各 hit 之和；未命中取 runs_completed）。
-    pub guided_best_runs_total: u64,
-    /// 纯随机基线到达所需 runs（未到达 = null）；基线关闭 = null。
-    pub baseline_runs_to_reach: Option<u64>,
+/// Throughput & search efficiency telemetry.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThroughputStats {
+    pub total_runs: u64,
+    pub elapsed_ms: u64,
+    pub execs_per_sec: f64,
+    pub corpus_size: usize,
+    pub static_pruned_hits: usize,
 }
 
-/// per-hit 判决行。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Per-hit verdict summary row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HitEntry {
-    /// "0x%08x"；无 selector 入口为 sentinel。
-    pub selector: String,
-    pub step: u32,
-    /// 命中帧 pc（target_pcs 首元；witness 存在时取实际命中的 pc）。
-    pub pc: u32,
+    pub contract: u32,
+    pub family: VulnFamily,
+    pub predicate: String,
+    pub func_display: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    pub target_node: String,
+    pub target_pc: u32,
     pub verdict: String,
     pub reason: String,
-    pub best_runs: u64,
+    pub runs_to_confirm: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poc_file: Option<String>,
 }
 
 impl HitEntry {
-    pub fn from_report(r: &HitReport) -> Self {
-        let pc = r
-            .witness
-            .as_ref()
-            .map(|w| w.pc)
-            .or_else(|| r.hit.target_pcs.first().copied())
-            .unwrap_or(0);
-        HitEntry {
-            selector: selector_hex(r.hit.selector),
-            step: r.hit.step,
-            pc,
-            verdict: r.verdict.to_string(),
-            reason: r.reason.clone(),
-            best_runs: 0, // 由管线填（会话报告在场）
+    pub fn from_report(report: &HitReport, runs_to_confirm: u64, poc_file: Option<String>) -> Self {
+        Self {
+            contract: report.hit.contract,
+            family: report.hit.family.clone(),
+            predicate: report.hit.predicate.clone(),
+            func_display: report.hit.func_display.clone(),
+            selector: report.hit.selector.map(|s| bytes_hex(&s)),
+            target_node: report.hit.target.raw_node.clone(),
+            target_pc: report.hit.target.pc,
+            verdict: report.verdict.status_str().to_string(),
+            reason: report.verdict.reason().to_string(),
+            runs_to_confirm,
+            poc_file,
         }
     }
 }
 
-pub(crate) fn selector_hex(selector: u32) -> String {
-    format!("{selector:#010x}")
+/// Aggregated verdict counts across all hits in a session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerdictCounts {
+    pub confirmed: usize,
+    pub unreachable: usize,
+    pub inconclusive: usize,
 }
 
-/// 覆盖统计：visited = 各 trace 并集；total 由调用方从 CFG 取。
-pub fn coverage<'a>(traces: impl IntoIterator<Item = &'a HitReport>, total_pcs: usize) -> Coverage {
-    let visited: BTreeSet<u32> = traces
-        .into_iter()
-        .flat_map(|r| r.witness.as_ref().map(|w| w.trace.visited_pcs.clone()))
-        .flatten()
-        .collect();
-    let visited_n = visited.len();
+/// Top-level `fuzz_report.json` artifact.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FuzzReport {
+    pub format: String,
+    pub seed: u64,
+    pub budgets: Budgets,
+    pub counts: VerdictCounts,
+    pub hits: Vec<HitEntry>,
+    pub coverage: Coverage,
+    pub throughput: ThroughputStats,
+}
+
+/// Constructs [`Coverage`] directly from visited/total PC counts.
+pub fn coverage_from_counts(visited_pcs: usize, total_pcs: usize) -> Coverage {
     let percent = if total_pcs == 0 {
         0.0
     } else {
-        visited_n as f64 / total_pcs as f64 * 100.0
+        ((visited_pcs as f64 / total_pcs as f64) * 100.0).min(100.0)
     };
     Coverage {
-        visited_pcs: visited_n,
+        visited_pcs,
         total_pcs,
         percent,
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::hit::Hit;
-    use crate::verdict::Verdict;
-
-    fn report(pcs: &[u32]) -> HitReport {
-        HitReport {
-            verdict: Verdict::Unreachable,
-            hit: Hit {
-                family: Default::default(),
-                selector: 0x90ce82d4,
-                step: 19,
-                target_pcs: pcs.to_vec(),
-                evidence: String::new(),
-                evidence_expr: None,
-                arm: None,
-                dominating_guards: Vec::new(),
-            },
-            witness: None,
-            reason: String::new(),
+/// Computes [`Coverage`] from the union of visited target-frame PCs across reports.
+pub fn compute_coverage<'a>(
+    reports: impl IntoIterator<Item = &'a HitReport>,
+    total_pcs: usize,
+) -> Coverage {
+    let mut visited = BTreeSet::new();
+    for r in reports {
+        if let Some(trace) = &r.trace {
+            for step in &trace.steps {
+                visited.extend(step.hit_pcs_in_target_frame.iter().copied());
+            }
         }
     }
+    coverage_from_counts(visited.len(), total_pcs)
+}
 
-    #[test]
-    fn coverage_unions_and_percent() {
-        let mut a = report(&[1, 2]);
-        a.witness = Some(crate::verdict::Witness {
-            evidence_value: None,
-            steps: vec![loom_fuzz_fuzz::Step {
-                target: [0x22; 20],
-                input: loom_fuzz_fuzz::Input {
-                    selector: 0,
-                    caller: [0; 20],
-                    value: alloy_primitives::U256::ZERO,
-                    head: Vec::new(),
-                    tail: loom_fuzz_fuzz::Tail::Empty,
-                },
-            }],
-            trace: loom_fuzz_fuzz::WitnessTrace {
-                contract: [0x22; 20],
-                deployments: Vec::new(),
-                visited_pcs: vec![1, 2, 3],
-                calls: Vec::new(),
-                outcome: loom_fuzz_fuzz::OutcomeKind::Stop,
-                gas_used: 0,
-                truncated: false,
-                step_outcomes: vec![loom_fuzz_fuzz::OutcomeKind::Stop],
-            },
-            pc: 1,
-            evidence_call: loom_fuzz_fuzz::RecordedCall {
-                kind: "CALL".to_string(),
-                from: [0x22; 20],
-                step: 0,
-                target: [0; 20],
-                value: alloy_primitives::U256::ZERO,
-                input: Vec::new(),
-                pc: None,
-            },
-        });
-        let b = report(&[3, 4]);
-        let c = coverage([&a, &b], 10);
-        assert_eq!(c.visited_pcs, 3); // {1,2,3}；b 无 witness 不计
-        assert_eq!(c.total_pcs, 10);
-        assert!((c.percent - 30.0).abs() < f64::EPSILON);
-        let empty = coverage([], 0);
-        assert_eq!(empty.percent, 0.0);
+/// Assembles a [`FuzzReport`] from per-hit entries and telemetry.
+pub fn build_report(
+    seed: u64,
+    budgets: Budgets,
+    hits: Vec<HitEntry>,
+    coverage: Coverage,
+    mut throughput: ThroughputStats,
+) -> FuzzReport {
+    let mut counts = VerdictCounts::default();
+    for h in &hits {
+        match h.verdict.as_str() {
+            "confirmed" => counts.confirmed += 1,
+            "unreachable" => counts.unreachable += 1,
+            _ => counts.inconclusive += 1,
+        }
     }
-
-    #[test]
-    fn selector_hex_format() {
-        assert_eq!(selector_hex(0x90ce82d4), "0x90ce82d4");
-        assert_eq!(selector_hex(u32::MAX), "0xffffffff");
+    if throughput.execs_per_sec == 0.0 && throughput.elapsed_ms > 0 && throughput.total_runs > 0 {
+        throughput.execs_per_sec =
+            (throughput.total_runs as f64) / (throughput.elapsed_ms as f64 / 1000.0);
+    }
+    FuzzReport {
+        format: REPORT_FORMAT.to_string(),
+        seed,
+        budgets,
+        counts,
+        hits,
+        coverage,
+        throughput,
     }
 }

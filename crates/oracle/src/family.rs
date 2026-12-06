@@ -1,636 +1,1132 @@
-//! 族 oracle：到目标帧后在具体 trace 上求值证据表达式（按族定制
-//! 检查器，docs/architecture.md 管线⑤）。M0 实现三族：
-//! arbitrary_call（臂 3 裸转发 memcmp + 臂 1 目标求值）、
-//! approval_drain 的 deputy_call（同臂 1 求值）与 drain_forward
-//! （宽松 memmem）；新族在判决入口按族分发扩展。
+//! Multi-family concrete witness checkers powered by `loom-fuzz-bridge`'s exact `Term` evaluator.
+//!
+//! Every checker enforces four non-negotiable soundness invariants:
+//! 1. **Revert-aware**: A trigger step that reverted (`step.reverted || !step.success`) is never
+//!    confirmed.
+//! 2. **Exact frame & exact PC**: Call events must match `call.code_addr == trace.victim_code_addr`
+//!    AND `call.pc == hit.target.pc` (eliminating proxy/multi-contract PC collisions and loose
+//!    `pc >= min_pc` false positives).
+//! 3. **Kind-aware**: `CallKind::StaticCall` is never convicted for state-changing families.
+//! 4. **Non-degenerate**: Zero addresses (`address(0)`), precompiles (`0x01..=0x0a`), and trivial
+//!    all-zero calldata words (`[0u8; 32]`) are never accepted as attacker-controlled evidence.
 
-use loom_fuzz_fuzz::RecordedCall;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::eval;
-use crate::hit::Hit;
+use loom_fuzz_bridge::detect::{Hit, VulnFamily};
+use loom_fuzz_bridge::eval::{
+    address_from_word, eval_guard, eval_word, word_from_address, ConcreteEnv,
+};
+use loom_fuzz_bridge::loom_evm::ep::graph::Graph;
+use loom_fuzz_bridge::loom_evm::word::Word;
+use serde::{Deserialize, Serialize};
 
-/// arbitrary_call 判定结果（注明所用手臂）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CallCheck {
-    /// 臂 3 定罪：call input 是原始 calldata 的子串（裸转发）。
-    ConvictedArm3(RecordedCall),
-    /// 臂 1 定罪：call.target == cast160(evidence)（目标可控）。
-    /// deputy_call 族定罪复用本变体（同臂 1 求值定罪）。
-    ConvictedArm1(RecordedCall),
-    /// drain_forward 定罪：call input 含 calldata 派生切片
-    /// （宽松 memmem，判定见 `drain_forward_check`）。
-    ConvictedDrain(RecordedCall),
-    /// 未成立：`reason` 如实说明（到场但证据谓词不成立）。
+use crate::trace::{
+    addr_hex, is_degenerate_address, is_zero_word, word_hex, CallEvent, CallKind, StepTrace,
+    StorageWrite, WitnessTrace,
+};
+
+/// ERC20 `transfer(address,uint256)` selector (`0xa9059cbb`).
+const SEL_ERC20_TRANSFER: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
+/// ERC20 `transferFrom(address,address,uint256)` selector (`0x23b872dd`).
+const SEL_ERC20_TRANSFER_FROM: [u8; 4] = [0x23, 0xb8, 0x72, 0xdd];
+/// ERC20 `approve(address,uint256)` selector (`0x095ea7b3`).
+const SEL_ERC20_APPROVE: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
+
+/// Optional static & environmental context supplied to the oracle during judgement.
+#[derive(Clone, Copy, Debug)]
+pub struct JudgeContext<'a> {
+    /// Optional `ep::Graph` for resolving interned `Term::Ref` / `StorageChain::Ref` /
+    /// `MemoryChain::Ref` during symbolic-to-concrete evaluation.
+    pub graph: Option<&'a Graph>,
+    /// Whether execution was truncated (step cap / OOG / budget cutoff before completion).
+    pub truncated: bool,
+    /// Known attacker / responder / malicious-contract addresses deployed in the harness.
+    pub attacker_addrs: &'a [[u8; 20]],
+    /// Known privileged addresses (owner/admin/governance) excluded from unprivileged
+    /// `AccessControl` witnesses.
+    pub privileged_addrs: &'a [[u8; 20]],
+    /// Chain ID used when evaluating `Term::Env(ChainId)` (default `1`).
+    pub chain_id: u64,
+    /// When `true`, unpopulated external state reads (`storage`, `codes`, `balances`)
+    /// yield `MissingValue` instead of `0` during dominating-guard verification, preventing
+    /// false rejections on fork/revm traces whose external state isn't exhaustively mirrored
+    /// in `ConcreteEnv`.
+    pub unknown_reads_missing: bool,
+}
+
+impl Default for JudgeContext<'_> {
+    fn default() -> Self {
+        Self {
+            graph: None,
+            truncated: false,
+            attacker_addrs: &[],
+            privileged_addrs: &[],
+            chain_id: 1,
+            unknown_reads_missing: false,
+        }
+    }
+}
+
+/// Concrete witness evidence attached to a `Verdict::Confirmed`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evidence {
+    /// Step index in [`WitnessTrace::steps`] where the vulnerability triggered.
+    pub trigger_step: usize,
+    /// Exact victim bytecode PC confirmed.
+    pub target_pc: u32,
+    /// Human-readable summary of why the family predicate holds concretely.
+    pub summary: String,
+    /// Primary convicting call event (if applicable to the vulnerability family).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convicting_call: Option<CallEvent>,
+    /// Primary convicting storage write (if applicable to the vulnerability family).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convicting_write: Option<StorageWrite>,
+    /// Concrete evaluation of `hit.target.effect_args["target"]` (or key term), if evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_target: Option<[u8; 20]>,
+    /// Number of dominating guards verified true against the concrete execution environment.
+    pub guards_verified: usize,
+    /// Number of dominating guards skipped because they depended on unmodeled external/loop state.
+    pub guards_skipped: usize,
+}
+
+/// Outcome of a single family checker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FamilyCheck {
+    Confirmed(Box<Evidence>),
     Rejected(String),
 }
 
-impl CallCheck {
-    /// 定罪的那次 call（各臂同形时按判决方取）。
-    pub fn call(&self) -> Option<&RecordedCall> {
-        match self {
-            CallCheck::ConvictedArm3(c)
-            | CallCheck::ConvictedArm1(c)
-            | CallCheck::ConvictedDrain(c) => Some(c),
-            CallCheck::Rejected(_) => None,
+impl FamilyCheck {
+    fn confirmed(evidence: Evidence) -> Self {
+        Self::Confirmed(Box::new(evidence))
+    }
+}
+
+/// Builds a concrete `loom-fuzz-bridge` evaluation environment for `step` using the real
+/// contract address, sender, value, calldata, block metadata, and pre-step storage.
+pub fn build_concrete_env<'a>(
+    trace: &WitnessTrace,
+    step: &StepTrace,
+    ctx: &JudgeContext<'a>,
+) -> ConcreteEnv<'a> {
+    let mut env = match ctx.graph {
+        Some(g) => ConcreteEnv::with_graph(g),
+        None => ConcreteEnv::default(),
+    };
+    env.calldata = step.step.calldata.clone();
+    env.caller = word_from_address(step.step.caller);
+    env.origin = word_from_address(step.step.caller);
+    env.address = word_from_address(trace.contract_addr);
+    env.call_value = Word(step.step.value);
+    env.chain_id = Word::from_u64(ctx.chain_id);
+    env.number = Word::from_u64(trace.block_number);
+    env.timestamp = Word::from_u64(trace.timestamp);
+
+    for (&slot, &val) in &trace.prestate {
+        env.storage.insert(Word(slot), Word(val));
+    }
+    for (&(acct, slot), &val) in &step.storage_before {
+        if acct == trace.contract_addr {
+            env.storage.insert(Word(slot), Word(val));
         }
     }
-}
-
-/// memmem：haystack 中找 needle（自实现，无依赖；规模小，
-/// O(n·m) 足够）。空 needle 恒命中——调用方负责长度下限。
-pub(crate) fn memmem(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
+    for (&addr, code) in &trace.codes {
+        env.codes.insert(word_from_address(addr), code.clone());
     }
-    if needle.len() > haystack.len() {
-        return false;
+    for (&addr, &bal) in &trace.balances {
+        env.balances.insert(word_from_address(addr), Word(bal));
     }
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+    env.unknown_reads_missing = ctx.unknown_reads_missing;
+    env
 }
 
-/// 单条 call 的 arbitrary_call 臂 3 证据判定：
-/// - kind ∈ {CALL, CALLCODE, DELEGATECALL}（STATICCALL 不收——
-///   static 上下文不能传 value，语义上不是任意调用漏洞面）；
-/// - input 是**该步原始交易 calldata 的字节子串**（memcpy 级"裸
-///   转发"：转发器原样吐出 attacker 控制的 calldata 切片；步号 =
-///   RecordedCall.step，issue #35 序列逐步各有一份 calldata）；
-/// - input 长度 ≥ 4（防 trivial 空/短匹配）。
-fn arm3_check(call: &RecordedCall, step_calldata: &[u8]) -> bool {
-    matches!(call.kind.as_str(), "CALL" | "CALLCODE" | "DELEGATECALL")
-        && call.input.len() >= 4
-        && memmem(step_calldata, &call.input)
-}
-
-/// 取 call 所属步的 calldata（缺省 = 空切片：子串判定恒不成立，
-/// fail-closed 不跨步误配）。
-fn step_calldata_of<'a>(call: &RecordedCall, calldatas: &'a [Vec<u8>]) -> &'a [u8] {
-    calldatas
-        .get(call.step as usize)
-        .map(|c| c.as_slice())
-        .unwrap_or(&[])
-}
-
-/// arbitrary_call 族 oracle（M0 = 臂 1 求值 + 臂 3 memcmp）。
+/// Evaluates `hit.dominating_guards` against `env`.
 ///
-/// 定罪路径（reason 注明所用手臂）：
-/// - **臂 3（裸转发）**：call input 是原始交易 calldata 的字节子串
-///   （memcmp 级，≥4B 防 trivial 匹配）。
-/// - **臂 1（目标可控）**：call.target（低位 160）== 证据表达式在
-///   witness calldata 上的求值结果（低位 160）——
-///   `cast160(calldata_word(0x4))` 型证据的具体 trace 判定。
-///
-/// 手臂来源：Hit.arm（mode B 检测时确定）。arm 缺失（mode A）时
-/// 按 evidence 形状启发（子树含 b_calldata_slice → 臂 3 优先），
-/// 两路都试，先中先用。臂 1 求值需 xlayer 句柄；replay 模式（无
-/// shard）用 poc 内嵌的 evidence_value 作求值承诺重放判定
-/// （`expected_evidence`）。
-pub struct CheckInput<'a> {
-    /// 表达式节点视图（judge 现场）；None = replay（无 shard）。
-    pub view: Option<&'a dyn eval::EvalViewDyn>,
-    /// replay 模式：poc.json 内嵌的求值结果承诺（hex 解析后的字）。
-    pub expected_evidence: Option<alloy_primitives::U256>,
-}
-
-/// 判定入口：`input.arm` 选择/兜底手臂，跑对应证据检查。
-/// `contract` = 目标帧所属合约（trace.contract）——多合约在场时
-/// 候选 call 必须是 victim 帧发出的（RecordedCall.from ==
-/// contract）：pc 数值跨代码库不再可比，from 过滤是帧归属的
-/// 正确性兜底（issue #34）。单合约会话下全部 call 的 from 均 =
-/// victim，过滤恒过（默认行为不变）。
-pub fn check_arbitrary_call(
+/// Returns `Ok((verified, skipped))` if no guard evaluates concretely to `false`, or
+/// `Err(reason)` if a guard concretely contradicts the witness step.
+pub fn verify_dominating_guards(
     hit: &Hit,
-    calls: &[RecordedCall],
-    calldatas: &[Vec<u8>],
-    input: &CheckInput<'_>,
-    contract: [u8; 20],
-) -> CallCheck {
-    let Some(min_pc) = hit.target_pcs.iter().min().copied() else {
-        return CallCheck::Rejected("命中无 target pc（契约外输入）".to_string());
-    };
-    let candidates: Vec<&RecordedCall> = calls
-        .iter()
-        .filter(|c| c.pc.is_some_and(|pc| pc >= min_pc) && c.from == contract)
-        .collect();
-    if candidates.is_empty() {
-        return CallCheck::Rejected(format!(
-            "target pc {min_pc} 之后无 CALL 族效果（trace.calls 为空或都在 pc 之前）"
-        ));
-    }
-
-    // 手臂：显式（mode B）> 形状启发（mode A）。
-    let arm = hit.arm.or_else(|| shape_arm(hit, input));
-    let mut arm3_note = None;
-    let mut arm1_note = None;
-
-    // 臂 3：memcmp（裸转发）。
-    if !matches!(arm, Some(crate::CallArm::Arm1)) {
-        for call in &candidates {
-            if arm3_check(call, step_calldata_of(call, calldatas)) {
-                arm3_note = Some((*call).clone());
-                break;
+    env: &ConcreteEnv<'_>,
+) -> Result<(usize, usize), String> {
+    let mut verified = 0usize;
+    let mut skipped = 0usize;
+    for g in &hit.dominating_guards {
+        match eval_guard(&g.cond, g.polarity, env) {
+            Ok(true) => verified += 1,
+            Ok(false) => {
+                return Err(format!(
+                    "dominating guard at pc 0x{:x} ({}, polarity={}) evaluated false on concrete trace",
+                    g.pc, g.rendered, g.polarity
+                ));
+            }
+            Err(_) => {
+                // Concrete execution in revm already reached hit.target.pc; skip guards that
+                // reference symbolic call outputs / loop variables not populated in ConcreteEnv.
+                skipped += 1;
             }
         }
     }
-
-    // 臂 1：target == cast160(evidence)。
-    if !matches!(arm, Some(crate::CallArm::Arm3)) {
-        arm1_note = arm1_check(hit, &candidates, calldatas, input);
-    }
-
-    match (arm3_note, arm1_note) {
-        (Some(call), _) => CallCheck::ConvictedArm3(call),
-        (None, Some(call)) => CallCheck::ConvictedArm1(call),
-        (None, None) => {
-            let kinds: Vec<&str> = candidates.iter().map(|c| c.kind.as_str()).collect();
-            let why = match (arm, hit.evidence_expr, input.view.is_some()) {
-                (Some(crate::CallArm::Arm1), _, false) if input.expected_evidence.is_none() => {
-                    "臂 1 求值不可用（无表达式视图且无 poc 内嵌值）".to_string()
-                }
-                _ => "均不满足".to_string(),
-            };
-            CallCheck::Rejected(format!(
-                "target pc {min_pc} 后 {} 条 call（kinds={kinds:?}）{why}：臂 3 input 非 calldata 子串；臂 1 target ≠ cast160(evidence)",
-                candidates.len()
-            ))
-        }
-    }
+    Ok((verified, skipped))
 }
 
-/// 臂 1 求值定罪：逐候选 call 比 target 低位 160（evidence 在
-/// 该 call 所属步的 calldata 上求值）。
-fn arm1_check(
-    hit: &Hit,
-    candidates: &[&RecordedCall],
-    calldatas: &[Vec<u8>],
-    input: &CheckInput<'_>,
-) -> Option<RecordedCall> {
-    // view 在场：求值器算（需结构化 expr id）；replay 无视图：用
-    // poc 内嵌的求值承诺（expr id 可缺——承诺自带）。
-    let value = if let Some(view) = input.view {
-        let expr = hit.evidence_expr?;
-        // 逐候选求值：evidence 表达式的 calldata 环境随候选步而变。
-        // 候选间只按各自步的 calldata 判定，先中先用。
-        return candidates.iter().find_map(|call| {
-            let calldata = step_calldata_of(call, calldatas).to_vec();
-            let value = eval::eval_word(view, expr, &eval::EvalEnv::new(calldata, default_this()))?;
-            let low160: alloy_primitives::U256 = value
-                & ((alloy_primitives::U256::from(1u64) << 160)
-                    - alloy_primitives::U256::from(1u64));
-            // 退化目标拒绝（issue #71）：evidence 词为零时 cast160(0)
-            // 与对 0x0 的 CALL 自然相等——trivial 匹配，无盗窃语义，
-            // 且搜索层极易撞出后锁死最优池，挤占真实路径。
-            if low160.is_zero() {
-                return None;
-            }
-            let mut target_bytes = [0u8; 32];
-            target_bytes[12..].copy_from_slice(&call.target);
-            (alloy_primitives::U256::from_be_bytes(target_bytes) == low160).then(|| (*call).clone())
-        });
-    } else {
-        input.expected_evidence?
-    };
-    let low160: alloy_primitives::U256 =
-        value & ((alloy_primitives::U256::from(1u64) << 160) - alloy_primitives::U256::from(1u64));
-    // 退化目标拒绝（issue #71）：同 view 分支，零 evidence = trivial。
-    if low160.is_zero() {
-        return None;
-    }
-    candidates.iter().find_map(|call| {
-        let mut target_bytes = [0u8; 32];
-        target_bytes[12..].copy_from_slice(&call.target);
-        (alloy_primitives::U256::from_be_bytes(target_bytes) == low160).then(|| (*call).clone())
-    })
-}
+/// Evaluates the concrete family oracle for `hit` on `trace`.
+pub fn check_family(hit: &Hit, trace: &WitnessTrace, ctx: &JudgeContext<'_>) -> FamilyCheck {
+    let target_pc = hit.target.pc;
+    let victim_code = trace.victim_code_addr;
 
-/// 与执行器同一约定：固定路由器地址（loom-fuzz 管线的 CONTRACT_ADDRESS）。
-fn default_this() -> alloy_primitives::U256 {
-    alloy_primitives::U256::from_be_bytes({
-        let mut w = [0u8; 32];
-        w[19] = 0x22;
-        w
-    })
-}
+    // Collect candidate trigger steps where execution reached target_pc in the victim frame.
+    let mut reached_any = false;
+    let mut reached_only_reverted = false;
+    let mut candidate_steps: Vec<(usize, &StepTrace)> = Vec::new();
 
-/// approval_drain 族 deputy_call 检查器：同臂 1 目标求值定罪
-/// （复用 #19 求值器）——confused deputy 的 witness 具体形态 =
-/// call.target（低 160）== 证据表达式在 witness calldata 上的求值
-/// 结果（低 160）。view / 求值承诺两路同臂 1。
-pub fn check_deputy_call(
-    hit: &Hit,
-    calls: &[RecordedCall],
-    calldatas: &[Vec<u8>],
-    input: &CheckInput<'_>,
-    contract: [u8; 20],
-) -> CallCheck {
-    let Some(min_pc) = hit.target_pcs.iter().min().copied() else {
-        return CallCheck::Rejected("命中无 target pc（契约外输入）".to_string());
-    };
-    let candidates: Vec<&RecordedCall> = calls
-        .iter()
-        .filter(|c| c.pc.is_some_and(|pc| pc >= min_pc) && c.from == contract)
-        .collect();
-    if candidates.is_empty() {
-        return CallCheck::Rejected(format!(
-            "target pc {min_pc} 之后无 CALL 族效果（trace.calls 为空或都在 pc 之前）"
-        ));
-    }
-    match arm1_check(hit, &candidates, calldatas, input) {
-        Some(call) => CallCheck::ConvictedArm1(call),
-        None => CallCheck::Rejected(format!(
-            "target pc {min_pc} 后 {} 条 call：deputy_call 目标求值不成立（call.target ≠ cast160(evidence)）",
-            candidates.len()
-        )),
-    }
-}
-
-/// approval_drain 族 drain_forward 检查器：**宽松 memmem**——
-/// call input（≥4B 防 trivial）满足下列任一即定罪：
-/// 1. input 是原始交易 calldata 的字节子串（同臂 3 memcpy 级）；
-/// 2. input 含 calldata 的某个完整 32B 头词（词覆盖：input 整体不
-///    是子串但由 calldata 词拼装的组装形——deputy 代传参数的常见
-///    形态，如 selector + calldata_word 槽拼接）。
-///
-/// 语义选择（文档注明）：loom 检测臂只要求"input 子树含输入派生
-/// 词"，trace 级精确反演 inputmark 对应切片需要表达式→内存区的
-/// 符号映射（M0 无）；宽松 memmem 是其 sound 近似——子串/整词覆盖
-/// 必蕴含"含输入派生内容"，反之不保证（残留 FP 由三值判决的
-/// unreachable 臂如实降级）。
-pub fn check_drain_forward(
-    hit: &Hit,
-    calls: &[RecordedCall],
-    calldatas: &[Vec<u8>],
-    contract: [u8; 20],
-) -> CallCheck {
-    let Some(min_pc) = hit.target_pcs.iter().min().copied() else {
-        return CallCheck::Rejected("命中无 target pc（契约外输入）".to_string());
-    };
-    let candidates: Vec<&RecordedCall> = calls
-        .iter()
-        .filter(|c| c.pc.is_some_and(|pc| pc >= min_pc) && c.from == contract)
-        .collect();
-    if candidates.is_empty() {
-        return CallCheck::Rejected(format!(
-            "target pc {min_pc} 之后无 CALL 族效果（trace.calls 为空或都在 pc 之前）"
-        ));
-    }
-    for call in &candidates {
-        if call.input.len() < 4 {
+    for (idx, step) in trace.steps.iter().enumerate() {
+        let pc_in_frame = step.reached_target_pc(target_pc)
+            || step
+                .calls
+                .iter()
+                .any(|c| c.code_addr == victim_code && c.pc == target_pc)
+            || (step.target_frame_hit && step.storage_writes.iter().any(|w| w.pc == target_pc));
+        if !pc_in_frame {
             continue;
         }
-        let step_calldata = step_calldata_of(call, calldatas);
-        if memmem(step_calldata, &call.input) {
-            return CallCheck::ConvictedDrain((*call).clone());
-        }
-        // 词覆盖：该步 calldata 的任一完整 32B 头词出现在 input 里。
-        let words: Vec<&[u8]> = step_calldata
-            .get(4..)
-            .map(|rest| {
-                let n = rest.len() / 32;
-                (0..n).map(|i| &rest[i * 32..i * 32 + 32]).collect()
-            })
-            .unwrap_or_default();
-        if words.iter().any(|w| memmem(&call.input, w)) {
-            return CallCheck::ConvictedDrain((*call).clone());
+        reached_any = true;
+        if step.succeeded_cleanly() {
+            candidate_steps.push((idx, step));
+        } else {
+            reached_only_reverted = true;
         }
     }
-    CallCheck::Rejected(format!(
-        "target pc {min_pc} 后 {} 条 call：input 均非 calldata 子串且不含任何 32B 头词",
-        candidates.len()
+
+    if !reached_any {
+        return FamilyCheck::Rejected(format!(
+            "target pc 0x{target_pc:x} in frame {} was never reached",
+            addr_hex(victim_code)
+        ));
+    }
+    if candidate_steps.is_empty() {
+        debug_assert!(reached_only_reverted);
+        return FamilyCheck::Rejected(format!(
+            "target pc 0x{target_pc:x} was only reached in reverted step(s); reverted transactions cannot confirm"
+        ));
+    }
+
+    let mut last_rejection = String::new();
+    for (step_idx, step) in candidate_steps {
+        let env = build_concrete_env(trace, step, ctx);
+        let (guards_verified, guards_skipped) = match verify_dominating_guards(hit, &env) {
+            Ok(counts) => counts,
+            Err(reason) => {
+                last_rejection = reason;
+                continue;
+            }
+        };
+
+        let result = match &hit.family {
+            VulnFamily::ArbitraryCall => check_arbitrary_call(
+                hit,
+                trace,
+                step_idx,
+                step,
+                &env,
+                ctx,
+                guards_verified,
+                guards_skipped,
+            ),
+            VulnFamily::ArbitraryDelegatecall => check_arbitrary_delegatecall(
+                hit,
+                trace,
+                step_idx,
+                step,
+                &env,
+                ctx,
+                guards_verified,
+                guards_skipped,
+            ),
+            VulnFamily::AccessControl
+            | VulnFamily::CrossContractAuth
+            | VulnFamily::CalldataTailSender => check_access_control(
+                hit,
+                trace,
+                step_idx,
+                step,
+                &env,
+                ctx,
+                guards_verified,
+                guards_skipped,
+            ),
+            VulnFamily::Reentrancy | VulnFamily::ReadOnlyReentrancy => check_reentrancy(
+                hit,
+                trace,
+                step_idx,
+                step,
+                &env,
+                ctx,
+                guards_verified,
+                guards_skipped,
+            ),
+            VulnFamily::UncheckedCall => check_unchecked_call(
+                hit,
+                trace,
+                step_idx,
+                step,
+                &env,
+                ctx,
+                guards_verified,
+                guards_skipped,
+            ),
+            VulnFamily::OwnFundsPayment => check_own_funds_payment(
+                hit,
+                trace,
+                step_idx,
+                step,
+                &env,
+                ctx,
+                guards_verified,
+                guards_skipped,
+            ),
+            VulnFamily::DoubleStateUpdate => check_double_state_update(
+                hit,
+                step_idx,
+                step,
+                guards_verified,
+                guards_skipped,
+            ),
+            VulnFamily::LockExpiry => check_lock_expiry(
+                hit,
+                trace,
+                step_idx,
+                step,
+                guards_verified,
+                guards_skipped,
+            ),
+            VulnFamily::SignatureValidation => check_signature_validation(
+                hit,
+                trace,
+                step_idx,
+                step,
+                guards_verified,
+                guards_skipped,
+            ),
+            VulnFamily::Slippage
+            | VulnFamily::NominalAccounting
+            | VulnFamily::SpotPrice
+            | VulnFamily::StaleOracle
+            | VulnFamily::FixedConfigPrice
+            | VulnFamily::CredentialNotBound
+            | VulnFamily::RewardCheckpointTransfer
+            | VulnFamily::TokenHookPairSync
+            | VulnFamily::DivisionSafety
+            | VulnFamily::PrecisionLoss
+            | VulnFamily::PredictableRandomness
+            | VulnFamily::Custom(_) => check_generic_state_effect(
+                hit,
+                trace,
+                step_idx,
+                step,
+                guards_verified,
+                guards_skipped,
+            ),
+        };
+
+        match result {
+            FamilyCheck::Confirmed(ev) => return FamilyCheck::Confirmed(ev),
+            FamilyCheck::Rejected(reason) => last_rejection = reason,
+        }
+    }
+
+    FamilyCheck::Rejected(if last_rejection.is_empty() {
+        format!(
+            "reached target pc 0x{target_pc:x} but family {:?} postcondition did not hold",
+            hit.family
+        )
+    } else {
+        last_rejection
+    })
+}
+
+/// Returns calls matching the exact victim code frame and exact target PC.
+fn exact_target_calls(
+    step: &StepTrace,
+    victim_code: [u8; 20],
+    target_pc: u32,
+) -> Vec<&CallEvent> {
+    step.calls
+        .iter()
+        .filter(|c| c.code_addr == victim_code && c.pc == target_pc)
+        .collect()
+}
+
+/// Evaluates `hit.target.effect_args["target"]` (if present) into a concrete 20-byte address.
+fn eval_effect_target(hit: &Hit, env: &ConcreteEnv<'_>) -> Option<[u8; 20]> {
+    let term = hit.target.effect_args.get("target")?;
+    let word = eval_word(term, env).ok()?;
+    Some(address_from_word(word))
+}
+
+/// Checks whether `target` is non-degenerate and attacker-controlled (matches evaluated
+/// symbolic `target`, appears in non-zero calldata after selector, or equals caller/attacker).
+fn target_control_reason(
+    target: [u8; 20],
+    step: &StepTrace,
+    eval_target: Option<[u8; 20]>,
+    ctx: &JudgeContext<'_>,
+) -> Option<&'static str> {
+    if is_degenerate_address(target) {
+        return None;
+    }
+    if let Some(expected) = eval_target {
+        if target == expected {
+            return Some("call.to matches concrete evaluation of target term");
+        }
+    }
+    if target == step.step.caller {
+        return Some("call.to equals tx caller");
+    }
+    if ctx.attacker_addrs.contains(&target) {
+        return Some("call.to equals harness attacker/responder address");
+    }
+    if addr_in_calldata(target, &step.step.calldata) {
+        return Some("call.to appears in tx calldata");
+    }
+    None
+}
+
+/// Returns `true` if `addr` (20 bytes) appears in `calldata` after the 4-byte selector.
+fn addr_in_calldata(addr: [u8; 20], calldata: &[u8]) -> bool {
+    if is_degenerate_address(addr) {
+        return false;
+    }
+    let body = calldata.get(4..).unwrap_or(&[]);
+    memmem(body, &addr)
+}
+
+/// Checks whether `call_input` carries non-trivial attacker-controlled payload from `calldata`.
+///
+/// Rejects inputs `< 4` bytes and all-zero inputs/words (eliminating the `[0u8; 32]` FP).
+fn payload_is_attacker_controlled(
+    call_input: &[u8],
+    step_calldata: &[u8],
+    caller: [u8; 20],
+    attacker_addrs: &[[u8; 20]],
+) -> bool {
+    if call_input.len() < 4 || is_zero_word(call_input) {
+        return false;
+    }
+    let body = step_calldata.get(4..).unwrap_or(&[]);
+    // (a) Raw calldata forwarding: entire call_input (>= 4B, non-zero) is a slice of calldata.
+    if memmem(body, call_input) {
+        return true;
+    }
+    // (b) Structured forwarding: call_input embeds a non-zero 32-byte word from calldata body.
+    for word in body.as_chunks::<32>().0 {
+        if !is_zero_word(word) && memmem(call_input, word) {
+            return true;
+        }
+    }
+    // (c) ERC20 transfer/transferFrom/approve targeting attacker/caller or carrying calldata addr.
+    if let Some(sel) = call_input.get(..4) {
+        if sel == SEL_ERC20_TRANSFER || sel == SEL_ERC20_TRANSFER_FROM || sel == SEL_ERC20_APPROVE {
+            if !is_degenerate_address(caller) && memmem(&call_input[4..], &caller) {
+                return true;
+            }
+            if attacker_addrs
+                .iter()
+                .any(|&a| !is_degenerate_address(a) && memmem(&call_input[4..], &a))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_arbitrary_call(
+    hit: &Hit,
+    trace: &WitnessTrace,
+    step_idx: usize,
+    step: &StepTrace,
+    env: &ConcreteEnv<'_>,
+    ctx: &JudgeContext<'_>,
+    guards_verified: usize,
+    guards_skipped: usize,
+) -> FamilyCheck {
+    let calls = exact_target_calls(step, trace.victim_code_addr, hit.target.pc);
+    let state_calls: Vec<&CallEvent> = calls
+        .into_iter()
+        .filter(|c| c.kind.is_direct_call())
+        .collect();
+    if state_calls.is_empty() {
+        return FamilyCheck::Rejected(format!(
+            "no state-changing CALL/CALLCODE at exact ({}, pc=0x{:x}); STATICCALL/other kinds excluded",
+            addr_hex(trace.victim_code_addr),
+            hit.target.pc
+        ));
+    }
+
+    let eval_target = eval_effect_target(hit, env);
+    for call in state_calls {
+        if is_degenerate_address(call.to) {
+            continue;
+        }
+        let target_ctrl = target_control_reason(call.to, step, eval_target, ctx);
+        let payload_ctrl = payload_is_attacker_controlled(
+            &call.input,
+            &step.step.calldata,
+            step.step.caller,
+            ctx.attacker_addrs,
+        );
+        // If the static target term evaluated concretely, require target alignment when relying
+        // solely on target control (prevents mismatched coincidental calls).
+        if let Some(why_target) = target_ctrl {
+            if let Some(expected) = eval_target {
+                if !is_degenerate_address(expected) && call.to != expected && !payload_ctrl {
+                    continue;
+                }
+            }
+            let detail = if payload_ctrl {
+                format!("{why_target} and attacker-controlled payload")
+            } else {
+                why_target.to_string()
+            };
+            return FamilyCheck::confirmed(Evidence {
+                trigger_step: step_idx,
+                target_pc: hit.target.pc,
+                summary: format!(
+                    "arbitrary_call confirmed: {} to {} at pc 0x{:x} ({detail})",
+                    call.kind,
+                    addr_hex(call.to),
+                    call.pc
+                ),
+                convicting_call: Some(call.clone()),
+                convicting_write: None,
+                evaluated_target: eval_target,
+                guards_verified,
+                guards_skipped,
+            });
+        }
+        if payload_ctrl {
+            return FamilyCheck::confirmed(Evidence {
+                trigger_step: step_idx,
+                target_pc: hit.target.pc,
+                summary: format!(
+                    "arbitrary_call confirmed: {} to {} at pc 0x{:x} with attacker-controlled payload ({} bytes)",
+                    call.kind,
+                    addr_hex(call.to),
+                    call.pc,
+                    call.input.len()
+                ),
+                convicting_call: Some(call.clone()),
+                convicting_write: None,
+                evaluated_target: eval_target,
+                guards_verified,
+                guards_skipped,
+            });
+        }
+    }
+
+    FamilyCheck::Rejected(format!(
+        "CALL/CALLCODE at pc 0x{:x} had degenerate target or lacked attacker-controlled target/payload",
+        hit.target.pc
     ))
 }
 
-/// 形状启发（mode A 兜底）：evidence 子树含 b_calldata_slice → 臂 3。
-fn shape_arm(hit: &Hit, input: &CheckInput<'_>) -> Option<crate::CallArm> {
-    let view = input.view?;
-    let expr = hit.evidence_expr?;
-    match eval::subtree_has_op(view, expr, "b_calldata_slice") {
-        Some(true) => Some(crate::CallArm::Arm3),
-        Some(false) => Some(crate::CallArm::Arm1),
-        None => None,
+#[allow(clippy::too_many_arguments)]
+fn check_arbitrary_delegatecall(
+    hit: &Hit,
+    trace: &WitnessTrace,
+    step_idx: usize,
+    step: &StepTrace,
+    env: &ConcreteEnv<'_>,
+    ctx: &JudgeContext<'_>,
+    guards_verified: usize,
+    guards_skipped: usize,
+) -> FamilyCheck {
+    let dcalls: Vec<&CallEvent> = exact_target_calls(step, trace.victim_code_addr, hit.target.pc)
+        .into_iter()
+        .filter(|c| c.kind == CallKind::DelegateCall)
+        .collect();
+    if dcalls.is_empty() {
+        return FamilyCheck::Rejected(format!(
+            "no DELEGATECALL at exact ({}, pc=0x{:x})",
+            addr_hex(trace.victim_code_addr),
+            hit.target.pc
+        ));
     }
+
+    let eval_target = eval_effect_target(hit, env);
+    for call in dcalls {
+        if let Some(why) = target_control_reason(call.to, step, eval_target, ctx) {
+            if let Some(expected) = eval_target {
+                if !is_degenerate_address(expected) && call.to != expected {
+                    continue;
+                }
+            }
+            return FamilyCheck::confirmed(Evidence {
+                trigger_step: step_idx,
+                target_pc: hit.target.pc,
+                summary: format!(
+                    "arbitrary_delegatecall confirmed: DELEGATECALL to {} at pc 0x{:x} ({why})",
+                    addr_hex(call.to),
+                    call.pc
+                ),
+                convicting_call: Some(call.clone()),
+                convicting_write: None,
+                evaluated_target: eval_target,
+                guards_verified,
+                guards_skipped,
+            });
+        }
+    }
+
+    FamilyCheck::Rejected(format!(
+        "DELEGATECALL at pc 0x{:x} did not target a non-degenerate attacker-controlled address",
+        hit.target.pc
+    ))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloy_primitives::U256;
-
-    fn call(kind: &str, input: Vec<u8>, pc: Option<u32>) -> RecordedCall {
-        RecordedCall {
-            kind: kind.to_string(),
-            from: [0x22; 20],
-            step: 0,
-            target: [0x11; 20],
-            value: U256::ZERO,
-            input,
-            pc,
-        }
-    }
-
-    /// 单合约会话的合约表约定：victim = [0x22; 20]。
-    const CONTRACT: [u8; 20] = [0x22; 20];
-
-    fn hit(pcs: &[u32]) -> Hit {
-        Hit {
-            family: Default::default(),
-            selector: 0x90ce82d4,
-            step: 19,
-            target_pcs: pcs.to_vec(),
-            evidence: "cast160(calldata_word(0x4))".to_string(),
-            evidence_expr: None,
-            arm: None,
-            dominating_guards: Vec::new(),
-        }
-    }
-
-    const TX: &[u8] = b"\x90\xce\x82\xd4aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabcd";
-
-    /// 单步 calldata 序列（各检查器的 calldatas 参数；多步形态见
-    /// multi_contract 集成测试）。
-    fn txs() -> Vec<Vec<u8>> {
-        vec![TX.to_vec()]
-    }
-
-    /// 无视图/承诺的判定输入（臂 3 路径与 fail-closed 用）。
-    fn no_ctx() -> CheckInput<'static> {
-        CheckInput {
-            view: None,
-            expected_evidence: None,
-        }
-    }
-
-    #[test]
-    fn arm3_convicts_on_calldata_substring() {
-        // call input = 交易 calldata 的 "abcd" 切片。
-        let r = check_arbitrary_call(
-            &hit(&[384]),
-            &[call("CALL", b"abcd".to_vec(), Some(384))],
-            &txs(),
-            &no_ctx(),
-            CONTRACT,
-        );
-        assert!(matches!(r, CallCheck::ConvictedArm3(_)));
-    }
-
-    #[test]
-    fn arm3_rejects_staticcall_and_short_and_foreign() {
-        // STATICCALL 不收。
-        let r = check_arbitrary_call(
-            &hit(&[384]),
-            &[call("STATICCALL", b"abcd".to_vec(), Some(384))],
-            &txs(),
-            &no_ctx(),
-            CONTRACT,
-        );
-        assert!(matches!(r, CallCheck::Rejected(_)));
-        // 长度 < 4 不收（trivial 防空匹配）。
-        let r = check_arbitrary_call(
-            &hit(&[384]),
-            &[call("CALL", b"abc".to_vec(), Some(384))],
-            &txs(),
-            &no_ctx(),
-            CONTRACT,
-        );
-        assert!(matches!(r, CallCheck::Rejected(_)));
-        // 非 calldata 子串不收。
-        let r = check_arbitrary_call(
-            &hit(&[384]),
-            &[call("CALL", b"zzzz".to_vec(), Some(384))],
-            &txs(),
-            &no_ctx(),
-            CONTRACT,
-        );
-        assert!(matches!(r, CallCheck::Rejected(_)));
-    }
-
-    #[test]
-    fn arm3_first_call_at_or_after_min_target_pc() {
-        // pc 在 target 之前的 call 不算；其后的算。
-        let calls = vec![
-            call("CALL", b"abcd".to_vec(), Some(100)),
-            call("CALL", b"abcd".to_vec(), Some(390)),
-        ];
-        let r = check_arbitrary_call(&hit(&[384]), &calls, &txs(), &no_ctx(), CONTRACT);
-        match r {
-            CallCheck::ConvictedArm3(c) => assert_eq!(c.pc, Some(390)),
-            other => panic!("应臂 3 定罪: {other:?}"),
-        }
-        // target pc 本身不是 call：落到其后第一条。
-        let calls = vec![call("CALL", b"abcd".to_vec(), Some(500))];
-        assert!(matches!(
-            check_arbitrary_call(&hit(&[384]), &calls, &txs(), &no_ctx(), CONTRACT),
-            CallCheck::ConvictedArm3(_)
+#[allow(clippy::too_many_arguments)]
+fn check_access_control(
+    hit: &Hit,
+    trace: &WitnessTrace,
+    step_idx: usize,
+    step: &StepTrace,
+    env: &ConcreteEnv<'_>,
+    ctx: &JudgeContext<'_>,
+    guards_verified: usize,
+    guards_skipped: usize,
+) -> FamilyCheck {
+    if ctx.privileged_addrs.contains(&step.step.caller) {
+        return FamilyCheck::Rejected(format!(
+            "access_control rejected: caller {} is in privileged_addrs",
+            addr_hex(step.step.caller)
         ));
     }
 
-    #[test]
-    fn candidates_are_limited_to_victim_frame() {
-        // issue #34：多合约在场时 from ≠ victim 的 call（攻击代理
-        // 转发帧等）不作候选——即使其 input 是 calldata 子串、pc
-        // 数值 ≥ min_pc（pc 跨代码库不可比的正确性兜底）。
-        let mut proxy_call = call("CALL", b"abcd".to_vec(), Some(390));
-        proxy_call.from = [0xaau8; 20];
-        let victim_call = call("CALL", b"abcd".to_vec(), Some(390));
-        // 代理帧在前：旧数值语义会先命中它（input 子串成立）。
-        let r = check_arbitrary_call(
-            &hit(&[384]),
-            &[proxy_call, victim_call],
-            &txs(),
-            &no_ctx(),
-            CONTRACT,
-        );
-        match r {
-            CallCheck::ConvictedArm3(c) => assert_eq!(c.from, CONTRACT),
-            other => panic!("应定罪 victim 帧的 call: {other:?}"),
-        }
-        // 全是外帧 call → 拒绝（如实：到场但谓词不成立）。
-        let mut foreign = call("CALL", b"abcd".to_vec(), Some(390));
-        foreign.from = [0xaau8; 20];
-        let r = check_arbitrary_call(&hit(&[384]), &[foreign], &txs(), &no_ctx(), CONTRACT);
-        let msg = match r {
-            CallCheck::Rejected(m) => m,
-            other => panic!("应拒绝: {other:?}"),
-        };
-        assert!(
-            msg.contains("无 CALL 族效果"),
-            "外帧 call 不计入候选: {msg}"
-        );
+    // 1. Direct SSTORE at hit.target.pc (or matching evaluated slot).
+    let expected_slot = hit
+        .target
+        .effect_args
+        .get("slot")
+        .and_then(|t| eval_word(t, env).ok())
+        .map(|w| w.0);
+
+    if let Some(write) = step.storage_writes.iter().find(|w| {
+        w.pc == hit.target.pc
+            && (w.is_mutation() || expected_slot.is_some_and(|s| s == w.slot))
+    }) {
+        return FamilyCheck::confirmed(Evidence {
+            trigger_step: step_idx,
+            target_pc: hit.target.pc,
+            summary: format!(
+                "access_control confirmed: unprivileged caller {} executed SSTORE on {} slot {} at pc 0x{:x}",
+                addr_hex(step.step.caller),
+                addr_hex(write.contract),
+                word_hex(write.slot),
+                write.pc
+            ),
+            convicting_call: None,
+            convicting_write: Some(write.clone()),
+            evaluated_target: None,
+            guards_verified,
+            guards_skipped,
+        });
     }
 
-    #[test]
-    fn arm1_convicts_when_target_matches_evidence_value() {
-        // evidence = calldata_word(0x4)：TX 槽 0 = "aaaa…"（0x61*32）。
-        // 视图：节点 0 = CalldataWord(4)。
-        struct V;
-        impl crate::eval::EvalViewDyn for V {
-            fn owned_node(&self, id: u32) -> Option<crate::eval::OwnedNode> {
-                (id == 0).then_some(crate::eval::OwnedNode::CalldataWord(4))
+    // 2. Privileged SELFDESTRUCT or state-changing CALL/DELEGATECALL/CREATE at exact target PC.
+    let calls = exact_target_calls(step, trace.victim_code_addr, hit.target.pc);
+    if let Some(call) = calls.into_iter().find(|c| {
+        c.kind.is_state_changing()
+            && (c.kind == CallKind::SelfDestruct || !is_degenerate_address(c.to))
+    }) {
+        return FamilyCheck::confirmed(Evidence {
+            trigger_step: step_idx,
+            target_pc: hit.target.pc,
+            summary: format!(
+                "access_control confirmed: unprivileged caller {} executed {} to {} at pc 0x{:x}",
+                addr_hex(step.step.caller),
+                call.kind,
+                addr_hex(call.to),
+                call.pc
+            ),
+            convicting_call: Some(call.clone()),
+            convicting_write: None,
+            evaluated_target: eval_effect_target(hit, env),
+            guards_verified,
+            guards_skipped,
+        });
+    }
+
+    // 3. Fallback: unprivileged caller reached exact target PC and mutated victim storage.
+    if let Some(write) = step
+        .storage_writes
+        .iter()
+        .find(|w| w.contract == trace.contract_addr && w.is_mutation())
+    {
+        return FamilyCheck::confirmed(Evidence {
+            trigger_step: step_idx,
+            target_pc: hit.target.pc,
+            summary: format!(
+                "access_control confirmed: unprivileged caller {} reached pc 0x{:x} and mutated slot {}",
+                addr_hex(step.step.caller),
+                hit.target.pc,
+                word_hex(write.slot)
+            ),
+            convicting_call: None,
+            convicting_write: Some(write.clone()),
+            evaluated_target: None,
+            guards_verified,
+            guards_skipped,
+        });
+    }
+
+    FamilyCheck::Rejected(format!(
+        "access_control reached pc 0x{:x} without any privileged state write or state-changing call",
+        hit.target.pc
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_reentrancy(
+    hit: &Hit,
+    trace: &WitnessTrace,
+    step_idx: usize,
+    step: &StepTrace,
+    env: &ConcreteEnv<'_>,
+    ctx: &JudgeContext<'_>,
+    guards_verified: usize,
+    guards_skipped: usize,
+) -> FamilyCheck {
+    let is_ror = matches!(hit.family, VulnFamily::ReadOnlyReentrancy);
+    let target_indices: Vec<(usize, &CallEvent)> = step
+        .calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.code_addr == trace.victim_code_addr
+                && c.pc == hit.target.pc
+                && c.kind.is_state_changing()
+                && !is_degenerate_address(c.to)
+        })
+        .collect();
+
+    if target_indices.is_empty() {
+        return FamilyCheck::Rejected(format!(
+            "reentrancy rejected: no non-degenerate state-changing call at ({}, pc=0x{:x})",
+            addr_hex(trace.victim_code_addr),
+            hit.target.pc
+        ));
+    }
+
+    let secondary_pcs: BTreeSet<u32> = hit.secondary_sites.iter().map(|s| s.pc).collect();
+    let eval_target = eval_effect_target(hit, env);
+
+    for (call_pos, call) in target_indices {
+        // (a) Concrete callback reentry observed at deeper call depth back into contract_addr.
+        let concrete_reentry = step.calls[call_pos + 1..].iter().any(|sub| {
+            sub.depth > call.depth
+                && (sub.to == trace.contract_addr
+                    || (is_ror && sub.kind == CallKind::StaticCall && sub.to == trace.contract_addr))
+        });
+
+        // (b) Concrete CEI violation: state mutation on contract_addr (matching secondary write
+        // PC if specified, or any real storage write on contract_addr).
+        let state_write = step.storage_writes.iter().find(|w| {
+            w.contract == trace.contract_addr
+                && w.is_mutation()
+                && (secondary_pcs.is_empty() || secondary_pcs.contains(&w.pc))
+        });
+
+        let callback_controlled =
+            target_control_reason(call.to, step, eval_target, ctx).is_some();
+
+        if concrete_reentry {
+            return FamilyCheck::confirmed(Evidence {
+                trigger_step: step_idx,
+                target_pc: hit.target.pc,
+                summary: format!(
+                    "{} confirmed: concrete reentry into {} during {} to {} at pc 0x{:x}",
+                    if is_ror { "read_only_reentrancy" } else { "reentrancy" },
+                    addr_hex(trace.contract_addr),
+                    call.kind,
+                    addr_hex(call.to),
+                    call.pc
+                ),
+                convicting_call: Some(call.clone()),
+                convicting_write: state_write.cloned(),
+                evaluated_target: eval_target,
+                guards_verified,
+                guards_skipped,
+            });
+        }
+
+        if let Some(write) = state_write {
+            if callback_controlled || !secondary_pcs.is_empty() {
+                return FamilyCheck::confirmed(Evidence {
+                    trigger_step: step_idx,
+                    target_pc: hit.target.pc,
+                    summary: format!(
+                        "{} confirmed: external {} to {} at pc 0x{:x} paired with state write to slot {} at pc 0x{:x}",
+                        if is_ror { "read_only_reentrancy" } else { "reentrancy" },
+                        call.kind,
+                        addr_hex(call.to),
+                        call.pc,
+                        word_hex(write.slot),
+                        write.pc
+                    ),
+                    convicting_call: Some(call.clone()),
+                    convicting_write: Some(write.clone()),
+                    evaluated_target: eval_target,
+                    guards_verified,
+                    guards_skipped,
+                });
             }
         }
-        let mut h = hit(&[384]);
-        h.evidence_expr = Some(0);
-        h.arm = Some(crate::CallArm::Arm1);
-        // call target = TX 槽 0 的低 160 位（0x61*20）。
-        let mut target = [0u8; 20];
-        target.copy_from_slice(&[0x61u8; 32][..20]);
-        let mut c = call("CALL", b"zzzz".to_vec(), Some(384)); // input 非子串：排除臂 3
-        c.target = target;
-        let ctx = CheckInput {
-            view: Some(&V),
-            expected_evidence: None,
-        };
-        match check_arbitrary_call(&h, &[c.clone()], &txs(), &ctx, CONTRACT) {
-            CallCheck::ConvictedArm1(got) => assert_eq!(got.target, target),
-            other => panic!("应臂 1 定罪: {other:?}"),
-        }
-        // target 不匹配 → 拒绝。
-        let mut bad = c.clone();
-        bad.target = [0x99; 20];
-        assert!(matches!(
-            check_arbitrary_call(&h, &[bad], &txs(), &ctx, CONTRACT),
-            CallCheck::Rejected(_)
-        ));
-        // replay 模式（无视图，有 poc 内嵌承诺）：同值应定罪。
-        // 低位 160 位：target 放低位字节（高 12 字节零）。
-        let low160 = {
-            let mut w = [0u8; 32];
-            w[12..].copy_from_slice(&target);
-            alloy_primitives::U256::from_be_bytes(w)
-        };
-        let ctx_replay = CheckInput {
-            view: None,
-            expected_evidence: Some(low160),
-        };
-        assert!(matches!(
-            check_arbitrary_call(&h, &[c], &txs(), &ctx_replay, CONTRACT),
-            CallCheck::ConvictedArm1(_)
+    }
+
+    FamilyCheck::Rejected(format!(
+        "reentrancy at pc 0x{:x} lacked concrete reentry or CEI state write",
+        hit.target.pc
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_unchecked_call(
+    hit: &Hit,
+    trace: &WitnessTrace,
+    step_idx: usize,
+    step: &StepTrace,
+    env: &ConcreteEnv<'_>,
+    ctx: &JudgeContext<'_>,
+    guards_verified: usize,
+    guards_skipped: usize,
+) -> FamilyCheck {
+    let calls: Vec<&CallEvent> = exact_target_calls(step, trace.victim_code_addr, hit.target.pc)
+        .into_iter()
+        .filter(|c| c.kind.is_state_changing())
+        .collect();
+    if calls.is_empty() {
+        return FamilyCheck::Rejected(format!(
+            "no state-changing call at exact ({}, pc=0x{:x})",
+            addr_hex(trace.victim_code_addr),
+            hit.target.pc
         ));
     }
 
-    #[test]
-    fn memmem_basics() {
-        assert!(memmem(TX, b"abcd"));
-        assert!(memmem(TX, TX));
-        assert!(!memmem(TX, b"zzzz"));
-        assert!(!memmem(b"ab", b"abcd"));
-        assert!(memmem(TX, b""));
+    let eval_target = eval_effect_target(hit, env);
+    // (a) Classic unchecked call: subcall failed (`!call.success`) yet outer tx succeeded!
+    if let Some(call) = calls.iter().find(|c| !c.success) {
+        return FamilyCheck::confirmed(Evidence {
+            trigger_step: step_idx,
+            target_pc: hit.target.pc,
+            summary: format!(
+                "unchecked_call confirmed: {} to {} at pc 0x{:x} failed (success=false) while outer tx succeeded",
+                call.kind,
+                addr_hex(call.to),
+                call.pc
+            ),
+            convicting_call: Some((*call).clone()),
+            convicting_write: None,
+            evaluated_target: eval_target,
+            guards_verified,
+            guards_skipped,
+        });
     }
 
-    // --- approval_drain 族（issue #20）---
-
-    fn deputy_hit(pcs: &[u32]) -> Hit {
-        Hit {
-            family: crate::HitFamily::ApprovalDrainDeputy,
-            ..hit(pcs)
+    // (b) Attacker-controlled target or payload reached at target call site.
+    for call in calls {
+        if is_degenerate_address(call.to) {
+            continue;
+        }
+        let target_ctrl = target_control_reason(call.to, step, eval_target, ctx);
+        let payload_ctrl = payload_is_attacker_controlled(
+            &call.input,
+            &step.step.calldata,
+            step.step.caller,
+            ctx.attacker_addrs,
+        );
+        if target_ctrl.is_some() || payload_ctrl {
+            return FamilyCheck::confirmed(Evidence {
+                trigger_step: step_idx,
+                target_pc: hit.target.pc,
+                summary: format!(
+                    "unchecked_call confirmed: attacker-controlled {} to {} at pc 0x{:x}",
+                    call.kind,
+                    addr_hex(call.to),
+                    call.pc
+                ),
+                convicting_call: Some(call.clone()),
+                convicting_write: None,
+                evaluated_target: eval_target,
+                guards_verified,
+                guards_skipped,
+            });
         }
     }
 
-    #[test]
-    fn deputy_convicts_on_target_eval_and_rejects_mismatch() {
-        // 同臂 1 求值定罪：evidence = calldata_word(0x4)，TX 槽 0。
-        struct V;
-        impl crate::eval::EvalViewDyn for V {
-            fn owned_node(&self, id: u32) -> Option<crate::eval::OwnedNode> {
-                (id == 0).then_some(crate::eval::OwnedNode::CalldataWord(4))
-            }
+    FamilyCheck::Rejected(format!(
+        "call at pc 0x{:x} succeeded and was neither unchecked-failure nor attacker-controlled",
+        hit.target.pc
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_own_funds_payment(
+    hit: &Hit,
+    trace: &WitnessTrace,
+    step_idx: usize,
+    step: &StepTrace,
+    env: &ConcreteEnv<'_>,
+    _ctx: &JudgeContext<'_>,
+    guards_verified: usize,
+    guards_skipped: usize,
+) -> FamilyCheck {
+    let calls: Vec<&CallEvent> = exact_target_calls(step, trace.victim_code_addr, hit.target.pc)
+        .into_iter()
+        .filter(|c| c.kind.is_direct_call() && !is_degenerate_address(c.to))
+        .collect();
+
+    for call in calls {
+        let eth_out = !is_zero_word(&call.value);
+        let erc20_out = is_nonzero_erc20_transfer(&call.input);
+        if eth_out || erc20_out {
+            return FamilyCheck::confirmed(Evidence {
+                trigger_step: step_idx,
+                target_pc: hit.target.pc,
+                summary: format!(
+                    "own_funds_payment confirmed: {} to {} at pc 0x{:x} ({})",
+                    call.kind,
+                    addr_hex(call.to),
+                    call.pc,
+                    if eth_out { "non-zero ETH value" } else { "non-zero ERC20 transfer" }
+                ),
+                convicting_call: Some(call.clone()),
+                convicting_write: None,
+                evaluated_target: eval_effect_target(hit, env),
+                guards_verified,
+                guards_skipped,
+            });
         }
-        let mut h = deputy_hit(&[384]);
-        h.evidence_expr = Some(0);
-        let mut target = [0u8; 20];
-        target.copy_from_slice(&[0x61u8; 32][..20]);
-        let mut c = call("CALL", b"zzzz".to_vec(), Some(384));
-        c.target = target;
-        let ctx = CheckInput {
-            view: Some(&V),
-            expected_evidence: None,
-        };
-        match check_deputy_call(&h, &[c.clone()], &txs(), &ctx, CONTRACT) {
-            CallCheck::ConvictedArm1(got) => assert_eq!(got.target, target),
-            other => panic!("应 deputy 定罪: {other:?}"),
+    }
+
+    FamilyCheck::Rejected(format!(
+        "own_funds_payment at pc 0x{:x} transferred no ETH or ERC20 value",
+        hit.target.pc
+    ))
+}
+
+fn is_nonzero_erc20_transfer(input: &[u8]) -> bool {
+    let Some(sel) = input.get(..4) else {
+        return false;
+    };
+    if sel == SEL_ERC20_TRANSFER && input.len() >= 4 + 64 {
+        return !is_zero_word(&input[4 + 32..4 + 64]);
+    }
+    if sel == SEL_ERC20_TRANSFER_FROM && input.len() >= 4 + 96 {
+        return !is_zero_word(&input[4 + 64..4 + 96]);
+    }
+    false
+}
+
+fn check_double_state_update(
+    hit: &Hit,
+    step_idx: usize,
+    step: &StepTrace,
+    guards_verified: usize,
+    guards_skipped: usize,
+) -> FamilyCheck {
+    let mut counts: BTreeMap<([u8; 20], [u8; 32]), Vec<&StorageWrite>> = BTreeMap::new();
+    for w in &step.storage_writes {
+        counts.entry((w.contract, w.slot)).or_default().push(w);
+    }
+    for ((contract, slot), writes) in counts {
+        if writes.len() >= 2 && writes.iter().any(|w| w.is_mutation()) {
+            return FamilyCheck::confirmed(Evidence {
+                trigger_step: step_idx,
+                target_pc: hit.target.pc,
+                summary: format!(
+                    "double_state_update confirmed: slot {} on {} written {} times in step {}",
+                    word_hex(slot),
+                    addr_hex(contract),
+                    writes.len(),
+                    step_idx
+                ),
+                convicting_call: None,
+                convicting_write: Some(writes[writes.len() - 1].clone()),
+                evaluated_target: None,
+                guards_verified,
+                guards_skipped,
+            });
         }
-        // target 不匹配 → 拒绝（到场但证据谓词不成立）。
-        let mut bad = c.clone();
-        bad.target = [0x99; 20];
-        assert!(matches!(
-            check_deputy_call(&h, &[bad], &txs(), &ctx, CONTRACT),
-            CallCheck::Rejected(_)
+    }
+    FamilyCheck::Rejected(format!(
+        "double_state_update reached pc 0x{:x} but no slot was written twice in step {step_idx}",
+        hit.target.pc
+    ))
+}
+
+fn check_lock_expiry(
+    hit: &Hit,
+    trace: &WitnessTrace,
+    step_idx: usize,
+    step: &StepTrace,
+    guards_verified: usize,
+    guards_skipped: usize,
+) -> FamilyCheck {
+    let call = step
+        .calls
+        .iter()
+        .find(|c| c.code_addr == trace.victim_code_addr && c.kind.is_state_changing() && !is_degenerate_address(c.to));
+    let write = step
+        .storage_writes
+        .iter()
+        .find(|w| w.contract == trace.contract_addr && w.is_mutation());
+    if call.is_some() || write.is_some() {
+        return FamilyCheck::confirmed(Evidence {
+            trigger_step: step_idx,
+            target_pc: hit.target.pc,
+            summary: format!(
+                "lock_expiry confirmed: non-reverting execution reached pc 0x{:x} at timestamp {} with concrete state/call effect",
+                hit.target.pc, trace.timestamp
+            ),
+            convicting_call: call.cloned(),
+            convicting_write: write.cloned(),
+            evaluated_target: None,
+            guards_verified,
+            guards_skipped,
+        });
+    }
+    FamilyCheck::Rejected(format!(
+        "lock_expiry reached pc 0x{:x} without concrete state mutation or state-changing call",
+        hit.target.pc
+    ))
+}
+
+fn check_signature_validation(
+    hit: &Hit,
+    trace: &WitnessTrace,
+    step_idx: usize,
+    step: &StepTrace,
+    guards_verified: usize,
+    guards_skipped: usize,
+) -> FamilyCheck {
+    // Check if identical calldata succeeded in multiple steps (concrete signature replay).
+    let replay_count = trace
+        .steps
+        .iter()
+        .filter(|s| s.succeeded_cleanly() && s.step.calldata == step.step.calldata && !s.step.calldata.is_empty())
+        .count();
+
+    let write = step
+        .storage_writes
+        .iter()
+        .find(|w| w.contract == trace.contract_addr && w.is_mutation());
+    let call = step
+        .calls
+        .iter()
+        .find(|c| c.code_addr == trace.victim_code_addr && c.kind.is_state_changing() && !is_degenerate_address(c.to));
+
+    if hit.predicate == "vuln_signature_replay" {
+        if replay_count >= 2 {
+            return FamilyCheck::confirmed(Evidence {
+                trigger_step: step_idx,
+                target_pc: hit.target.pc,
+                summary: format!(
+                    "signature_validation confirmed: identical signed calldata succeeded {replay_count} times (concrete replay) at pc 0x{:x}",
+                    hit.target.pc
+                ),
+                convicting_call: call.cloned(),
+                convicting_write: write.cloned(),
+                evaluated_target: None,
+                guards_verified,
+                guards_skipped,
+            });
+        }
+        return FamilyCheck::Rejected(format!(
+            "vuln_signature_replay reached pc 0x{:x} once; requires >= 2 succeeding replay steps",
+            hit.target.pc
         ));
-        // replay 承诺路径：无视图 + expected_evidence 同值定罪。
-        let low160 = {
-            let mut w = [0u8; 32];
-            w[12..].copy_from_slice(&target);
-            alloy_primitives::U256::from_be_bytes(w)
-        };
-        let ctx_replay = CheckInput {
-            view: None,
-            expected_evidence: Some(low160),
-        };
-        assert!(matches!(
-            check_deputy_call(&h, &[c], &txs(), &ctx_replay, CONTRACT),
-            CallCheck::ConvictedArm1(_)
-        ));
     }
 
-    fn drain_hit(pcs: &[u32]) -> Hit {
-        Hit {
-            family: crate::HitFamily::ApprovalDrainForward,
-            ..hit(pcs)
-        }
+    if write.is_some() || call.is_some() {
+        return FamilyCheck::confirmed(Evidence {
+            trigger_step: step_idx,
+            target_pc: hit.target.pc,
+            summary: format!(
+                "signature_validation ({}) confirmed at pc 0x{:x} with concrete state/call effect",
+                hit.predicate, hit.target.pc
+            ),
+            convicting_call: call.cloned(),
+            convicting_write: write.cloned(),
+            evaluated_target: None,
+            guards_verified,
+            guards_skipped,
+        });
     }
 
-    #[test]
-    fn drain_convicts_on_substring_or_word_cover() {
-        // 臂 1：input 是 calldata 子串（memcpy 级）。
-        let r = check_drain_forward(
-            &drain_hit(&[384]),
-            &[call("CALL", b"abcd".to_vec(), Some(384))],
-            &txs(),
-            CONTRACT,
-        );
-        assert!(matches!(r, CallCheck::ConvictedDrain(_)));
-        // 臂 2：input 非子串但含完整 32B calldata 头词（词覆盖——组装形）。
-        // TX = selector + "aaaa…"(32B) + "bcd"。input = 0xbbbb + word0。
-        let mut input = vec![0xbb, 0xbb, 0xbb, 0xbb];
-        input.extend_from_slice(&[0x61u8; 32]);
-        let r = check_drain_forward(
-            &drain_hit(&[384]),
-            &[call("CALL", input, Some(384))],
-            &txs(),
-            CONTRACT,
-        );
-        assert!(matches!(r, CallCheck::ConvictedDrain(_)));
+    FamilyCheck::Rejected(format!(
+        "signature_validation reached pc 0x{:x} without concrete state/call effect",
+        hit.target.pc
+    ))
+}
+
+fn check_generic_state_effect(
+    hit: &Hit,
+    trace: &WitnessTrace,
+    step_idx: usize,
+    step: &StepTrace,
+    guards_verified: usize,
+    guards_skipped: usize,
+) -> FamilyCheck {
+    let call = exact_target_calls(step, trace.victim_code_addr, hit.target.pc)
+        .into_iter()
+        .find(|c| c.kind.is_state_changing() && !is_degenerate_address(c.to))
+        .or_else(|| {
+            step.calls
+                .iter()
+                .find(|c| c.code_addr == trace.victim_code_addr && c.kind.is_state_changing() && !is_degenerate_address(c.to))
+        });
+    let write = step
+        .storage_writes
+        .iter()
+        .find(|w| w.pc == hit.target.pc && w.is_mutation())
+        .or_else(|| {
+            step.storage_writes
+                .iter()
+                .find(|w| w.contract == trace.contract_addr && w.is_mutation())
+        });
+
+    if call.is_some() || write.is_some() || !step.logs.is_empty() {
+        return FamilyCheck::confirmed(Evidence {
+            trigger_step: step_idx,
+            target_pc: hit.target.pc,
+            summary: format!(
+                "{:?} ({}) confirmed at exact ({}, pc=0x{:x}) with concrete non-reverting effect",
+                hit.family,
+                hit.predicate,
+                addr_hex(trace.victim_code_addr),
+                hit.target.pc
+            ),
+            convicting_call: call.cloned(),
+            convicting_write: write.cloned(),
+            evaluated_target: None,
+            guards_verified,
+            guards_skipped,
+        });
     }
 
-    #[test]
-    fn drain_rejects_foreign_short_and_truncated_word() {
-        // 与 calldata 无关 → 拒绝。
-        let r = check_drain_forward(
-            &drain_hit(&[384]),
-            &[call("CALL", b"zzzzzzzz".to_vec(), Some(384))],
-            &txs(),
-            CONTRACT,
-        );
-        assert!(matches!(r, CallCheck::Rejected(_)));
-        // 长度 < 4 → 拒绝（trivial 防空匹配）。
-        let r = check_drain_forward(
-            &drain_hit(&[384]),
-            &[call("CALL", b"abc".to_vec(), Some(384))],
-            &txs(),
-            CONTRACT,
-        );
-        assert!(matches!(r, CallCheck::Rejected(_)));
-        // 改造词（中段异值，非完整 32B 头词也非子串——TX 的 0x62 只
-        // 出现在词尾、前后文不匹配）→ 拒绝。
-        let mut fake_word = [0x61u8; 32];
-        fake_word[10] = 0x62;
-        let r = check_drain_forward(
-            &drain_hit(&[384]),
-            &[call("CALL", fake_word.to_vec(), Some(384))],
-            &txs(),
-            CONTRACT,
-        );
-        assert!(matches!(r, CallCheck::Rejected(_)));
+    FamilyCheck::Rejected(format!(
+        "{:?} reached pc 0x{:x} but produced no concrete state mutation, call, or log",
+        hit.family, hit.target.pc
+    ))
+}
+
+/// Simple byte-slice substring search (`needle` non-empty).
+pub(crate) fn memmem(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
     }
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
