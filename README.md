@@ -39,7 +39,19 @@ High-speed, formal program-analysis-guided EVM vulnerability fuzzer and Foundry 
 
 ## Quick Start & CLI Reference
 
-### Prerequisites & Build
+### Prebuilt Linux Binaries (CPU ISA Matrix)
+
+Download the archive matching your CPU from the [GitHub Releases](https://github.com/LoomSec/loom-fuzz/releases/tag/v0.2.0) page (all Linux x86_64 GNU builds require `glibc >= 2.34`, e.g. Ubuntu 22.04+ / Debian 12+ / RHEL 9+):
+
+| Release Asset | Target CPU ISA | Recommended CPUs | Unguarded AVX-512? |
+|---|---|---|---|
+| `loom-fuzz-v0.2.0-x86_64-unknown-linux-gnu.tar.gz` | `x86-64` (SSE2 baseline) | Any x86_64 CPU (universal fallback) | **0** (and 0 unguarded AVX2) |
+| `loom-fuzz-v0.2.0-x86_64-v3-avx2-linux-gnu.tar.gz` | `x86-64-v3` (AVX2 + BMI2 + FMA) | **AMD EPYC 7713 / Zen 2–3**, Intel Haswell–AlderLake | **0** |
+| `loom-fuzz-v0.2.0-x86_64-v4-avx512-linux-gnu.tar.gz` | `x86-64-v4` (AVX-512) | AMD Zen 4/5 (EPYC Genoa/Turin, Ryzen 7000/9000), AVX-512 Xeons | AVX-512 enabled |
+
+Verify checksums with `sha256sum -c SHA256SUMS.txt`, or rebuild all 3 ISA targets reproducibly via `bash scripts/build_release.sh v0.2.0`.
+
+### Prerequisites & Build from Source
 
 `Cargo.toml` references `loom-evm` v0.20.0 as a sibling repository at `../loom-evm`. Clone both repos side-by-side (`LoomSec/loom-evm` and `LoomSec/loom-fuzz`), then build and test:
 
