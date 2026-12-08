@@ -1,5 +1,9 @@
 # loom-fuzz
 
+[![Release](https://img.shields.io/github/v/release/LoomSec/loom-fuzz)](https://github.com/LoomSec/loom-fuzz/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](Cargo.toml)
+
 High-speed, formal program-analysis-guided EVM vulnerability fuzzer and Foundry PoC synthesizer built directly over **[loom-evm](https://github.com/LoomSec/loom-evm)** (`v0.20.0`) in-process.
 
 `loom-fuzz` compiles static vulnerability detections from `loom-evm`'s 23 built-in LoomQL packs (`packs/detect/*.lq`) directly into a closed-loop formal verification pipeline — **static program analysis → bidirectional ICFG & hybrid algebraic/SMT-guided multi-core EVM fuzzing → fail-closed multi-family oracle → 100% deterministic `poc.json` replay → self-contained `forge test` exploit synthesis**.
