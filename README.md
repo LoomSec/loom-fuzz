@@ -16,6 +16,14 @@ High-speed, formal program-analysis-guided EVM vulnerability fuzzer and Foundry 
 | `loom-fuzz-pocgen` | [`crates/pocgen/`](crates/pocgen/) | Automated zero-dependency Foundry PoC project synthesizer (`test/PoC.t.sol` / `test/Profit.t.sol`, `src/Attacker.sol`, `foundry.toml`, `run.sh`) across L1 witness replay, L2 ERC20/ETH impact, L3 multi-step stateful exploits, and fork-direct profit tests (with O(1)-stack memory arrays, exact `vm.prank(caller, caller)` `tx.origin` parity, and automatic authenticated `anvil --fork-header` proxy when `BLOCKMACHINE_API_KEY` is set). |
 | `loom-fuzz-cli` | [`crates/cli/`](crates/cli/) | Thin CLI orchestrator (`run`, `replay`, `exploit`, `bench`) connecting `bridge` → `engine` → `oracle` → `pocgen` with lazy filtered analysis, interleaved multi-target UCB1 scheduling with live streaming `poc-*.json`, synthesized concolic stub persistence, programmable reentrancy callback auto-deployment, multi-contract `--manifest` replay/exploit, and real visited-PC coverage reporting. |
 
+### Documentation
+
+| Document | Scope |
+|---|---|
+| [`docs/architecture.md`](docs/architecture.md) | End-to-end 5-crate pipeline (`v0.2.0`), fail-closed replay contract, and evolution toward `v0.3`. |
+| [`docs/detm-omns.md`](docs/detm-omns.md) | **`v0.3` Design Spec**: **DETM** (Defect-Energy Transport on Semialgebraic Guard Manifolds) + **OMNS** (Operator-Manifold Neural Solver) for multi-step, cross-contract, and reentrancy exploit synthesis over `.lep`. |
+| [`docs/shard-format.md`](docs/shard-format.md) | Legacy M0 `.lst` binary shard format (retained as historical reference; `v0.2.0+` consumes `.lep` in-process via `loom-fuzz-bridge`). |
+
 ---
 
 ## Formal Program-Analysis & Mathematical Methods
@@ -34,6 +42,25 @@ High-speed, formal program-analysis-guided EVM vulnerability fuzzer and Foundry 
 6. **Cross-Call Return-Value Taint & Universal Concolic Stub Synthesis**: Tracks `RETURNDATA` origin `(callee, selector, word_offset)` through `RETURNDATACOPY`/`MLOAD`/bitwise ops into failing comparisons, dynamically synthesizing a dispatch stub (`concolic_stub_runtime`) with zero hardcoded function selectors and persisting it into `poc.deployments` for 100% deterministic `replay` & `forge test`.
 7. **Demand-Driven Local-Fork Precondition Synthesis**: Triggered strictly on demand from reverting or degenerate-zero balance/allowance guards — computes exact closed-form constant-product Uniswap V2 inverses $\Delta_{\text{ETH}} = \lceil \frac{1000 R_{\text{WETH}} \Delta_{\text{tok}}}{997(R_{\text{tok}} - \Delta_{\text{tok}})} \rceil + 1$ (plus Uniswap V3 `exactInputSingle`, V2 `addLiquidityETH`, and `ERC20.approve`) as explicit replayable `TxStep` prefixes.
 8. **Interleaved Multi-Target UCB1 Bandit Scheduler**: Schedules all $K$ unique targets of a contract in bounded time slices (`--total-time-budget`, `--slice-ms`) weighted by Lyapunov potential progress ($\Delta F_i$), streaming each confirmed `poc-*.json` immediately to disk inside `on_confirmed`.
+
+---
+
+## Next-Gen Architecture & Roadmap (`v0.3` — Planned Design Spec)
+
+> **Status**: Design specification only (see [`docs/detm-omns.md`](docs/detm-omns.md)); **not yet shipped in `v0.2.0`**. All `v0.2.0` CLI flags and benchmarks below remain strictly factual for the current release.
+
+Building directly on `loom-evm`'s closed algebraic `.lep` representation (zero-memory closure + multi-contract `topology` discovery), `v0.3` extends `loom-fuzz` from single-target directed fuzzing to **model-first neuro-symbolic multi-step, cross-contract, and reentrancy exploit synthesis** — strictly inside the existing 5-crate Rust workspace with zero Python runtime dependencies:
+
+1. **DETM (Defect-Energy Transport on Semialgebraic Guard Manifolds)**:
+   - Models every `.lep` entry as a piecewise semialgebraic state operator $\Phi_e(W, x)$ over `SlotRoot` storage manifolds $\mathcal{G}_{e,p}$, replacing sparse 0/1 rewards with a smooth, exact 256-bit **Guard Defect Energy Field** $\Delta_{\mathcal{G}}(W, x)$ coupled with both witness targets and an economic net-value objective $\Delta V_{\text{net}}(W_L, W_0)$.
+   - Applies **non-commutative callback factorization** ($\Phi_e = \Phi_e^{\text{post}} \circ \Phi_e^{\text{pre}}$) at attacker-controlled external call sites, unifying multi-transaction exploits, classic reentrancy, and cross-contract **Read-Only Reentrancy** as ordinary mid-state operator splices $\Phi_{e_1}^{\text{post}} \circ \Phi_{e_2} \circ \Phi_{e_1}^{\text{pre}}(W_0)$ on the same operator semigroup.
+2. **OMNS (Operator-Manifold Neural Solver)**:
+   - **Semigroup-Homomorphic Latent Operators**: Constructs lightweight, `.lep`-`RawDepGraph`-masked latent operators $\mathcal{O}_{e,p}$ satisfying $\mathcal{O}_{e_2} \circ \mathcal{O}_{e_1}(\mathcal{E}(W)) \approx \mathcal{E}(\Phi_{e_2}(\Phi_{e_1}(W)))$ and split-operator compatibility $\mathcal{O}_e^{\text{post}} \circ \mathcal{O}_e^{\text{pre}} \approx \mathcal{O}_e$.
+   - **Pontryagin Adjoint Pullback Control**: Backpropagates discrete adjoint co-states $\lambda_t$ through operator compositions to directly rank high-leverage setup steps and callback splice points without blind rollouts.
+   - **Zero-Pretraining Online Rank-1 Calibration**: Updates each $\mathcal{O}_{e,p}$ in microseconds on CPU via Sherman-Morrison rank-1 updates from every real `revm` `StateDiff`, working from step 0 on unseen closed-source contracts (with optional offline pretrained weights for faster cold start).
+   - **Exact Symbolic-Concrete Closure**: OMNS never guesses raw 256-bit calldata; it proposes operator-path skeletons closed exactly by the existing 3-stage solver (Stage A `ReducedProduct`/Hensel/Keccak256 → Stage B Taint Coordinate Descent → Stage C Incremental `QF_BV` SMT) and verified fail-closed by `revm` + `oracle` + Foundry `pocgen`.
+
+See [`docs/detm-omns.md`](docs/detm-omns.md) for full equations, crate-level integration boundaries, and M1–M4 verification milestones.
 
 ---
 

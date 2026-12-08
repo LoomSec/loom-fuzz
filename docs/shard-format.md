@@ -1,9 +1,13 @@
-# loom-evm shard（.lst）文件格式规范
+# loom-evm shard（.lst）文件格式规范（Legacy M0 参考）
 
-> 本文档是 loom-fuzz 消费 loom-evm 分析产物（shard 文件）的**契约文档**。
-> 规范按 loom-evm `write_shard` 的写出逻辑描述（src/store/mod.rs）；读取器
+> [!NOTE]
+> **历史格式说明**：本文档记录早期 M0 独立读取器（`.lst`）的二进制契约，仅作历史参考。
+> 自 **`loom-fuzz v0.2.0`** 起，引擎已通过 [`loom-fuzz-bridge`](../crates/bridge/) 在进程内直接消费 `loom-evm` 的 **`.lep`（Loom Execution Program）** 分片与 `DeploymentManifest`。
+> 当前 5-crate 架构见 [`docs/architecture.md`](architecture.md)，下一代基于 `.lep` 算子半群的神经符号求解设计见 [`docs/detm-omns.md`](detm-omns.md)。
+
+> 本文档是旧版独立 reader 消费 loom-evm 分析产物（`.lst` shard 文件）的契约文档。
+> 规范按早期 loom-evm `write_shard` 的写出逻辑描述（`src/store/mod.rs`）；读取器
 > 可以为了容错接受更宽的范围，但"什么会被写出来"以本文为准。
-> 读完本文不需要再看 loom-evm 代码即可实现独立 reader。
 
 ## 0. 总览
 
