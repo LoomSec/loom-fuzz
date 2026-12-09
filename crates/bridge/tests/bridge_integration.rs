@@ -59,33 +59,62 @@ fn load_raw_bytecode_and_lep_roundtrip_parity() {
     assert_eq!(unit.icfg, lep_unit.icfg);
 }
 
+/// LoomQL pack expressing the TRV bare-calldata forwarding class against `loom-evm v0.21.0`
+/// (`public_entry` + `state_changing_call` + dynamic calldata input without fixed 4-byte selector
+/// + no `caller_checked` guard). Note: `loom-evm v0.21.0` `FeasiblePostDom` soundly recognizes
+/// `require(ok)` on `TrvLikeRouter` and `GuardBoundaryRouter`, eliminating `v0.20`'s `UncheckedCall` FP.
+const TRV_BARE_FORWARD_LQ: &str = r#"
+.include "../generic/auth.lq"
+.decl vuln_arbitrary_call_target(c:contract, f:func, i:node, t:expr).
+vuln_arbitrary_call_target(c, f, i, t) :-
+    public_entry(f, c),
+    state_changing_call(f, i),
+    effect_arg(f, i, "target", t),
+    effect_arg(f, i, "input", data),
+    subterm(f, data, cd), source(f, cd, "calldata"),
+    not bytes_at(f, data, 0, 4, _),
+    not caller_checked(f, i).
+.query vuln_arbitrary_call_target.
+"#;
+
 #[test]
 fn trv_like_detection_raw_dep_and_abi() {
     let path = fixture_path("trv-like/TrvLikeRouter.bin-runtime");
     let bundle = AnalysisBundle::from_runtime_hex_file(&path).expect("load trv-like");
 
-    // 1. Run LoomQL detection across unchecked_call + arbitrary_call + access_control.
-    // Note: in loom-evm v0.20.0, `require(serviceRegistry[service])` satisfies `target_checked`,
-    // so `arbitrary_call` intentionally filters out TrvLikeRouter while `unchecked_call` fires on forwardRequest.
-    let opts = DetectOptions::with_families(vec![
+    // 1. Run LoomQL detection across built-in packs + TRV bare-calldata forwarding query.
+    // In `loom-evm v0.21.0`, `FeasiblePostDom` recognizes `require(ok)` (0 `UncheckedCall` FP),
+    // while `TRV_BARE_FORWARD_LQ` pinpoints `forwardRequest` as `VulnFamily::ArbitraryCall`.
+    let mut opts = DetectOptions::with_families(vec![
         VulnFamily::UncheckedCall,
         VulnFamily::ArbitraryCall,
         VulnFamily::AccessControl,
     ]);
+    opts.custom_pack_sources
+        .push(("trv_bare_forward.lq".into(), TRV_BARE_FORWARD_LQ.into()));
     let analysis = FuzzAnalysis::analyze(bundle, &opts).expect("FuzzAnalysis::analyze");
 
     let fwd_sel = selector_of("forwardRequest(address,bytes)");
     let reg_sel = selector_of("registerService(address)");
 
+    assert!(
+        !analysis
+            .detection
+            .hits
+            .iter()
+            .any(|h| h.family == VulnFamily::UncheckedCall),
+        "loom-evm v0.21.0 FeasiblePostDom must not emit UncheckedCall FP on require(ok)"
+    );
+
     let call_hits: Vec<_> = analysis
         .detection
         .hits
         .iter()
-        .filter(|h| h.family == VulnFamily::UncheckedCall && h.selector == Some(fwd_sel))
+        .filter(|h| h.family == VulnFamily::ArbitraryCall && h.selector == Some(fwd_sel))
         .collect();
     assert!(
         !call_hits.is_empty(),
-        "expected UncheckedCall hit on forwardRequest, got hits: {:?}",
+        "expected ArbitraryCall hit on forwardRequest, got hits: {:?}",
         analysis.detection.hits
     );
     let hit = call_hits[0];
@@ -131,7 +160,9 @@ fn trv_like_detection_raw_dep_and_abi() {
 fn guard_boundary_reduced_product_seeding_and_dictionary() {
     let path = fixture_path("guard-boundary/GuardBoundaryRouter.bin-runtime");
     let bundle = AnalysisBundle::from_runtime_hex_file(&path).expect("load guard-boundary");
-    let opts = DetectOptions::with_families(vec![VulnFamily::UncheckedCall]);
+    let mut opts = DetectOptions::with_families(Vec::new());
+    opts.custom_pack_sources
+        .push(("trv_bare_forward.lq".into(), TRV_BARE_FORWARD_LQ.into()));
     let report = detect_bundle(&bundle, &opts).expect("detect guard-boundary");
 
     let fwd_sel = selector_of("forwardRequest(address,uint256,uint256,bytes)");
@@ -139,7 +170,7 @@ fn guard_boundary_reduced_product_seeding_and_dictionary() {
         .hits
         .iter()
         .find(|h| h.selector == Some(fwd_sel))
-        .expect("expected UncheckedCall hit on GuardBoundaryRouter::forwardRequest");
+        .expect("expected ArbitraryCall hit on GuardBoundaryRouter::forwardRequest");
 
     let abis = recover_contract_abis(&bundle.contracts[0].program);
     let plan = analyze_hit_feasibility(
@@ -319,13 +350,35 @@ fn multi_contract_bundle_and_negative_control() {
 
 #[test]
 fn all_23_packs_execute_cleanly_in_process() {
-    let path = fixture_path("trv-like/TrvLikeRouter.bin-runtime");
-    let bundle = AnalysisBundle::from_runtime_hex_file(&path).expect("load trv-like");
+    let trv_path = fixture_path("trv-like/TrvLikeRouter.bin-runtime");
+    let dep_path = fixture_path("simple/deputy-vault/DeputyVault.bin-runtime");
+    let bundle = AnalysisBundle::load(
+        vec![
+            ContractInput::from_runtime_hex_path(&trv_path)
+                .with_address([0x11u8; 20])
+                .with_role("trv_router"),
+            ContractInput::from_runtime_hex_path(&dep_path)
+                .with_address([0x22u8; 20])
+                .with_role("deputy_vault"),
+        ],
+        Vec::new(),
+    )
+    .expect("load trv-like + deputy-vault");
     let report = detect_bundle(&bundle, &DetectOptions::default()).expect("run all 23 packs");
     assert!(!report.truncated);
     assert!(
-        report.hits.iter().any(|h| h.family == VulnFamily::UncheckedCall),
-        "all-23 pack run should include UncheckedCall hit on TrvLikeRouter"
+        !report
+            .hits
+            .iter()
+            .any(|h| h.contract == 0 && h.family == VulnFamily::UncheckedCall),
+        "loom-evm v0.21.0 FeasiblePostDom must not flag require(ok) on TrvLikeRouter as UncheckedCall"
+    );
+    assert!(
+        report
+            .hits
+            .iter()
+            .any(|h| h.contract == 1 && h.family == VulnFamily::ArbitraryCall),
+        "all-23 pack run must include ArbitraryCall hit on DeputyVault"
     );
 }
 

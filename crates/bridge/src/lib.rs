@@ -1,4 +1,4 @@
-//! `loom-fuzz-bridge` — in-process static-to-dynamic facade over `loom-evm` v0.20 (zero-memory `.lep`).
+//! `loom-fuzz-bridge` — in-process static-to-dynamic facade over `loom-evm` v0.21.0 (Forward Region-MemorySSA `.lep`).
 //!
 //! Exposes clean program-analysis layers to `cegis`, `oracle`, `pocgen`, and `cli`:
 //! 1. [`loader`]: Load `.lep` shards, raw runtime bytecode (bytes/hex), and multi-contract

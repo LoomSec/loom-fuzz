@@ -1,38 +1,43 @@
 #!/usr/bin/env python3
-"""Standalone zero-dependency Archive Node Multi-Contract Harvester for Loom-Synth v0.3.
+"""Standalone zero-dependency Two-Pillar Archive Node Harvester for Loom-Fuzz v0.4.
+
+Implements the `loom-dataset-v0.4` Compact Representation-Independent Two-Pillar Specification
+over `loom-evm v0.21.0` Forward Region-MemorySSA `.lep` binary shards (zero `v0.3` inline
+`ExportedGraph` text-IR bloat, zero `sft_train.jsonl`/`grpo_tasks.jsonl` LLM prompt records).
 
 Designed to run directly on an internal Ethereum Archive Node server using ONLY Python 3
-standard library (zero `pip install` required!), while also integrating cleanly as
-`loom_synth.harvest_archive` when imported inside the `loom_synth` package.
+standard library (zero `pip install` required!), while also importing cleanly as
+`loom_synth.harvest_archive`.
 
 Capabilities:
-  1. `--probe`: Fast RPC capability check (`15s` timeout, `Transfer`-filtered `eth_getLogs`
-     so dense Erigon blocks return in ~45ms) reporting chainId, latest block, latencies,
-     and `debug_traceBlockByNumber` (`callTracer`) vs `trace_block` support.
-  2. Resumable Multi-Contract Value-Extracting Harvester (`--workers N`, `--lep-cache-dir`,
-     `--fork-cache-dir`, `--max-bundle-contracts`):
-       - Parses Geth/Reth `debug_traceBlockByNumber(callTracer)` or Erigon/Nethermind/Parity
-         `trace_block`.
-       - Enforces **Strict Zero-Altcoin-Spend Conservation**: tracks net ERC-20 deltas across
-         EVERY token in receipt `Transfer` logs and accepts a tx ONLY if `net_delta[T] >= 0`
-         for EVERY touched ERC-20 token `T` (eliminating 100% of normal swaps / Permit2 sells)
-         AND zero net ETH+WETH principal is spent AND strictly positive blue-chip numeraire
-         gain (`ETH/WETH/USDC/USDT/DAI/WBTC`, net of gas) is achieved.
-       - Builds a real multi-contract `DeploymentManifest` (`deployment.json`) directly from
-         ALL unique protocol contracts executed in the call tree (preserving `DELEGATECALL`
-         proxy->impl links, caching `eth_getCode` at `B - 1` into deduplicated `code_cache/`),
-         avoiding slow `--auto-topology` RPC storms.
-       - Enforces `QuarantineIndex` (DeFiHackLabs addresses, deployers, codehashes, 1-hop
-         peers) both pre-export and post-`export-graph`.
-       - Snaps strictly to `fork_block = B - 1`, exports `loom-graph@1` via `--manifest`,
-         lifts the call tree (including callback re-entry -> `splice(...)`) into λ_EVM σ*,
-         and runs a **SINGLE batched `loom-fuzz eval-cegis`** evaluating BOTH σ* and ablated
-         CEGIS-repair candidates in one process (keeping ONLY `sat_confirmed` + real
-         `MinimalUnsatCore` repairs).
-       - Packs a self-contained offline Colab transfer bundle (`--pack-tarball`) containing
-         `sft_train.jsonl`, `grpo_tasks.jsonl`, `checkpoint.json`, `fork_cache/`,
-         `lep_cache/`, `manifests/`, `code_cache/`, SHA-256 `bundle_manifest.json`, and
-         optional `bin/loom-fuzz`.
+  1. `--probe`: Fast RPC capability & latency check (`>= 15s` timeout, `Transfer`-filtered
+     `eth_getLogs`) reporting `chain_id`, `latest_block`, and `geth` vs `parity` tracer support.
+  2. **Pillar 1 (`pillar1_trajectories.jsonl`, `~1.5 KB/row`)**:
+     - Scans archive blocks snapped strictly to pre-state `fork_block = B - 1`.
+     - Enforces Strict Zero-Altcoin-Spend conservation (`net_delta[T] >= 0` across every touched
+       ERC-20 token, zero net ETH+WETH principal spent, strictly positive net-of-gas gain).
+     - Enforces `0%` DeFiHackLabs address & runtime `codehash` (`keccak256`) quarantine.
+     - Enforces deterministic `topology_key = sha256(sorted_unique_target_codehashes ||
+       sorted_4byte_selector_multiset)` deduplication (`--max-per-topology`, default `3`),
+       persisted across restarts/eras in `checkpoint.json`.
+     - Persists raw bytecodes to `code_cache/<codehash>.hex`, precompiles `loom-evm v0.21.0`
+       shards to `lep_cache/<codehash>.lep` (skipped in `O(1)` once present), verifies `gt`
+       via `loom-fuzz eval-cegis`, and writes compact `loom-dataset-v0.4` Pillar-1 records.
+  3. **Pillar 2 (`pillar2_clusters.jsonl`, `~1.0 KB/row`, ZERO Z3 / SMT solve at harvest time)**:
+     - Samples multi-contract protocol clusters (`>= 3` distinct non-precompile, non-EOA
+       contracts with non-empty bytecode at `fork_block = B - 1` holding `>= --min-cluster-tvl-eth-equiv`
+       [default `5.0` ETH or canonical blue-chip ERC-20 equivalent]).
+     - Strictly enforces `0%` DeFiHackLabs address & `codehash` quarantine and `topology_key`
+       deduplication (default `2` per cluster topology).
+     - Populates `code_cache/<codehash>.hex`, `fork_cache/block_<B-1>.json` (pinned prestate
+       accounts/balances/codes + storage slots read during the trace), `lep_cache/<codehash>.lep`
+       (`loom-evm v0.21.0`), and `manifests/<cluster_id>.json` with **zero Z3 invocations**.
+  4. **`phase0_1k` Migration Mode (`--migrate-phase0 <src_dir> --out-dir <dst_dir>`)**:
+     - Migrates existing verified `phase0_1k` manifests + `code_cache` + `fork_cache` into
+       compact `v0.4` `pillar1_trajectories.jsonl`, re-keys `code_cache/<codehash>.hex`,
+       symlinks/copies `fork_cache/block_<B-1>.json`, batch-compiles `loom-evm v0.21.0`
+       `lep_cache/<codehash>.lep` shards, enforces `0` quarantine leaks, and rebuilds
+       `checkpoint.json` with `topology_counts`.
 """
 
 from __future__ import annotations
@@ -43,23 +48,36 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterable, Sequence
 
 # =========================================================================
-# Constants & Canonical Ethereum Addresses / Topics
+# Constants, Schema Tags & Canonical Ethereum Addresses
 # =========================================================================
+
+SCHEMA_VERSION = "loom-dataset-v0.4"
+CHECKPOINT_SCHEMA = "loom-harvest-checkpoint-v0.4"
+BUNDLE_FORMAT = "loom-dataset-bundle-v0.4"
+LEP_VERSION = "0.21.0"
+
+DEFAULT_MAX_PER_TOPOLOGY_P1 = 3
+DEFAULT_MAX_PER_TOPOLOGY_P2 = 2
+DEFAULT_MIN_CLUSTER_CONTRACTS = 3
+DEFAULT_MIN_CLUSTER_TVL_ETH_EQUIV = 5.0
 
 TRANSFER_TOPIC0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 ERC1155_SINGLE_TOPIC0 = "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62"
 ERC1155_BATCH_TOPIC0 = "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb"
+
 WETH_MAINNET = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
 USDC_MAINNET = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
 USDT_MAINNET = "0xdac17f958d2ee523a2206206994597c13d831ec7"
@@ -74,6 +92,19 @@ TRACKED_ERC20_TOKENS: dict[str, tuple[str, int]] = {
     WBTC_MAINNET: ("WBTC", 8),
 }
 
+# Conservative ETH-equivalent conversion rates for Pillar-2 cluster TVL estimation.
+BLUECHIP_ETH_EQUIV_RATES: dict[str, tuple[int, float]] = {
+    WETH_MAINNET: (18, 1.0),
+    WBTC_MAINNET: (8, 15.0),
+    USDC_MAINNET: (6, 1.0 / 2500.0),
+    USDT_MAINNET: (6, 1.0 / 2500.0),
+    DAI_MAINNET: (18, 1.0 / 2500.0),
+}
+
+# EIP-1967 proxy storage slots probed when fallback fork_cache hydration runs without prestateTracer.
+EIP1967_IMPL_SLOT_HEX = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
+EIP1967_BEACON_SLOT_HEX = "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50"
+
 _ADDR_RE = re.compile(r"^0x[0-9a-f]{40}$")
 _HASH32_RE = re.compile(r"^(?:0x)?([0-9a-f]{64})$")
 _PRECOMPILES = {f"0x{i:040x}" for i in range(0, 11)}
@@ -82,9 +113,135 @@ ECRECOVER_PRECOMPILE = "0x0000000000000000000000000000000000000001"
 SEL_APPROVE = "0x095ea7b3"
 SEL_TRANSFER = "0xa9059cbb"
 SEL_TRANSFER_FROM = "0x23b872dd"
+SEL_BALANCE_OF = "0x70a08231"
 SEL_WETH_DEPOSIT = "0xd0e30db0"
 SEL_WETH_WITHDRAW = "0x2e1a7d4d"
 MAX_APPROVE_UINT = str((1 << 255) - 1)
+
+
+# =========================================================================
+# Zero-Dependency Pure-Python Ethereum Keccak-256 & Topology Key
+# =========================================================================
+
+_KECCAK_RC: tuple[int, ...] = (
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808A,
+    0x8000000080008000,
+    0x000000000000808B,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008A,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000A,
+    0x000000008000808B,
+    0x800000000000008B,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800A,
+    0x800000008000000A,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
+)
+_KECCAK_ROT: tuple[tuple[int, ...], ...] = (
+    (0, 36, 3, 41, 18),
+    (1, 44, 10, 45, 2),
+    (62, 6, 43, 15, 61),
+    (28, 55, 25, 21, 56),
+    (27, 20, 39, 8, 14),
+)
+_MASK64 = (1 << 64) - 1
+
+
+def _rol64(x: int, n: int) -> int:
+    return ((x << n) | (x >> (64 - n))) & _MASK64 if n else x
+
+
+def _keccak256_pure(data: bytes) -> bytes:
+    """Computes Ethereum pre-FIPS Keccak-256 (0x01 sponge padding) using pure Python stdlib."""
+    rate = 136  # 1088-bit rate for 256-bit Keccak
+    state = [0] * 25
+    padded = bytearray(data)
+    padded.append(0x01)
+    rem = len(padded) % rate
+    if rem:
+        padded.extend(b"\x00" * (rate - rem))
+    padded[-1] ^= 0x80
+
+    for off in range(0, len(padded), rate):
+        for i in range(17):
+            state[i] ^= int.from_bytes(padded[off + i * 8 : off + (i + 1) * 8], "little")
+        for rc in _KECCAK_RC:
+            c0 = state[0] ^ state[5] ^ state[10] ^ state[15] ^ state[20]
+            c1 = state[1] ^ state[6] ^ state[11] ^ state[16] ^ state[21]
+            c2 = state[2] ^ state[7] ^ state[12] ^ state[17] ^ state[22]
+            c3 = state[3] ^ state[8] ^ state[13] ^ state[18] ^ state[23]
+            c4 = state[4] ^ state[9] ^ state[14] ^ state[19] ^ state[24]
+            d0 = c4 ^ _rol64(c1, 1)
+            d1 = c0 ^ _rol64(c2, 1)
+            d2 = c1 ^ _rol64(c3, 1)
+            d3 = c2 ^ _rol64(c4, 1)
+            d4 = c3 ^ _rol64(c0, 1)
+            for y5 in (0, 5, 10, 15, 20):
+                state[y5] ^= d0
+                state[y5 + 1] ^= d1
+                state[y5 + 2] ^= d2
+                state[y5 + 3] ^= d3
+                state[y5 + 4] ^= d4
+            b = [0] * 25
+            for x in range(5):
+                rot_x = _KECCAK_ROT[x]
+                for y in range(5):
+                    b[y + 5 * ((2 * x + 3 * y) % 5)] = _rol64(state[x + 5 * y], rot_x[y])
+            for base in (0, 5, 10, 15, 20):
+                b0, b1, b2, b3, b4 = b[base], b[base + 1], b[base + 2], b[base + 3], b[base + 4]
+                state[base] = b0 ^ ((~b1 & _MASK64) & b2)
+                state[base + 1] = b1 ^ ((~b2 & _MASK64) & b3)
+                state[base + 2] = b2 ^ ((~b3 & _MASK64) & b4)
+                state[base + 3] = b3 ^ ((~b4 & _MASK64) & b0)
+                state[base + 4] = b4 ^ ((~b0 & _MASK64) & b1)
+            state[0] ^= rc
+
+    return b"".join(state[i].to_bytes(8, "little") for i in range(4))
+
+
+def _resolve_fast_keccak256() -> Any:
+    """Selects an optional C-accelerated Ethereum Keccak-256 backend if installed, else pure Python stdlib."""
+    for mod_name in ("Crypto.Hash.keccak", "Cryptodome.Hash.keccak"):
+        try:
+            mod = __import__(mod_name, fromlist=["new"])
+            probe = mod.new(digest_bits=256, data=b"loom").digest()
+            if probe == _keccak256_pure(b"loom"):
+                return lambda data, _m=mod: _m.new(digest_bits=256, data=data).digest()
+        except Exception:
+            continue
+    try:
+        from eth_hash.auto import keccak as _eth_keccak  # type: ignore[import-not-found]
+
+        if _eth_keccak(b"loom") == _keccak256_pure(b"loom"):
+            return _eth_keccak
+    except Exception:
+        pass
+    return _keccak256_pure
+
+
+_FAST_KECCAK256 = _resolve_fast_keccak256()
+
+
+def keccak256(data: bytes) -> bytes:
+    """Computes Ethereum pre-FIPS Keccak-256 (C-accelerated when available, pure-Python stdlib fallback)."""
+    return _FAST_KECCAK256(bytes(data))
+
+
+def keccak256_hex(data: bytes) -> str:
+    """Returns `0x`-prefixed lowercase 64-hex Ethereum Keccak-256 digest."""
+    return "0x" + keccak256(data).hex()
 
 
 def _norm_addr(addr: str | None) -> str | None:
@@ -104,6 +261,8 @@ def _norm_codehash(val: str | None) -> str | None:
     if m:
         return "0x" + m.group(1)
     stem = Path(s).stem
+    if stem.endswith(".icfg"):
+        stem = stem[:-5]
     m2 = _HASH32_RE.match(stem)
     if m2:
         return "0x" + m2.group(1)
@@ -132,9 +291,44 @@ def _selector_from_input(data: str | None) -> str | None:
     return None
 
 
+def era_tag_for_block(block_number: int) -> str:
+    """Returns canonical million-block era tag (e.g. `13M`, `16M`, `19M`, `21M`, `22M`)."""
+    return f"{max(0, int(block_number)) // 1_000_000}M"
+
+
+def collect_step_selectors(steps: Sequence[dict[str, Any]]) -> list[str]:
+    """Collects the ordered multiset of 4-byte selectors across recursive `Step`/`Splice` trees."""
+    sels: list[str] = []
+
+    def walk(items: Sequence[dict[str, Any]]) -> None:
+        for st in items:
+            if not isinstance(st, dict):
+                continue
+            sel = _selector_from_input(st.get("selector"))
+            if sel:
+                sels.append(sel)
+            body = st.get("body")
+            if isinstance(body, list):
+                walk(body)
+
+    walk(steps)
+    return sels
+
+
+def compute_topology_key(
+    codehashes: Iterable[str],
+    selectors: Iterable[str] = (),
+) -> str:
+    """Deterministic `topology_key = 0x || sha256(sorted_unique_target_codehashes || sorted_4byte_selector_multiset)`."""
+    uniq_codehashes = sorted({c for c in (_norm_codehash(ch) for ch in codehashes) if c})
+    sorted_selectors = sorted(s for s in (_selector_from_input(sel) for sel in selectors) if s)
+    canonical = (",".join(uniq_codehashes) + "||" + ",".join(sorted_selectors)).encode("utf-8")
+    return "0x" + hashlib.sha256(canonical).hexdigest()
+
+
 # =========================================================================
 # Quarantine Bridge (reuses `sample_mainnet_rl.QuarantineIndex` when present,
-# with byte-identical stdlib fallback for zero-dep bare Archive Node servers)
+# with byte-identical stdlib fallback for bare Archive Node servers)
 # =========================================================================
 
 
@@ -276,19 +470,29 @@ except Exception:
 QuarantineIndex: Any = _PkgQuarantineIndex if _PkgQuarantineIndex is not None else _StandaloneQuarantineIndex
 
 
-def check_exported_graph_dict_quarantine(quarantine: Any, graph_dict: dict[str, Any]) -> str | None:
-    """Checks EVERY contract address and codehash in a `loom-graph@1` dict against `quarantine`."""
-    for c in graph_dict.get("contracts", []):
+def check_contracts_quarantine(quarantine: Any, contracts: Sequence[dict[str, Any]]) -> str | None:
+    """Checks EVERY contract `{address, codehash}` entry against `quarantine` (addresses & codehashes)."""
+    q_addrs = getattr(quarantine, "addresses", set())
+    q_hashes = getattr(quarantine, "codehashes", set())
+    for idx, c in enumerate(contracts):
         if not isinstance(c, dict):
             continue
-        cid = c.get("id", "?")
+        cid = c.get("id", idx)
         addr = _norm_addr(c.get("address"))
-        if addr and addr in quarantine.addresses:
-            return f"quarantined_graph_contract_addr:c{cid}:{addr}"
+        if addr and addr in q_addrs:
+            return f"quarantined_contract_addr:c{cid}:{addr}"
         ch = _norm_codehash(c.get("codehash"))
-        if ch and ch in quarantine.codehashes:
-            return f"quarantined_graph_contract_codehash:c{cid}:{ch}"
+        if ch and ch in q_hashes:
+            return f"quarantined_contract_codehash:c{cid}:{ch}"
+        reason = quarantine.check_candidate({"address": addr, "codehash": ch})
+        if reason is not None:
+            return reason
     return None
+
+
+def check_exported_graph_dict_quarantine(quarantine: Any, graph_dict: dict[str, Any]) -> str | None:
+    """Checks EVERY contract address and codehash in a temporary `loom-graph@1` dict against `quarantine`."""
+    return check_contracts_quarantine(quarantine, graph_dict.get("contracts") or [])
 
 
 # =========================================================================
@@ -301,7 +505,7 @@ class RpcError(RuntimeError):
 
 
 class RpcClient:
-    """Minimal thread-safe stdlib JSON-RPC 2.0 client (bypasses proxy automatically for loopback)."""
+    """Minimal thread-safe stdlib JSON-RPC 2.0 client (bypasses HTTP proxy automatically for loopback)."""
 
     def __init__(self, rpc_url: str, api_key: str | None = None, timeout_secs: float = 30.0) -> None:
         self.rpc_url = rpc_url
@@ -309,6 +513,7 @@ class RpcClient:
         self.timeout_secs = timeout_secs
         self._req_id = 0
         self._id_lock = threading.Lock()
+        self._cached_chain_id: int | None = None
         self._is_loopback = any(h in rpc_url for h in ("127.0.0.1", "localhost", "[::1]"))
         self._opener = (
             urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -338,6 +543,16 @@ class RpcClient:
         if "error" in body and body["error"] is not None:
             raise RpcError(f"RPC error on {method}: {body['error']}")
         return body.get("result")
+
+    def chain_id(self) -> int:
+        if self._cached_chain_id is not None:
+            return self._cached_chain_id
+        try:
+            cid = _hex_to_int(self.call("eth_chainId", [], timeout_secs=10.0))
+        except Exception:
+            cid = 1
+        self._cached_chain_id = cid if cid > 0 else 1
+        return self._cached_chain_id
 
 
 @dataclass(frozen=True)
@@ -570,7 +785,7 @@ def parse_parity_trace_block(block_number: int, traces: list[dict[str, Any]]) ->
 
 
 def collect_distinct_contracts(frame: CallFrame) -> list[str]:
-    """Returns ordered distinct non-precompile contract addresses invoked in the call tree."""
+    """Returns ordered distinct non-precompile callee addresses invoked in the call tree."""
     seen: set[str] = set()
     ordered: list[str] = []
 
@@ -603,11 +818,7 @@ def collect_all_touched_addresses(tx: TxTrace) -> set[str]:
 
 
 def trace_uses_ecrecover(frame: CallFrame) -> bool:
-    """Returns True if any non-reverted call in `frame`'s subtree invokes precompile `0x01` (ecrecover).
-
-    Protocol-agnostic filter rejecting off-chain ECDSA-signed intents/RFQs/Permit2 orders
-    that cannot be replayed from on-chain state at `fork_block = B - 1`.
-    """
+    """Returns True if any non-reverted call in `frame`'s subtree invokes precompile `0x01` (ecrecover)."""
     if frame.reverted:
         return False
     if frame.callee == ECRECOVER_PRECOMPILE:
@@ -630,15 +841,7 @@ def _receives_reentrant_callback(frame: CallFrame, target_addr: str) -> bool:
 
 
 def detect_attacker_coalition(tx: TxTrace) -> set[str]:
-    """Computes the attacker coalition via transitive closure over linear `CALL` forwarding chains.
-
-    Follows single-child `CALL` wrappers (`EOA -> BotProxy -> BotExec`, never crossing
-    `DELEGATECALL`s to external implementations) until reaching a multi-call orchestrator or
-    flash-swap callback receiver (`EOA -> Bot -> Pool -> Bot.callback -> [...]`).
-    For multi-hop chains (`depth >= 1`), requires the terminal orchestrator to receive a
-    re-entrant callback, return ETH to `tx.tx_sender`, or invoke >= 2 distinct non-transfer
-    callees so public `Router -> Pool` chains are never misclassified as attacker contracts.
-    """
+    """Computes the attacker coalition via transitive closure over linear `CALL` forwarding chains."""
     coalition: set[str] = {tx.tx_sender}
     cur = tx.root
     chain: list[str] = []
@@ -682,7 +885,7 @@ def detect_attacker_coalition(tx: TxTrace) -> set[str]:
 
 
 # =========================================================================
-# 3. Strict Zero-Altcoin-Spend Value-Extraction Filter
+# 3. Strict Zero-Altcoin-Spend Value-Extraction Filter (Pillar 1)
 # =========================================================================
 
 
@@ -714,22 +917,12 @@ def analyze_tx_value_extraction(
     min_profit_wei: int = 10**15,
     tracked_tokens: dict[str, tuple[str, int]] = TRACKED_ERC20_TOKENS,
 ) -> ValueExtractionResult:
-    """Strict Zero-Altcoin-Spend conservation filter for atomic value extraction.
-
-    Tracks net ERC-20 balance deltas across EVERY token address in ALL `Transfer` logs:
-      (a) `net_delta[token] >= 0` for EVERY touched ERC-20 token (zero pre-owned altcoin
-          inventory spent — eliminates 100% of normal swaps / Permit2 sells!),
-      (b) Zero net ETH+WETH principal spent (`eth_call_value_delta + weth_delta >= 0`), AND
-      (c) Strictly positive blue-chip numeraire gain (`ETH`/`WETH`/`USDC`/`USDT`/`DAI`/`WBTC`,
-          net of gas, above `min_profit_wei` for 18-decimal assets).
-    """
+    """Strict Zero-Altcoin-Spend conservation filter for atomic value extraction."""
     contracts = tuple(collect_distinct_contracts(tx.root))
     if tx.root.reverted:
         return ValueExtractionResult(contracts, (tx.tx_sender,), 0, {}, {}, False)
 
-    # Coalition = EOA sender + transitive attacker wrapper/orchestrator contracts.
     coalition_set = detect_attacker_coalition(tx)
-
     eth_call_value_delta = 0
 
     def walk_eth(f: CallFrame) -> None:
@@ -773,7 +966,6 @@ def analyze_tx_value_extraction(
                 in_c = dst in coalition_set
                 out_c = src in coalition_set
                 if len(topics) >= 4:
-                    # ERC-721 Transfer(indexed from, indexed to, indexed tokenId)
                     if out_c and not in_c:
                         spent_nft = True
                     continue
@@ -785,7 +977,6 @@ def analyze_tx_value_extraction(
                 elif out_c and not in_c:
                     all_token_deltas[token_addr] = all_token_deltas.get(token_addr, 0) - amt
             elif t0 in (ERC1155_SINGLE_TOPIC0, ERC1155_BATCH_TOPIC0) and len(topics) >= 4:
-                # ERC-1155 TransferSingle/TransferBatch(indexed operator, indexed from, indexed to, ...)
                 src = _topic_to_addr(topics[2])
                 dst = _topic_to_addr(topics[3])
                 if (src in coalition_set) and (dst not in coalition_set):
@@ -799,12 +990,9 @@ def analyze_tx_value_extraction(
     eth_delta_wei = eth_call_value_delta - gas_cost_wei
     weth_delta = bluechip_deltas.get("WETH", 0)
 
-    # (a) Zero pre-owned ERC-20 / ERC-721 / ERC-1155 inventory spent across EVERY touched asset!
     zero_erc20_spent = (not spent_nft) and all(delta >= 0 for delta in all_token_deltas.values())
-    # (b) Zero net ETH+WETH principal spent (prevents ETH -> USDC normal buys from passing).
     zero_eth_principal_spent = (eth_call_value_delta + weth_delta) >= 0
 
-    # (c) Strictly positive blue-chip numeraire gain (net of gas for ETH/WETH).
     eth_weth_net = eth_delta_wei + weth_delta
     stable_or_btc_gain = (
         (bluechip_deltas.get("USDC", 0) > 0)
@@ -833,29 +1021,51 @@ def analyze_tx_value_extraction(
 
 
 # =========================================================================
-# 4. Call-Tree Multi-Contract `deployment.json` Builder & Bytecode Disk Cache
+# 4. Content-Addressed (`keccak256`) Bytecode Cache, `.lep` Compiler & Manifests
 # =========================================================================
 
 
 class BytecodeDiskCache:
-    """Thread-safe deduplicated `eth_getCode` cache persisting `<sha256>.hex` under `code_cache/`."""
+    """Thread-safe deduplicated `eth_getCode` cache persisting `<keccak256>.hex` under `code_cache/`."""
 
     def __init__(self, code_cache_dir: Path) -> None:
         self.code_cache_dir = code_cache_dir
         self.code_cache_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._addr_block_to_file: dict[tuple[str, int], str | None] = {}
+        self._addr_block_to_entry: dict[tuple[str, int], tuple[str, str] | None] = {}
+        self._bytes_hash_memo: dict[bytes, str] = {}
 
-    def get_or_fetch_code_filename(
+    def ingest_raw_bytes(self, raw_bytes: bytes) -> tuple[str, str]:
+        """Saves `raw_bytes` into `code_cache/<keccak256>.hex` and returns `(codehash_0x, filename)`."""
+        if not raw_bytes:
+            raise ValueError("cannot ingest empty runtime bytecode")
+        sha_key = hashlib.sha256(raw_bytes).digest()
+        with self._lock:
+            ch_no_0x = self._bytes_hash_memo.get(sha_key)
+        if ch_no_0x is None:
+            ch_no_0x = keccak256(raw_bytes).hex()
+            with self._lock:
+                self._bytes_hash_memo[sha_key] = ch_no_0x
+        filename = f"{ch_no_0x}.hex"
+        target = self.code_cache_dir / filename
+        with self._lock:
+            if not target.is_file():
+                tmp = self.code_cache_dir / f".tmp_{ch_no_0x}_{threading.get_ident()}.hex"
+                tmp.write_text("0x" + raw_bytes.hex(), encoding="utf-8")
+                tmp.replace(target)
+        return ("0x" + ch_no_0x, filename)
+
+    def get_or_fetch_code(
         self,
         rpc: RpcClient,
         address: str,
         fork_block: int,
-    ) -> str | None:
+    ) -> tuple[str, str] | None:
+        """Fetches runtime bytecode at `(address, fork_block)` and returns `(codehash_0x, '<keccak256>.hex')`."""
         key = (address.lower(), fork_block)
         with self._lock:
-            if key in self._addr_block_to_file:
-                return self._addr_block_to_file[key]
+            if key in self._addr_block_to_entry:
+                return self._addr_block_to_entry[key]
 
         raw_code = rpc.call("eth_getCode", [address, hex(fork_block)])
         if not raw_code or not isinstance(raw_code, str):
@@ -866,19 +1076,23 @@ class BytecodeDiskCache:
 
         if not code_hex:
             with self._lock:
-                self._addr_block_to_file[key] = None
+                self._addr_block_to_entry[key] = None
             return None
 
-        digest = hashlib.sha256(bytes.fromhex(code_hex)).hexdigest()
-        filename = f"{digest}.hex"
-        target = self.code_cache_dir / filename
+        raw_bytes = bytes.fromhex(code_hex)
+        entry = self.ingest_raw_bytes(raw_bytes)
         with self._lock:
-            if not target.is_file():
-                tmp = self.code_cache_dir / f".tmp_{digest}_{threading.get_ident()}.hex"
-                tmp.write_text("0x" + code_hex, encoding="utf-8")
-                tmp.replace(target)
-            self._addr_block_to_file[key] = filename
-        return filename
+            self._addr_block_to_entry[key] = entry
+        return entry
+
+    def get_or_fetch_code_filename(
+        self,
+        rpc: RpcClient,
+        address: str,
+        fork_block: int,
+    ) -> str | None:
+        res = self.get_or_fetch_code(rpc, address, fork_block)
+        return res[1] if res is not None else None
 
 
 def _has_callback_reentry(frame: CallFrame, coal_set: set[str]) -> bool:
@@ -906,14 +1120,7 @@ def decompose_independent_cycles(
     tx: TxTrace,
     coalition: Sequence[str],
 ) -> list[TxTrace]:
-    """Splits a batched multi-cycle bot tx into independent self-contained callback cycles.
-
-    When an attacker orchestrator invokes >= 2 independent top-level callback-reentrant
-    cycles (e.g. batched multi-pool arbs or RFQ Cycle 0 + pure AMM Cycle 1), emits one
-    minimal `TxTrace` per cycle so each cycle gets its own compact manifest without
-    contract-cap eviction or cross-cycle `ecrecover` shadowing. Single-cycle or flat
-    transactions are returned unchanged as `[tx]`.
-    """
+    """Splits a batched multi-cycle bot tx into independent self-contained callback cycles."""
     coal_set = set(coalition)
     top_calls: list[CallFrame] = []
 
@@ -968,12 +1175,7 @@ def extract_call_tree_topology(
     coalition: Sequence[str],
     max_bundle_contracts: int = 12,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """Extracts `(contracts_with_roles, directed_links)` directly from a transaction call tree.
-
-    Excludes precompiles (`0x00..0a`) and EOA `tx_sender` (and attacker helper bot when
-    non-coalition protocol contracts exist). Preserves `DELEGATECALL` proxy -> impl links
-    as well as cross-contract `CALL`/`STATICCALL` edges between included contracts.
-    """
+    """Extracts `(contracts_with_roles, directed_links)` directly from a transaction call tree."""
     coal_set = set(coalition)
     ordered_addrs: list[str] = []
     seen: set[str] = set()
@@ -989,9 +1191,6 @@ def extract_call_tree_topology(
             seen.add(addr)
             ordered_addrs.append(addr)
 
-    # Pass 1: Prioritize all direct non-STATICCALL protocol contracts invoked by the
-    # attacker coalition (and their immediate DELEGATECALL implementations) so pool/router
-    # targets are never evicted by internal ERC-20 `balanceOf`/`transfer` noise.
     def walk_direct(f: CallFrame) -> None:
         if f.reverted or f.call_type == "STATICCALL":
             return
@@ -1010,7 +1209,6 @@ def extract_call_tree_topology(
 
     walk_direct(tx.root)
 
-    # Pass 2: Collect remaining internal callees, proxies/impls, and directed call links.
     def walk(f: CallFrame) -> None:
         if f.reverted:
             return
@@ -1024,8 +1222,6 @@ def extract_call_tree_topology(
             )
         )
         if f.call_type == "DELEGATECALL" and f.caller in coal_set:
-            # Attacker bot delegating to its own private library executes in attacker storage context;
-            # treat transparently so its child calls to public protocols are captured directly.
             for ch in f.children:
                 walk(ch)
             return
@@ -1058,7 +1254,6 @@ def extract_call_tree_topology(
             role = "peer"
         contracts_with_roles.append((addr, role))
 
-    # Deduplicate directed links strictly within the included contract set (DELEGATECALL links first).
     links: list[tuple[str, str]] = []
     seen_links: set[tuple[str, str]] = set()
     for src, dst in delegate_pairs + call_links:
@@ -1078,8 +1273,8 @@ def build_tx_deployment_manifest(
     bytecode_cache: BytecodeDiskCache,
     sample_id: str,
     max_bundle_contracts: int = 12,
-) -> tuple[Path, list[str]] | None:
-    """Builds a portable `loom-evm` `DeploymentManifest` JSON directly from the call tree."""
+) -> tuple[Path, list[dict[str, str]]] | None:
+    """Builds a portable `DeploymentManifest` JSON and structured `target_contracts` metadata list."""
     contracts_with_roles, raw_links = extract_call_tree_topology(
         tx, coalition, max_bundle_contracts=max_bundle_contracts
     )
@@ -1087,11 +1282,15 @@ def build_tx_deployment_manifest(
         return None
 
     manifest_contracts: list[dict[str, str]] = []
-    live_addrs: list[str] = []
+    target_contracts: list[dict[str, str]] = []
+    live_addrs: set[str] = set()
+
     for addr, role in contracts_with_roles:
-        code_file = bytecode_cache.get_or_fetch_code_filename(rpc, addr, fork_block)
-        if not code_file:
+        fetched = bytecode_cache.get_or_fetch_code(rpc, addr, fork_block)
+        if fetched is None:
             continue
+        codehash_0x, code_file = fetched
+        ch_no_0x = codehash_0x[2:]
         manifest_contracts.append(
             {
                 "address": addr,
@@ -1099,13 +1298,25 @@ def build_tx_deployment_manifest(
                 "role": role,
             }
         )
-        live_addrs.append(addr)
+        target_contracts.append(
+            {
+                "address": addr,
+                "codehash": codehash_0x,
+                "role": role,
+                "lep_relpath": f"lep_cache/{ch_no_0x}.lep",
+                "code_relpath": f"code_cache/{code_file}",
+            }
+        )
+        live_addrs.add(addr)
 
     if not manifest_contracts:
         return None
 
-    live_set = set(live_addrs)
-    manifest_links = [{"from": src, "to": dst} for src, dst in raw_links if src in live_set and dst in live_set]
+    manifest_links = [
+        {"from": src, "to": dst}
+        for src, dst in raw_links
+        if src in live_addrs and dst in live_addrs
+    ]
 
     manifests_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = manifests_dir / f"{sample_id}.json"
@@ -1113,11 +1324,11 @@ def build_tx_deployment_manifest(
         json.dumps({"contracts": manifest_contracts, "links": manifest_links}, indent=2),
         encoding="utf-8",
     )
-    return manifest_path, live_addrs
+    return manifest_path, target_contracts
 
 
 # =========================================================================
-# 5. Mechanical Multi-Contract Call-Tree -> λ_EVM Skeleton Abstraction
+# 5. Mechanical Multi-Contract Call-Tree -> Structured `Step`/`Splice` Witness
 # =========================================================================
 
 
@@ -1139,7 +1350,7 @@ def _render_expr(expr: dict[str, Any]) -> str:
 
 
 def render_skeleton_dict(skeleton: dict[str, Any]) -> str:
-    """Renders a §7.2 `SkeletonProgram` JSON dict to canonical λ_EVM source text."""
+    """Renders a structured `Step`/`Splice` program dict to canonical human-readable trace notation."""
 
     def render_step(st: dict[str, Any]) -> str:
         k = st["kind"]
@@ -1176,15 +1387,9 @@ def abstract_call_tree_to_lambda_evm(
     goal: dict[str, Any] | None = None,
     max_steps: int = 12,
 ) -> tuple[str, dict[str, Any]]:
-    """Mechanically lifts a real multi-contract call tree into a symbolic-hole λ_EVM skeleton.
-
-    - Inherits `DELEGATECALL` implementation ABIs onto proxy contracts.
-    - Uses a single canonical execution principal (`callback` when any splice is present,
-      else `attacker`) directly during lifting.
-    - Derives `ERC20.approve` preconditions from trace-observed `transferFrom(from in coalition)`
-      and causal `WETH.deposit` preconditions when lifted steps spend WETH before receiving WETH.
-    """
+    """Lifts a multi-contract call tree into a structured `Step`/`Splice` witness tree with concrete calldatas/values."""
     addr_to_cid: dict[str, int] = {}
+    cid_to_addr: dict[int, str] = {}
     entry_arity: dict[tuple[int, str], int] = {}
     entry_param_types: dict[tuple[int, str], list[str]] = {}
     call_sites: dict[tuple[int, str], list[int]] = {}
@@ -1196,6 +1401,7 @@ def abstract_call_tree_to_lambda_evm(
         addr = _norm_addr(c.get("address"))
         if addr:
             addr_to_cid[addr] = cid
+            cid_to_addr[cid] = addr
         for ent in c.get("entries", []):
             sel = str(ent["selector"]).lower()
             params = ent.get("params") or []
@@ -1222,7 +1428,6 @@ def abstract_call_tree_to_lambda_evm(
             if key is not None:
                 effectful_entries.add(key)
 
-    # Proxy ABI inheritance: propagate DELEGATECALL implementation ABI entries onto their proxy cid.
     proxy_impl_pairs: set[tuple[int, int]] = set()
 
     def _collect_delegate_pairs(f: CallFrame) -> None:
@@ -1274,8 +1479,14 @@ def abstract_call_tree_to_lambda_evm(
         word = raw[8 + word_idx * 64 : 8 + (word_idx + 1) * 64].lower()
         return ("0x" + word[24:]) if len(word) == 64 else None
 
+    def _compact_calldata(calldata_hex: str) -> str:
+        s = calldata_hex.strip().lower()
+        if not s.startswith("0x"):
+            s = "0x" + s
+        # Bound pathological multi-KB calldata blobs so every row stays compact (< 4 KB/row).
+        return s if len(s) <= 1026 else s[:1026]
+
     def is_effectful_frame(frame: CallFrame, cid: int, sel: str) -> bool:
-        """Pure effect slice: filters out read-only STATICCALL / zero-write zero-call view frames."""
         if frame.call_type == "STATICCALL":
             return False
         if frame.value_wei > 0:
@@ -1300,7 +1511,6 @@ def abstract_call_tree_to_lambda_evm(
             word_hex = raw[8 + i * 64 : 8 + (i + 1) * 64].lower()
             pty = ptypes[i] if i < len(ptypes) else ""
             if len(word_hex) == 64:
-                # EVM masks `address` operands to the low 160 bits (tolerating dirty high bytes in packed calldata).
                 low160 = "0x" + word_hex[24:]
                 if low160 in addr_to_cid:
                     args.append({"kind": "contract", "id": addr_to_cid[low160]})
@@ -1308,8 +1518,6 @@ def abstract_call_tree_to_lambda_evm(
                 if low160 in attackers:
                     args.append({"kind": "role", "role": actor_role})
                     continue
-                # Preserve discrete boolean/direction control words (`0` / `1`, e.g. `zeroForOne`,
-                # `amount0Out = 0`) without memorizing any continuous monetary constant.
                 if word_hex in ("0" * 64, "0" * 63 + "1") and pty not in ("bytes", "string") and not pty.endswith("[]"):
                     args.append({"kind": "uint", "value": "1" if word_hex.endswith("1") else "0"})
                     continue
@@ -1346,7 +1554,6 @@ def abstract_call_tree_to_lambda_evm(
             scan(ch, False)
         return reentries
 
-    # Trace-derived ERC20.approve(spender, MAX) precondition closure.
     approved_pairs: set[tuple[int, int]] = set()
 
     def collect_required_approvals(frame: CallFrame) -> list[tuple[int, int]]:
@@ -1355,7 +1562,6 @@ def abstract_call_tree_to_lambda_evm(
         def scan(f: CallFrame) -> None:
             if f.reverted or f.call_type == "STATICCALL":
                 return
-            # Do not descend into attacker callbacks (each callback step manages its own preconditions).
             if f.callee in attackers:
                 return
             if (
@@ -1378,17 +1584,26 @@ def abstract_call_tree_to_lambda_evm(
         return needed
 
     def make_approve_step(tok_cid: int, spender_cid: int) -> dict[str, Any]:
+        spender_addr = cid_to_addr.get(spender_cid, "0x" + "0" * 40)
+        approve_cd = (
+            SEL_APPROVE
+            + "0" * 24
+            + spender_addr.removeprefix("0x")
+            + f"{int(MAX_APPROVE_UINT):064x}"
+        )
         return {
             "kind": "call",
             "contract": tok_cid,
+            "target": cid_to_addr.get(tok_cid, ""),
             "selector": SEL_APPROVE,
             "args": [
                 {"kind": "contract", "id": spender_cid},
                 {"kind": "uint", "value": MAX_APPROVE_UINT},
             ],
+            "value_wei": "0",
+            "calldata_hex": approve_cd,
         }
 
-    # Gather top-level liftable frames first so the canonical execution principal is decided upfront.
     top_frames: list[CallFrame] = []
 
     def gather_top_frames(frame: CallFrame) -> None:
@@ -1405,7 +1620,6 @@ def abstract_call_tree_to_lambda_evm(
             if is_effectful_frame(frame, cid, frame.selector.lower()):
                 top_frames.append(frame)
             return
-        # Only traverse inside attacker-controlled frames (never lift dropped protocol internals).
         if frame.callee in attackers:
             for ch in frame.children:
                 if len(top_frames) >= max_steps:
@@ -1447,10 +1661,13 @@ def abstract_call_tree_to_lambda_evm(
                 step: dict[str, Any] = {
                     "kind": "splice",
                     "contract": cid,
+                    "target": frame.callee,
                     "selector": sel,
                     "call_site": cs_id,
                     "body": body_steps,
                     "args": args,
+                    "value_wei": str(frame.value_wei),
+                    "calldata_hex": _compact_calldata(frame.calldata_hex),
                 }
                 if val_expr is not None:
                     step["value"] = val_expr
@@ -1459,8 +1676,11 @@ def abstract_call_tree_to_lambda_evm(
         step = {
             "kind": "call",
             "contract": cid,
+            "target": frame.callee,
             "selector": sel,
             "args": args,
+            "value_wei": str(frame.value_wei),
+            "calldata_hex": _compact_calldata(frame.calldata_hex),
         }
         if val_expr is not None:
             step["value"] = val_expr
@@ -1472,9 +1692,6 @@ def abstract_call_tree_to_lambda_evm(
             break
         steps.extend(lift_graph_frame(tf, depth=0))
 
-    # Causal ETH -> WETH precondition closure: walk the trace of lifted frames in execution order
-    # and prepend `WETH.deposit{value: ?v}()` iff the coalition spends/withdraws WETH before
-    # receiving any WETH in the transaction.
     weth_cid = addr_to_cid.get(WETH_MAINNET)
     if weth_cid is not None and steps and len(steps) < max_steps:
         weth_received = False
@@ -1524,9 +1741,12 @@ def abstract_call_tree_to_lambda_evm(
                 {
                     "kind": "call",
                     "contract": weth_cid,
+                    "target": WETH_MAINNET,
                     "selector": SEL_WETH_DEPOSIT,
                     "args": [],
                     "value": next_val_hole(),
+                    "value_wei": "0",
+                    "calldata_hex": SEL_WETH_DEPOSIT,
                 },
             )
 
@@ -1535,51 +1755,126 @@ def abstract_call_tree_to_lambda_evm(
     return render_skeleton_dict(skeleton_dict), skeleton_dict
 
 
-def generate_ablated_skeletons(skeleton_dict: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    """Produces ablated skeletons (drop 1 step or flatten 1 splice) to mine real `MinimalUnsatCore`s."""
-    steps = skeleton_dict.get("steps") or []
-    goal = skeleton_dict.get("goal")
-    ablated: list[tuple[str, dict[str, Any]]] = []
-
-    for idx, st in enumerate(steps):
-        if st.get("kind") == "splice":
-            flat_call: dict[str, Any] = {
-                "kind": "call",
-                "contract": st["contract"],
-                "selector": st["selector"],
-                "args": list(st.get("args") or []),
-            }
-            if st.get("value") is not None:
-                flat_call["value"] = st["value"]
-            new_steps = list(steps[:idx]) + [flat_call] + list(steps[idx + 1 :])
-            ablated.append((f"flatten_splice_{idx}", {"goal": goal, "steps": new_steps}))
-            break
-
-    if len(steps) >= 2:
-        ablated.append(("drop_step_0", {"goal": goal, "steps": list(steps[1:])}))
-
-    if not ablated and len(steps) == 1 and steps[0].get("kind") == "call" and steps[0].get("args"):
-        st0 = json.loads(json.dumps(steps[0]))
-        st0["args"][0] = {"kind": "uint", "value": "0"}
-        ablated.append(("zero_arg_0", {"goal": goal, "steps": [st0]}))
-
-    return ablated
-
-
 # =========================================================================
-# 6. Subprocess Bridges (`loom-fuzz export-graph` & Single-Batch `eval-cegis`)
+# 6. Subprocess Bridges (`loom-fuzz` `.lep` Compilation & Pillar-1 Oracle Gate)
 # =========================================================================
 
 
-def _subprocess_env(rpc_url: str, api_key: str | None, lep_cache_dir: Path | None) -> dict[str, str]:
+def _subprocess_env(rpc_url: str | None, api_key: str | None, lep_cache_dir: Path | None) -> dict[str, str]:
     env = dict(os.environ)
-    if any(h in rpc_url for h in ("127.0.0.1", "localhost", "[::1]")):
+    if not rpc_url or any(h in rpc_url for h in ("127.0.0.1", "localhost", "[::1]")):
+        for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            env.pop(proxy_var, None)
         env["NO_PROXY"] = "127.0.0.1,localhost"
     if api_key:
         env["BLOCKMACHINE_API_KEY"] = api_key
     if lep_cache_dir is not None:
         env["LOOM_LEP_CACHE_DIR"] = str(lep_cache_dir)
     return env
+
+
+def ensure_lep_shards_compiled(
+    loom_fuzz_bin: Path,
+    target_contracts: Sequence[dict[str, str]],
+    code_cache_dir: Path,
+    lep_cache_dir: Path,
+    *,
+    batch_size: int = 8,
+    max_workers: int | None = None,
+    timeout_secs: int = 120,
+) -> int:
+    """Compiles uncached `code_cache/<codehash>.hex` bytecodes into `loom-evm v0.21.0` `lep_cache/<codehash>.lep`.
+
+    Skips in `O(1)` when every `<codehash>.lep` already exists on disk (zero subprocess overhead).
+    Defaults to 1-contract manifests compiled concurrently across worker threads so each contract
+    skips multi-contract `.lq` cross-products in `O(1)` (`min_contracts_required`) and never suffers
+    multi-contract batch timeouts.
+    """
+    lep_cache_dir.mkdir(parents=True, exist_ok=True)
+    missing: list[tuple[str, Path]] = []
+    seen_ch: set[str] = set()
+
+    for idx, entry in enumerate(target_contracts):
+        ch_0x = _norm_codehash(entry.get("codehash"))
+        if not ch_0x or ch_0x in seen_ch:
+            continue
+        seen_ch.add(ch_0x)
+        ch_no_0x = ch_0x[2:]
+        lep_file = lep_cache_dir / f"{ch_no_0x}.lep"
+        if lep_file.is_file() and lep_file.stat().st_size > 0:
+            continue
+        hex_file = code_cache_dir / f"{ch_no_0x}.hex"
+        if not hex_file.is_file():
+            code_rel = entry.get("code_relpath") or ""
+            alt = code_cache_dir / Path(code_rel).name
+            if alt.is_file():
+                hex_file = alt
+            else:
+                continue
+        addr = _norm_addr(entry.get("address")) or f"0x{(idx + 1):040x}"
+        missing.append((addr, hex_file.resolve()))
+
+    if not missing:
+        return 0
+
+    env = _subprocess_env(None, None, lep_cache_dir)
+
+    def _compile_batch(batch: list[tuple[str, Path]]) -> bool:
+        with tempfile.TemporaryDirectory(prefix="loom_lep_batch_") as td:
+            td_path = Path(td)
+            mf_path = td_path / "batch_manifest.json"
+            out_path = td_path / "unused_graph.json"
+            mf_contracts = [
+                {"address": addr, "shard": str(hpath), "role": "peer"}
+                for addr, hpath in batch
+            ]
+            mf_path.write_text(
+                json.dumps({"contracts": mf_contracts, "links": []}),
+                encoding="utf-8",
+            )
+            cmd = [
+                str(loom_fuzz_bin),
+                "export-graph",
+                "--manifest",
+                str(mf_path),
+                "--lep-cache-dir",
+                str(lep_cache_dir),
+                "--out",
+                str(out_path),
+            ]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_secs,
+                    env=env,
+                    check=False,
+                )
+                return proc.returncode == 0
+            except subprocess.TimeoutExpired:
+                return False
+
+    def _compile_chunk(chunk: list[tuple[str, Path]]) -> int:
+        cnt = 0
+        if _compile_batch(chunk):
+            for _, hpath in chunk:
+                if (lep_cache_dir / f"{hpath.stem}.lep").is_file():
+                    cnt += 1
+        elif len(chunk) > 1:
+            for item in chunk:
+                if _compile_batch([item]) and (lep_cache_dir / f"{item[1].stem}.lep").is_file():
+                    cnt += 1
+        return cnt
+
+    step = max(1, batch_size)
+    chunks = [missing[start : start + step] for start in range(0, len(missing), step)]
+    eff_workers = max_workers if max_workers is not None else min(len(chunks), os.cpu_count() or 8, 16)
+    if eff_workers <= 1 or len(chunks) <= 1:
+        return sum(_compile_chunk(ch) for ch in chunks)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
+        return sum(pool.map(_compile_chunk, chunks))
 
 
 def run_export_graph(
@@ -1593,7 +1888,7 @@ def run_export_graph(
     lep_cache_dir: Path | None = None,
     timeout_secs: int = 120,
 ) -> dict[str, Any]:
-    """Invokes `loom-fuzz export-graph --manifest <deployment.json> --fork --fork-block <B-1>`."""
+    """Invokes `loom-fuzz export-graph` transiently in memory (never serialized to dataset JSONL)."""
     cmd = [
         str(loom_fuzz_bin),
         "export-graph",
@@ -1637,7 +1932,7 @@ def run_eval_cegis(
     smt_timeout_ms: int = 5000,
     timeout_secs: int = 120,
 ) -> list[dict[str, Any]]:
-    """Invokes ONE batched `loom-fuzz eval-cegis --manifest <deployment.json> --fork --fork-block <B-1>`."""
+    """Invokes `loom-fuzz eval-cegis --manifest <deployment.json> --fork --fork-block <B-1>`."""
     if not requests:
         return []
     cmd = [
@@ -1682,23 +1977,324 @@ def run_eval_cegis(
 
 
 # =========================================================================
-# 7. Resumable Multi-Worker Harvester Loop & Full Offline Transfer Tarball
+# 7. Pillar-2 Zero-Z3 Protocol Cluster TVL & `fork_cache/block_<B-1>.json` Hydration
+# =========================================================================
+
+_FORK_CACHE_LOCKS_GUARD = threading.Lock()
+_FORK_CACHE_FILE_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _get_fork_file_lock(path: Path) -> threading.Lock:
+    resolved = path.resolve()
+    with _FORK_CACHE_LOCKS_GUARD:
+        lk = _FORK_CACHE_FILE_LOCKS.get(resolved)
+        if lk is None:
+            lk = threading.Lock()
+            _FORK_CACHE_FILE_LOCKS[resolved] = lk
+        return lk
+
+
+def estimate_cluster_tvl_eth_equiv(
+    rpc: RpcClient,
+    target_contracts: Sequence[dict[str, str]],
+    fork_block: int,
+    *,
+    early_stop_eth: float | None = None,
+) -> float:
+    """Estimates total ETH + canonical blue-chip token reserve equivalent at `fork_block = B - 1`.
+
+    Excludes canonical blue-chip token contracts themselves (`WETH`, `USDC`, `USDT`, `DAI`, `WBTC`)
+    from counting their own global backing supply as cluster pool TVL.
+    """
+    blk_hex = hex(fork_block)
+    holder_addrs = [
+        c["address"]
+        for c in target_contracts
+        if c.get("address") and c["address"] not in TRACKED_ERC20_TOKENS
+    ]
+    if not holder_addrs:
+        return 0.0
+
+    total_eth = 0.0
+    for addr in holder_addrs:
+        try:
+            bal_wei = _hex_to_int(rpc.call("eth_getBalance", [addr, blk_hex]))
+            total_eth += bal_wei / 1e18
+        except Exception:
+            pass
+        if early_stop_eth is not None and total_eth >= early_stop_eth:
+            return round(total_eth, 6)
+
+    for tok_addr, (decimals, eth_rate) in BLUECHIP_ETH_EQUIV_RATES.items():
+        scale = float(10**decimals)
+        for addr in holder_addrs:
+            calldata = SEL_BALANCE_OF + "0" * 24 + addr.removeprefix("0x")
+            try:
+                res = rpc.call("eth_call", [{"to": tok_addr, "data": calldata}, blk_hex])
+                raw_amt = _hex_to_int(res)
+                if raw_amt > 0:
+                    total_eth += (raw_amt / scale) * eth_rate
+            except Exception:
+                continue
+            if early_stop_eth is not None and total_eth >= early_stop_eth:
+                return round(total_eth, 6)
+
+    return round(total_eth, 6)
+
+
+def hydrate_fork_cache_for_cluster(
+    rpc: RpcClient,
+    tx: TxTrace,
+    fork_block: int,
+    target_contracts: Sequence[dict[str, str]],
+    code_cache_dir: Path,
+    fork_cache_dir: Path,
+) -> Path:
+    """Populates/merges `fork_cache/block_<B-1>.json` in exact Rust `ForkDb` `DiskCacheBlob` format.
+
+    Pins block header (`pinned_block`, `pinned_timestamp`, `chain_id`, `basefee`), every prestate
+    account & storage slot read during `tx` (`debug_traceTransaction` `prestateTracer` when
+    supported), plus explicit balances, nonces, bytecodes, and proxy/low storage slots for all
+    `target_contracts` at `fork_block = B - 1` — requiring ZERO Z3 / SMT solver invocations.
+    """
+    fork_cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_path = fork_cache_dir / f"block_{fork_block}.json"
+    blk_hex = hex(fork_block)
+
+    pinned_timestamp = 1_700_000_000
+    basefee = 20_000_000_000
+    try:
+        blk_obj = rpc.call("eth_getBlockByNumber", [blk_hex, False])
+        if isinstance(blk_obj, dict):
+            ts = _hex_to_int(blk_obj.get("timestamp"))
+            if ts > 0:
+                pinned_timestamp = ts
+            bf = _hex_to_int(blk_obj.get("baseFeePerGas"))
+            if bf > 0:
+                basefee = bf
+    except Exception:
+        pass
+
+    chain_id = rpc.chain_id()
+    new_accounts: dict[str, dict[str, Any]] = {}
+    new_storage: dict[tuple[str, str], str] = {}
+
+    # 1. Fast trace-guided slot & account hydration via `prestateTracer` when supported by node.
+    prestate_ok = False
+    try:
+        pre = rpc.call("debug_traceTransaction", [tx.tx_hash, {"tracer": "prestateTracer"}])
+        if isinstance(pre, dict):
+            prestate_ok = True
+            for raw_addr, info in pre.items():
+                addr = _norm_addr(raw_addr)
+                if not addr or not isinstance(info, dict):
+                    continue
+                bal_hex = hex(_hex_to_int(info.get("balance")))
+                nonce_int = _hex_to_int(info.get("nonce"))
+                code_str = str(info.get("code") or "0x").strip().lower()
+                if not code_str.startswith("0x"):
+                    code_str = "0x" + code_str
+                new_accounts[addr] = {
+                    "balance": bal_hex,
+                    "nonce": nonce_int,
+                    "code": code_str,
+                }
+                slots = info.get("storage")
+                if isinstance(slots, dict):
+                    for sk, sv in slots.items():
+                        slot_hex = hex(_hex_to_int(sk))
+                        val_hex = hex(_hex_to_int(sv))
+                        new_storage[(addr, slot_hex)] = val_hex
+    except Exception:
+        prestate_ok = False
+
+    # 2. Guarantee every target contract in the cluster has exact B - 1 `{balance, nonce, code}`
+    #    (and low/proxy storage slots when `prestateTracer` is unavailable, e.g. Parity-only nodes).
+    for c in target_contracts:
+        addr = _norm_addr(c.get("address"))
+        if not addr:
+            continue
+        ch_0x = _norm_codehash(c.get("codehash"))
+        code_hex = "0x"
+        if ch_0x:
+            hex_path = code_cache_dir / f"{ch_0x[2:]}.hex"
+            if hex_path.is_file():
+                code_hex = hex_path.read_text(encoding="utf-8").strip().lower()
+                if not code_hex.startswith("0x"):
+                    code_hex = "0x" + code_hex
+        if addr not in new_accounts or new_accounts[addr].get("code", "0x") == "0x":
+            bal_int = 0
+            nonce_int = 1
+            try:
+                bal_int = _hex_to_int(rpc.call("eth_getBalance", [addr, blk_hex]))
+            except Exception:
+                pass
+            try:
+                nonce_int = _hex_to_int(rpc.call("eth_getTransactionCount", [addr, blk_hex]))
+            except Exception:
+                pass
+            new_accounts[addr] = {
+                "balance": hex(bal_int),
+                "nonce": nonce_int,
+                "code": code_hex,
+            }
+        if not prestate_ok:
+            probe_slots = [hex(i) for i in range(9)] + [EIP1967_IMPL_SLOT_HEX, EIP1967_BEACON_SLOT_HEX]
+            for s_hex in probe_slots:
+                try:
+                    v = _hex_to_int(rpc.call("eth_getStorageAt", [addr, s_hex, blk_hex]))
+                    if v != 0 or s_hex in ("0x0", "0x1", "0x2"):
+                        new_storage[(addr, hex(_hex_to_int(s_hex)))] = hex(v)
+                except Exception:
+                    continue
+
+    # 3. Thread-safe atomic merge with any existing `fork_cache/block_<B-1>.json` on disk.
+    file_lock = _get_fork_file_lock(cache_path)
+    with file_lock:
+        merged_accounts: dict[str, Any] = {}
+        merged_storage: dict[tuple[str, str], str] = {}
+        block_hashes: list[Any] = []
+        log_keys: list[Any] = []
+        eff_block = fork_block
+        eff_ts = pinned_timestamp
+        eff_cid = chain_id
+        eff_basefee = basefee
+
+        if cache_path.is_file():
+            try:
+                existing = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(existing, dict):
+                    if int(existing.get("pinned_block") or 0) > 0:
+                        eff_block = int(existing["pinned_block"])
+                    if int(existing.get("pinned_timestamp") or 0) > 0:
+                        eff_ts = int(existing["pinned_timestamp"])
+                    if int(existing.get("chain_id") or 0) > 0:
+                        eff_cid = int(existing["chain_id"])
+                    if int(existing.get("basefee") or 0) > 0:
+                        eff_basefee = int(existing["basefee"])
+                    for item in existing.get("accounts") or []:
+                        if isinstance(item, list) and len(item) == 2 and isinstance(item[0], str):
+                            merged_accounts[item[0].lower()] = item[1]
+                    for item in existing.get("storage") or []:
+                        if isinstance(item, list) and len(item) == 3 and isinstance(item[0], str):
+                            merged_storage[(item[0].lower(), hex(_hex_to_int(item[1])))] = hex(_hex_to_int(item[2]))
+                    block_hashes = list(existing.get("block_hashes") or [])
+                    log_keys = list(existing.get("log_keys") or [])
+            except Exception:
+                pass
+
+        for addr, acc in new_accounts.items():
+            prev = merged_accounts.get(addr)
+            if isinstance(prev, dict) and prev.get("code") not in (None, "", "0x") and acc.get("code") == "0x":
+                acc = dict(acc, code=prev["code"])
+            merged_accounts[addr] = acc
+
+        for k_slot, v_val in new_storage.items():
+            merged_storage[k_slot] = v_val
+
+        blob = {
+            "pinned_block": eff_block,
+            "pinned_timestamp": eff_ts,
+            "chain_id": eff_cid,
+            "basefee": eff_basefee,
+            "base_fee_per_gas": eff_basefee,
+            "accounts": [[a, merged_accounts[a]] for a in sorted(merged_accounts)],
+            "storage": [[a, s, merged_storage[(a, s)]] for (a, s) in sorted(merged_storage)],
+            "block_hashes": block_hashes,
+            "log_keys": log_keys,
+        }
+        tmp = cache_path.with_name(f".{cache_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        tmp.write_text(json.dumps(blob), encoding="utf-8")
+        tmp.replace(cache_path)
+
+    return cache_path
+
+
+def extract_pillar2_cluster_topology(
+    tx: TxTrace,
+    max_bundle_contracts: int = 12,
+    min_cluster_contracts: int = DEFAULT_MIN_CLUSTER_CONTRACTS,
+) -> tuple[list[str], list[tuple[str, str]], list[tuple[str, str]]]:
+    """Extracts `(coalition_excluded, contracts_with_roles, links)` for Pillar-2 cluster sampling."""
+    coal = detect_attacker_coalition(tx)
+    contracts, links = extract_call_tree_topology(
+        tx, sorted(coal), max_bundle_contracts=max_bundle_contracts
+    )
+    if len(contracts) >= min_cluster_contracts:
+        return sorted(coal), contracts, links
+    # If depth-0 callee was a public multi-call router rather than a private bot, exclude only EOA `tx_sender`.
+    contracts_eoa, links_eoa = extract_call_tree_topology(
+        tx, [tx.tx_sender], max_bundle_contracts=max_bundle_contracts
+    )
+    return [tx.tx_sender], contracts_eoa, links_eoa
+
+
+# =========================================================================
+# 8. Resumable Two-Pillar Multi-Worker Harvester (`pillar1` + `pillar2`)
 # =========================================================================
 
 
 @dataclass
 class ArchiveHarvestStats:
-    start_block: int
-    end_block: int
-    last_processed_block: int
+    schema: str = CHECKPOINT_SCHEMA
+    lep_version: str = LEP_VERSION
+    pillar_mode: str = "both"
+    start_block: int = 0
+    end_block: int = 0
+    last_processed_block: int = 0
     scanned_blocks: int = 0
     candidate_txs: int = 0
+    candidate_clusters: int = 0
     quarantined_pre: int = 0
     quarantined_post: int = 0
+    topology_skipped: int = 0
+    tvl_rejected: int = 0
     export_failed: int = 0
     eval_rejected: int = 0
-    verified_samples: int = 0
-    repair_samples: int = 0
+    verified_samples: int = 0  # Pillar-1 trajectories written in corpus
+    pillar2_clusters: int = 0  # Pillar-2 clusters written in corpus
+
+
+def _compact_witness_steps_for_jsonl(steps: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Compacts `witness_steps` for JSONL persistence (`< 4 KB/row` even on 9-contract stacks).
+
+    Drops redundant `"target"` (already indexed by `target_contracts[step["contract"]]["address"]`),
+    omits default `"value_wei": "0"`, and trims multi-word trailing bot `bytes` calldata payloads to
+    selector-only when typed `args` are present (or selector + 1 ABI word otherwise).
+    """
+    out: list[dict[str, Any]] = []
+    for st in steps:
+        if not isinstance(st, dict):
+            continue
+        item = dict(st)
+        item.pop("target", None)
+        if item.get("value_wei") in ("0", 0, None):
+            item.pop("value_wei", None)
+        cd = item.get("calldata_hex")
+        if isinstance(cd, str):
+            cap = 10 if item.get("args") else 74
+            if len(cd) > cap:
+                item["calldata_hex"] = cd[:cap]
+        body = item.get("body")
+        if isinstance(body, list):
+            item["body"] = _compact_witness_steps_for_jsonl(body)
+        out.append(item)
+    return out
+
+
+def _resolve_topology_caps(
+    max_per_topology: int | None,
+    max_per_topology_p2: int | None = None,
+) -> tuple[int, int]:
+    """Resolves `(p1_cap, p2_cap)` defaulting to `(3, 2)` when `max_per_topology` is None."""
+    p1_cap = DEFAULT_MAX_PER_TOPOLOGY_P1 if max_per_topology is None else int(max_per_topology)
+    if max_per_topology_p2 is not None:
+        p2_cap = int(max_per_topology_p2)
+    elif max_per_topology is None:
+        p2_cap = DEFAULT_MAX_PER_TOPOLOGY_P2
+    else:
+        p2_cap = int(max_per_topology)
+    return p1_cap, p2_cap
 
 
 def harvest_archive_range(
@@ -1707,11 +2303,17 @@ def harvest_archive_range(
     end_block: int,
     out_dir: Path,
     *,
+    pillar: str = "both",
     loom_fuzz_bin: Path = Path("target/release/loom-fuzz"),
     quarantine: Any = None,
     tracer: str = "auto",
     max_samples: int = 1000,
+    max_clusters: int | None = None,
+    max_per_topology: int | None = None,
+    max_per_topology_p2: int | None = None,
     min_contracts: int = 2,
+    min_cluster_contracts: int = DEFAULT_MIN_CLUSTER_CONTRACTS,
+    min_cluster_tvl_eth_equiv: float = DEFAULT_MIN_CLUSTER_TVL_ETH_EQUIV,
     max_bundle_contracts: int = 12,
     min_profit_wei: str = "1000000000000000",
     smt_timeout_ms: int = 5000,
@@ -1721,9 +2323,17 @@ def harvest_archive_range(
     top_k: int = 0,
     resume: bool = False,
 ) -> ArchiveHarvestStats:
-    """Resumable multi-worker multi-contract archive-node harvester writing verified SFT + GRPO JSONLs."""
+    """Resumable two-pillar archive harvester writing compact `loom-dataset-v0.4` JSONLs."""
     if start_block < 2 or end_block < start_block:
         raise ValueError(f"invalid block range [{start_block}, {end_block}] (start_block must be >= 2)")
+    if pillar not in ("1", "2", "both"):
+        raise ValueError(f"invalid pillar={pillar!r}; expected '1', '2', or 'both'")
+
+    want_p1 = pillar in ("1", "both")
+    want_p2 = pillar in ("2", "both")
+    eff_max_p1 = max_samples if want_p1 else 0
+    eff_max_p2 = (max_clusters if max_clusters is not None else max_samples) if want_p2 else 0
+    p1_topo_cap, p2_topo_cap = _resolve_topology_caps(max_per_topology, max_per_topology_p2)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     eff_fork_cache = fork_cache_dir if fork_cache_dir is not None else (out_dir / "fork_cache")
@@ -1732,18 +2342,28 @@ def harvest_archive_range(
     eff_lep_cache.mkdir(parents=True, exist_ok=True)
     manifests_dir = out_dir / "manifests"
     manifests_dir.mkdir(parents=True, exist_ok=True)
-    bytecode_cache = BytecodeDiskCache(out_dir / "code_cache")
+    code_cache_dir = out_dir / "code_cache"
+    bytecode_cache = BytecodeDiskCache(code_cache_dir)
 
-    sft_path = out_dir / "sft_train.jsonl"
-    grpo_path = out_dir / "grpo_tasks.jsonl"
+    p1_path = out_dir / "pillar1_trajectories.jsonl"
+    p2_path = out_dir / "pillar2_clusters.jsonl"
     ckpt_path = out_dir / "checkpoint.json"
     min_profit_int = int(min_profit_wei)
 
     q = quarantine if quarantine is not None else QuarantineIndex()
 
-    seen_txs: set[str] = set()
+    seen_txs_p1: set[str] = set()
+    seen_txs_p2: set[str] = set()
+    topology_counts: dict[str, int] = {}
+    range_cursors: dict[str, int] = {}
+    range_counts: dict[str, dict[str, int]] = {}
+    range_key = f"{start_block}_{end_block}"
+
     cur_start = start_block
+    window_p1 = 0
+    window_p2 = 0
     stats = ArchiveHarvestStats(
+        pillar_mode=pillar,
         start_block=start_block,
         end_block=end_block,
         last_processed_block=start_block - 1,
@@ -1751,21 +2371,51 @@ def harvest_archive_range(
 
     if resume and ckpt_path.is_file():
         saved = json.loads(ckpt_path.read_text(encoding="utf-8"))
-        cur_start = max(start_block, int(saved.get("last_processed_block", start_block - 1)) + 1)
-        stats.last_processed_block = int(saved.get("last_processed_block", start_block - 1))
         stats.scanned_blocks = int(saved.get("scanned_blocks", 0))
         stats.candidate_txs = int(saved.get("candidate_txs", 0))
+        stats.candidate_clusters = int(saved.get("candidate_clusters", 0))
         stats.quarantined_pre = int(saved.get("quarantined_pre", 0))
         stats.quarantined_post = int(saved.get("quarantined_post", 0))
+        stats.topology_skipped = int(saved.get("topology_skipped", 0))
+        stats.tvl_rejected = int(saved.get("tvl_rejected", 0))
         stats.export_failed = int(saved.get("export_failed", 0))
         stats.eval_rejected = int(saved.get("eval_rejected", 0))
-        stats.verified_samples = int(saved.get("verified_samples", 0))
-        stats.repair_samples = int(saved.get("repair_samples", 0))
-        seen_txs = set(saved.get("seen_tx_hashes") or [])
+        stats.verified_samples = int(saved.get("verified_samples", saved.get("pillar1_written", 0)))
+        stats.pillar2_clusters = int(saved.get("pillar2_clusters", saved.get("pillar2_written", 0)))
+        seen_txs_p1 = set(saved.get("seen_tx_hashes") or [])
+        seen_txs_p2 = set(saved.get("seen_p2_tx_hashes") or [])
+        for tk, cnt in (saved.get("topology_counts") or {}).items():
+            if isinstance(tk, str) and isinstance(cnt, int) and cnt > 0:
+                topology_counts[tk] = cnt
+        for rk, rv in (saved.get("range_cursors") or {}).items():
+            if isinstance(rk, str) and isinstance(rv, int):
+                range_cursors[rk] = rv
+        for rk, rc_dict in (saved.get("range_counts") or {}).items():
+            if isinstance(rk, str) and isinstance(rc_dict, dict):
+                range_counts[rk] = {
+                    "p1": int(rc_dict.get("p1", 0)),
+                    "p2": int(rc_dict.get("p2", 0)),
+                }
+
+        saved_start = int(saved.get("start_block", 0))
+        saved_last = int(saved.get("last_processed_block", 0))
+        if range_key in range_cursors:
+            cur_start = max(start_block, range_cursors[range_key] + 1)
+            stats.last_processed_block = range_cursors[range_key]
+            rc = range_counts.get(range_key) or {}
+            window_p1 = int(rc.get("p1", 0))
+            window_p2 = int(rc.get("p2", 0))
+        elif saved_start == start_block and (start_block - 1) <= saved_last <= end_block:
+            cur_start = max(start_block, saved_last + 1)
+            stats.last_processed_block = saved_last
+            prev_end = int(saved.get("end_block", 0))
+            prev_rc = range_counts.get(f"{saved_start}_{prev_end}") or {}
+            window_p1 = int(prev_rc.get("p1", stats.verified_samples))
+            window_p2 = int(prev_rc.get("p2", stats.pillar2_clusters))
 
     eff_tracer = tracer
     if eff_tracer == "auto":
-        probe = probe_archive_node(rpc, probe_block=cur_start)
+        probe = probe_archive_node(rpc, probe_block=min(cur_start, end_block))
         eff_tracer = probe.recommended_tracer
         if eff_tracer == "none":
             raise RuntimeError(
@@ -1774,30 +2424,50 @@ def harvest_archive_range(
 
     io_lock = threading.Lock()
 
+    def _window_done() -> bool:
+        p1_done = (not want_p1) or (window_p1 >= eff_max_p1)
+        p2_done = (not want_p2) or (window_p2 >= eff_max_p2)
+        return p1_done and p2_done
+
+    def _topology_at_cap(topo_key: str, cap: int) -> bool:
+        if cap <= 0:
+            return False
+        with io_lock:
+            return topology_counts.get(topo_key, 0) >= cap
+
     def save_ckpt() -> None:
+        range_cursors[range_key] = stats.last_processed_block
+        range_counts[range_key] = {"p1": window_p1, "p2": window_p2}
         payload = asdict(stats)
-        payload["seen_tx_hashes"] = sorted(seen_txs)
+        payload["topology_counts"] = dict(sorted(topology_counts.items()))
+        payload["unique_topologies"] = len(topology_counts)
+        payload["range_cursors"] = dict(sorted(range_cursors.items()))
+        payload["range_counts"] = dict(sorted(range_counts.items()))
+        payload["seen_tx_hashes"] = sorted(seen_txs_p1)
+        payload["seen_p2_tx_hashes"] = sorted(seen_txs_p2)
         tmp = ckpt_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         tmp.replace(ckpt_path)
 
-    def process_candidate(
+    def process_p1_candidate(
         blk: int,
         tx: TxTrace,
         val_res: ValueExtractionResult,
-    ) -> tuple[str, dict[str, Any] | None]:
-        """Worker task: cycle decomposition -> manifest -> export-graph -> post-quarantine -> single batched eval-cegis."""
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Worker task for Pillar 1: cycle split -> manifest -> quarantine -> topology cap -> single `gt` `eval-cegis`."""
         fork_block = blk - 1
-        base_sample_id = f"archive_b{blk}_{tx.tx_hash[2:14]}"
+        base_task_id = f"archive_b{blk}_{tx.tx_hash[2:14]}"
         cycles = [c for c in decompose_independent_cycles(tx, val_res.coalition) if not trace_uses_ecrecover(c.root)]
         if not cycles:
-            return ("eval_rejected", None)
+            return ("eval_rejected", [])
 
         goal_dict = {"kind": "econ", "min_profit_wei": min_profit_wei}
         saw_export_failure = False
+        saw_topo_skip = False
+        verified_rows: list[dict[str, Any]] = []
 
         for c_idx, cycle_tx in enumerate(cycles):
-            sample_id = base_sample_id if len(cycles) == 1 else f"{base_sample_id}_c{c_idx}"
+            task_id = base_task_id if len(cycles) == 1 else f"{base_task_id}_c{c_idx}"
             try:
                 built = build_tx_deployment_manifest(
                     rpc=rpc,
@@ -1806,17 +2476,25 @@ def harvest_archive_range(
                     fork_block=fork_block,
                     manifests_dir=manifests_dir,
                     bytecode_cache=bytecode_cache,
-                    sample_id=sample_id,
+                    sample_id=task_id,
                     max_bundle_contracts=max_bundle_contracts,
                 )
             except Exception:
                 saw_export_failure = True
                 continue
-            if built is None:
+            if built is None or len(built[1]) < min_contracts:
+                if built is not None:
+                    built[0].unlink(missing_ok=True)
                 saw_export_failure = True
                 continue
-            manifest_path, live_addrs = built
+            manifest_path, target_contracts = built
 
+            # Strict Pre-Export Codehash & Address Quarantine Check!
+            if check_contracts_quarantine(q, target_contracts) is not None:
+                manifest_path.unlink(missing_ok=True)
+                return ("quarantined_post", [])
+
+            # Export graph transiently in memory (also compiles `v0.21.0` `lep_cache/<codehash>.lep` shards).
             try:
                 graph_dict = run_export_graph(
                     loom_fuzz_bin=loom_fuzz_bin,
@@ -1832,26 +2510,37 @@ def harvest_archive_range(
                 saw_export_failure = True
                 continue
 
-            # Strict Post-Export Quarantine: fail closed for the entire tx if ANY contract/1-hop peer collides.
             if check_exported_graph_dict_quarantine(q, graph_dict) is not None:
                 manifest_path.unlink(missing_ok=True)
-                return ("quarantined_post", None)
+                return ("quarantined_post", [])
 
-            sk_src, sk_dict = abstract_call_tree_to_lambda_evm(
+            _, sk_dict = abstract_call_tree_to_lambda_evm(
                 cycle_tx.root,
                 graph_dict,
                 attacker_addrs=set(val_res.coalition),
                 goal=goal_dict,
             )
-            if not sk_dict["steps"]:
+            witness_steps = sk_dict["steps"]
+            if not witness_steps:
                 manifest_path.unlink(missing_ok=True)
                 continue
 
-            # SINGLE batched `loom-fuzz eval-cegis` evaluating main skeleton + all ablated repairs in 1 process.
-            ablated = generate_ablated_skeletons(sk_dict)
-            batch_reqs: list[dict[str, Any]] = [{"id": "gt", "skeleton": sk_dict, "goal": goal_dict}]
-            for ab_name, ab_sk in ablated:
-                batch_reqs.append({"id": ab_name, "skeleton": ab_sk, "goal": goal_dict})
+            topo_key = compute_topology_key(
+                [c["codehash"] for c in target_contracts],
+                collect_step_selectors(witness_steps),
+            )
+            if _topology_at_cap(topo_key, p1_topo_cap):
+                manifest_path.unlink(missing_ok=True)
+                saw_topo_skip = True
+                continue
+
+            # Ensure `.lep` shards exist (fast `O(1)` no-op when `export-graph` already populated `lep_cache/`).
+            ensure_lep_shards_compiled(
+                loom_fuzz_bin=loom_fuzz_bin,
+                target_contracts=target_contracts,
+                code_cache_dir=code_cache_dir,
+                lep_cache_dir=eff_lep_cache,
+            )
 
             try:
                 eval_results = run_eval_cegis(
@@ -1859,7 +2548,7 @@ def harvest_archive_range(
                     manifest_path=manifest_path,
                     fork_block=fork_block,
                     rpc_url=rpc.rpc_url,
-                    requests=batch_reqs,
+                    requests=[{"id": "gt", "skeleton": sk_dict, "goal": goal_dict}],
                     api_key=rpc.api_key,
                     fork_cache_dir=eff_fork_cache,
                     lep_cache_dir=eff_lep_cache,
@@ -1868,77 +2557,140 @@ def harvest_archive_range(
             except Exception:
                 manifest_path.unlink(missing_ok=True)
                 continue
+
             by_id = {str(r.get("id")): r for r in eval_results}
             gt_res = by_id.get("gt")
             if not (gt_res and gt_res.get("verdict") == "sat_confirmed"):
                 manifest_path.unlink(missing_ok=True)
                 continue
 
-            entry_addr = live_addrs[0]
-            rel_manifest = f"manifests/{manifest_path.name}"
-            sft_direct = {
-                "id": f"{sample_id}_direct",
-                "source": "archive_verified",
-                "kind": "direct",
-                "tx_hash": tx.tx_hash,
-                "source_block": blk,
+            rec = {
+                "schema": SCHEMA_VERSION,
+                "pillar": 1,
+                "lep_version": LEP_VERSION,
+                "task_id": task_id,
+                "era_tag": era_tag_for_block(blk),
+                "block_number": blk,
                 "fork_block": fork_block,
-                "address": entry_addr,
-                "manifest_path": rel_manifest,
-                "num_contracts": len(graph_dict.get("contracts", [])),
-                "econ_delta_wei": gt_res.get("econ_delta_wei"),
-                "graph": graph_dict,
-                "goal": goal_dict,
-                "unsat_history": [],
-                "target_source": sk_src,
-                "target_skeleton": sk_dict,
-            }
-            grpo_rec = {
-                "id": sample_id,
-                "source": "archive_verified",
                 "tx_hash": tx.tx_hash,
-                "address": entry_addr,
-                "manifest_path": rel_manifest,
-                "fork_block": fork_block,
-                "num_contracts": len(graph_dict.get("contracts", [])),
-                "graph": graph_dict,
-                "goal": goal_dict,
+                "topology_key": topo_key,
+                "coalition": list(val_res.coalition),
+                "target_contracts": target_contracts,
+                "manifest_relpath": f"manifests/{manifest_path.name}",
+                "fork_cache_relpath": f"fork_cache/block_{fork_block}.json",
+                "witness_steps": _compact_witness_steps_for_jsonl(witness_steps),
+                "net_profit_wei": str(gt_res.get("econ_delta_wei") or "0"),
             }
-            repairs: list[dict[str, Any]] = []
-            for ab_name, _ in ablated:
-                ab_res = by_id.get(ab_name)
-                if ab_res and ab_res.get("verdict") == "unsat" and isinstance(ab_res.get("unsat_core"), dict):
-                    repairs.append(
-                        {
-                            "id": f"{sample_id}_repair_{ab_name}",
-                            "source": "archive_cegis_repair",
-                            "kind": "cegis_repair",
-                            "tx_hash": tx.tx_hash,
-                            "source_block": blk,
-                            "fork_block": fork_block,
-                            "address": entry_addr,
-                            "manifest_path": rel_manifest,
-                            "num_contracts": len(graph_dict.get("contracts", [])),
-                            "graph": graph_dict,
-                            "goal": goal_dict,
-                            "unsat_history": [ab_res["unsat_core"]],
-                            "target_source": sk_src,
-                            "target_skeleton": sk_dict,
-                        }
-                    )
-            return ("verified", {"sft_direct": sft_direct, "grpo": grpo_rec, "repairs": repairs})
+            verified_rows.append(rec)
+            break
 
-        return ("export_failed" if saw_export_failure else "eval_rejected", None)
+        if verified_rows:
+            return ("verified_p1", verified_rows)
+        if saw_topo_skip:
+            return ("topology_skipped", [])
+        return ("export_failed" if saw_export_failure else "eval_rejected", [])
 
-    mode = "a" if (resume and sft_path.is_file()) else "w"
+    def process_p2_candidate(
+        blk: int,
+        tx: TxTrace,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Worker task for Pillar 2: `>= 3` non-EOA cluster -> quarantine -> topology cap -> TVL -> fork_cache + `.lep` (ZERO Z3!)."""
+        fork_block = blk - 1
+        cluster_id = f"cluster_b{blk}_{tx.tx_hash[2:14]}"
+        coal_excl, _, _ = extract_pillar2_cluster_topology(
+            tx,
+            max_bundle_contracts=max_bundle_contracts,
+            min_cluster_contracts=min_cluster_contracts,
+        )
+        try:
+            built = build_tx_deployment_manifest(
+                rpc=rpc,
+                tx=tx,
+                coalition=coal_excl,
+                fork_block=fork_block,
+                manifests_dir=manifests_dir,
+                bytecode_cache=bytecode_cache,
+                sample_id=cluster_id,
+                max_bundle_contracts=max_bundle_contracts,
+            )
+        except Exception:
+            return ("export_failed", [])
+        if built is None:
+            return ("export_failed", [])
+
+        manifest_path, target_contracts = built
+        if len(target_contracts) < min_cluster_contracts:
+            manifest_path.unlink(missing_ok=True)
+            return ("eval_rejected", [])
+
+        # Strict 0% Address + Runtime Codehash Quarantine!
+        if check_contracts_quarantine(q, target_contracts) is not None:
+            manifest_path.unlink(missing_ok=True)
+            return ("quarantined_post", [])
+
+        topo_key = compute_topology_key([c["codehash"] for c in target_contracts], ())
+        if _topology_at_cap(topo_key, p2_topo_cap):
+            manifest_path.unlink(missing_ok=True)
+            return ("topology_skipped", [])
+
+        tvl_eth = estimate_cluster_tvl_eth_equiv(
+            rpc,
+            target_contracts,
+            fork_block,
+            early_stop_eth=max(min_cluster_tvl_eth_equiv * 2.0, 25.0),
+        )
+        if tvl_eth < min_cluster_tvl_eth_equiv:
+            manifest_path.unlink(missing_ok=True)
+            return ("tvl_rejected", [])
+
+        # Hydrate `fork_cache/block_<B-1>.json` & compile `v0.21.0` `lep_cache/<codehash>.lep` (0 Z3!).
+        try:
+            hydrate_fork_cache_for_cluster(
+                rpc=rpc,
+                tx=tx,
+                fork_block=fork_block,
+                target_contracts=target_contracts,
+                code_cache_dir=code_cache_dir,
+                fork_cache_dir=eff_fork_cache,
+            )
+            ensure_lep_shards_compiled(
+                loom_fuzz_bin=loom_fuzz_bin,
+                target_contracts=target_contracts,
+                code_cache_dir=code_cache_dir,
+                lep_cache_dir=eff_lep_cache,
+            )
+        except Exception:
+            manifest_path.unlink(missing_ok=True)
+            return ("export_failed", [])
+
+        rec = {
+            "schema": SCHEMA_VERSION,
+            "pillar": 2,
+            "lep_version": LEP_VERSION,
+            "task_id": cluster_id,
+            "cluster_id": cluster_id,
+            "era_tag": era_tag_for_block(blk),
+            "block_number": blk,
+            "fork_block": fork_block,
+            "source_tx_hash": tx.tx_hash,
+            "topology_key": topo_key,
+            "tvl_eth_equiv": tvl_eth,
+            "target_contracts": target_contracts,
+            "manifest_relpath": f"manifests/{manifest_path.name}",
+            "fork_cache_relpath": f"fork_cache/block_{fork_block}.json",
+        }
+        return ("verified_p2", [rec])
+
+    p1_mode = "a" if (resume and p1_path.is_file()) else ("w" if want_p1 else "a")
+    p2_mode = "a" if (resume and p2_path.is_file()) else ("w" if want_p2 else "a")
     eff_workers = max(1, workers)
     max_in_flight = max(eff_workers * 2, 4)
 
-    with sft_path.open(mode, encoding="utf-8") as sft_fh, grpo_path.open(mode, encoding="utf-8") as grpo_fh:
+    p1_fh = p1_path.open(p1_mode, encoding="utf-8") if want_p1 else None
+    p2_fh = p2_path.open(p2_mode, encoding="utf-8") if want_p2 else None
+    try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
-            # Cross-block pipelined execution: keeps all `--workers` saturated even when blocks
-            # average ~1 qualifying candidate each, while advancing `last_processed_block` in order.
-            in_flight: dict[concurrent.futures.Future[tuple[str, dict[str, Any] | None]], int] = {}
+            in_flight: dict[concurrent.futures.Future[tuple[str, list[dict[str, Any]]]], int] = {}
             pending_per_block: dict[int, int] = {}
             completed_blocks: set[int] = set()
             next_ckpt_block = cur_start
@@ -1957,6 +2709,7 @@ def harvest_archive_range(
                     save_ckpt()
 
             def drain_completed(wait_one: bool) -> None:
+                nonlocal window_p1, window_p2
                 if not in_flight:
                     return
                 if wait_one:
@@ -1968,26 +2721,50 @@ def harvest_archive_range(
                 for fut in done:
                     blk_of_fut = in_flight.pop(fut)
                     try:
-                        status, payload = fut.result()
+                        status, rows = fut.result()
                     except Exception:
-                        status, payload = ("eval_rejected", None)
+                        status, rows = ("eval_rejected", [])
                     with io_lock:
                         if status == "export_failed":
                             stats.export_failed += 1
                         elif status == "quarantined_post":
                             stats.quarantined_post += 1
+                        elif status == "topology_skipped":
+                            stats.topology_skipped += 1
+                        elif status == "tvl_rejected":
+                            stats.tvl_rejected += 1
                         elif status == "eval_rejected":
                             stats.eval_rejected += 1
-                        elif status == "verified" and payload is not None:
-                            if stats.verified_samples < max_samples:
-                                sft_fh.write(json.dumps(payload["sft_direct"]) + "\n")
-                                for rep in payload["repairs"]:
-                                    sft_fh.write(json.dumps(rep) + "\n")
-                                sft_fh.flush()
-                                grpo_fh.write(json.dumps(payload["grpo"]) + "\n")
-                                grpo_fh.flush()
+                        elif status == "verified_p1" and p1_fh is not None:
+                            for rec in rows:
+                                tk = rec["topology_key"]
+                                if p1_topo_cap > 0 and topology_counts.get(tk, 0) >= p1_topo_cap:
+                                    (out_dir / rec["manifest_relpath"]).unlink(missing_ok=True)
+                                    stats.topology_skipped += 1
+                                    continue
+                                if window_p1 >= eff_max_p1:
+                                    (out_dir / rec["manifest_relpath"]).unlink(missing_ok=True)
+                                    continue
+                                p1_fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                                p1_fh.flush()
+                                topology_counts[tk] = topology_counts.get(tk, 0) + 1
                                 stats.verified_samples += 1
-                                stats.repair_samples += len(payload["repairs"])
+                                window_p1 += 1
+                        elif status == "verified_p2" and p2_fh is not None:
+                            for rec in rows:
+                                tk = rec["topology_key"]
+                                if p2_topo_cap > 0 and topology_counts.get(tk, 0) >= p2_topo_cap:
+                                    (out_dir / rec["manifest_relpath"]).unlink(missing_ok=True)
+                                    stats.topology_skipped += 1
+                                    continue
+                                if window_p2 >= eff_max_p2:
+                                    (out_dir / rec["manifest_relpath"]).unlink(missing_ok=True)
+                                    continue
+                                p2_fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                                p2_fh.flush()
+                                topology_counts[tk] = topology_counts.get(tk, 0) + 1
+                                stats.pillar2_clusters += 1
+                                window_p2 += 1
                         pending_per_block[blk_of_fut] = max(0, pending_per_block.get(blk_of_fut, 1) - 1)
                         advance_checkpoint()
 
@@ -1995,46 +2772,143 @@ def harvest_archive_range(
                 cycles = decompose_independent_cycles(tx, val_res.coalition)
                 return any(not trace_uses_ecrecover(c.root) for c in cycles)
 
-            def submit_block_candidates(
+            def submit_block_work(
                 blk: int,
-                candidates_for_block: list[tuple[TxTrace, ValueExtractionResult]],
-                cand_count: int,
+                p1_cands: list[tuple[TxTrace, ValueExtractionResult]],
+                p2_cands: list[TxTrace],
+                p1_cand_count: int,
+                p2_cand_count: int,
                 q_pre: int,
             ) -> None:
-                filtered_cands: list[tuple[TxTrace, ValueExtractionResult]] = []
+                filtered_p1: list[tuple[TxTrace, ValueExtractionResult]] = []
+                filtered_p2: list[TxTrace] = []
                 with io_lock:
-                    stats.candidate_txs += cand_count
+                    stats.candidate_txs += p1_cand_count
+                    stats.candidate_clusters += p2_cand_count
                     stats.quarantined_pre += q_pre
-                    for tx, val_res in candidates_for_block:
-                        if tx.tx_hash not in seen_txs:
-                            seen_txs.add(tx.tx_hash)
-                            filtered_cands.append((tx, val_res))
-                pending_per_block[blk] = len(filtered_cands)
+                    if want_p1 and window_p1 < eff_max_p1:
+                        for tx, val_res in p1_cands:
+                            if tx.tx_hash not in seen_txs_p1:
+                                seen_txs_p1.add(tx.tx_hash)
+                                filtered_p1.append((tx, val_res))
+                    if want_p2 and window_p2 < eff_max_p2:
+                        for tx in p2_cands:
+                            if tx.tx_hash not in seen_txs_p2:
+                                seen_txs_p2.add(tx.tx_hash)
+                                filtered_p2.append(tx)
+
+                pending_per_block[blk] = len(filtered_p1) + len(filtered_p2)
                 completed_blocks.add(blk)
-                for tx, val_res in filtered_cands:
+
+                for tx, val_res in filtered_p1:
                     while len(in_flight) >= max_in_flight:
                         drain_completed(wait_one=True)
-                    if stats.verified_samples >= max_samples:
-                        pending_per_block[blk] = max(0, pending_per_block[blk] - 1)
+                    if window_p1 >= eff_max_p1:
+                        with io_lock:
+                            pending_per_block[blk] = max(0, pending_per_block[blk] - 1)
                         continue
-                    fut = pool.submit(process_candidate, blk, tx, val_res)
+                    fut = pool.submit(process_p1_candidate, blk, tx, val_res)
                     in_flight[fut] = blk
+
+                for tx in filtered_p2:
+                    while len(in_flight) >= max_in_flight:
+                        drain_completed(wait_one=True)
+                    if window_p2 >= eff_max_p2:
+                        with io_lock:
+                            pending_per_block[blk] = max(0, pending_per_block[blk] - 1)
+                        continue
+                    fut = pool.submit(process_p2_candidate, blk, tx)
+                    in_flight[fut] = blk
+
                 with io_lock:
                     advance_checkpoint()
 
-            def scan_block_top_k(blk: int) -> tuple[int, list[tuple[TxTrace, ValueExtractionResult]], int, int]:
-                """Exact B-1 causality fast scanner: inspects only top-of-block txs `0..top_k`
-                using `eth_getBlockByNumber` + `eth_getTransactionReceipt` + on-demand
-                `debug_traceTransaction` (200x faster than full-block tracing)."""
+            def _classify_traced_txs(
+                tx_traces: list[TxTrace],
+                receipt_lookup: dict[str, dict[str, Any]] | None,
+                local_rpc: RpcClient,
+            ) -> tuple[list[tuple[TxTrace, ValueExtractionResult]], list[TxTrace], int, int, int]:
+                p1_cands: list[tuple[TxTrace, ValueExtractionResult]] = []
+                p2_cands: list[TxTrace] = []
+                seen_block_p2_sets: set[frozenset[str]] = set()
+                p1_cand_count = 0
+                p2_cand_count = 0
+                q_pre = 0
+
+                need_p1 = want_p1 and (window_p1 < eff_max_p1)
+                need_p2 = want_p2 and (window_p2 < eff_max_p2)
+
+                for tx in tx_traces:
+                    if tx.root.reverted:
+                        continue
+                    prelim = collect_distinct_contracts(tx.root)
+                    if len(prelim) < min(min_contracts if need_p1 else 999, min_cluster_contracts if need_p2 else 999):
+                        continue
+
+                    touched: set[str] | None = None
+                    is_quarantined: bool | None = None
+
+                    def _check_q() -> bool:
+                        nonlocal touched, is_quarantined
+                        if is_quarantined is None:
+                            touched = collect_all_touched_addresses(tx)
+                            is_quarantined = any(
+                                q.check_candidate({"address": a}) is not None for a in touched
+                            )
+                        return is_quarantined
+
+                    if need_p1 and len(prelim) >= min_contracts and tx.tx_hash not in seen_txs_p1:
+                        rcpt = (
+                            receipt_lookup.get(tx.tx_hash)
+                            if receipt_lookup is not None
+                            else local_rpc.call("eth_getTransactionReceipt", [tx.tx_hash])
+                        )
+                        val_res = analyze_tx_value_extraction(
+                            tx,
+                            receipt=rcpt,
+                            min_contracts=min_contracts,
+                            min_profit_wei=min_profit_int,
+                        )
+                        if val_res.is_multi_contract_value_extracting and _has_replayable_cycle(tx, val_res):
+                            p1_cand_count += 1
+                            if _check_q():
+                                q_pre += 1
+                                with io_lock:
+                                    seen_txs_p1.add(tx.tx_hash)
+                                continue
+                            p1_cands.append((tx, val_res))
+
+                    if need_p2 and len(prelim) >= min_cluster_contracts and tx.tx_hash not in seen_txs_p2:
+                        _, p2_contracts, _ = extract_pillar2_cluster_topology(
+                            tx,
+                            max_bundle_contracts=max_bundle_contracts,
+                            min_cluster_contracts=min_cluster_contracts,
+                        )
+                        if len(p2_contracts) >= min_cluster_contracts:
+                            addr_sig = frozenset(a for a, _ in p2_contracts)
+                            if addr_sig not in seen_block_p2_sets:
+                                seen_block_p2_sets.add(addr_sig)
+                                p2_cand_count += 1
+                                if _check_q():
+                                    q_pre += 1
+                                    with io_lock:
+                                        seen_txs_p2.add(tx.tx_hash)
+                                    continue
+                                p2_cands.append(tx)
+
+                return p1_cands, p2_cands, p1_cand_count, p2_cand_count, q_pre
+
+            def scan_block_top_k(
+                blk: int,
+            ) -> tuple[int, list[tuple[TxTrace, ValueExtractionResult]], list[TxTrace], int, int, int]:
                 local_rpc = RpcClient(rpc.rpc_url, api_key=rpc.api_key, timeout_secs=max(rpc.timeout_secs, 60.0))
                 try:
                     blk_obj = local_rpc.call("eth_getBlockByNumber", [hex(blk), False])
                 except RpcError:
-                    return (blk, [], 0, 0)
+                    return (blk, [], [], 0, 0, 0)
                 tx_hashes = (blk_obj or {}).get("transactions") or []
-                cands: list[tuple[TxTrace, ValueExtractionResult]] = []
-                cand_count = 0
-                q_pre = 0
+                traced: list[TxTrace] = []
+                rcpts: dict[str, dict[str, Any]] = {}
                 for tx_hash in tx_hashes[:top_k]:
                     if not isinstance(tx_hash, str):
                         continue
@@ -2045,7 +2919,7 @@ def harvest_archive_range(
                         continue
                     if not isinstance(rcpt, dict) or rcpt.get("status") != "0x1" or not rcpt.get("to"):
                         continue
-                    if len(rcpt.get("logs") or []) < 2:
+                    if want_p1 and not want_p2 and len(rcpt.get("logs") or []) < 2:
                         continue
                     try:
                         if eff_tracer == "geth":
@@ -2062,41 +2936,29 @@ def harvest_archive_range(
                             tx = parsed[0]
                     except RpcError:
                         continue
-                    if tx.root.reverted or len(collect_distinct_contracts(tx.root)) < min_contracts:
-                        continue
-                    val_res = analyze_tx_value_extraction(
-                        tx,
-                        receipt=rcpt,
-                        min_contracts=min_contracts,
-                        min_profit_wei=min_profit_int,
-                    )
-                    if not val_res.is_multi_contract_value_extracting or not _has_replayable_cycle(tx, val_res):
-                        continue
-                    cand_count += 1
-                    touched = collect_all_touched_addresses(tx)
-                    if any(q.check_candidate({"address": a}) is not None for a in touched):
-                        q_pre += 1
-                        continue
-                    cands.append((tx, val_res))
-                return (blk, cands, cand_count, q_pre)
+                    traced.append(tx)
+                    rcpts[th] = rcpt
+
+                p1_c, p2_c, n1, n2, qp = _classify_traced_txs(traced, rcpts, local_rpc)
+                return (blk, p1_c, p2_c, n1, n2, qp)
 
             if top_k > 0:
                 scan_batch = max(eff_workers * 4, 32)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=min(eff_workers, 16)) as scan_pool:
                     blk_cursor = cur_start
-                    while blk_cursor <= end_block and stats.verified_samples < max_samples:
+                    while blk_cursor <= end_block and not _window_done():
                         batch_end = min(end_block, blk_cursor + scan_batch - 1)
                         batch_blks = list(range(blk_cursor, batch_end + 1))
                         blk_cursor = batch_end + 1
-                        for blk, candidates_for_block, cand_count, q_pre in scan_pool.map(scan_block_top_k, batch_blks):
+                        for blk, p1_c, p2_c, n1, n2, qp in scan_pool.map(scan_block_top_k, batch_blks):
                             drain_completed(wait_one=False)
-                            if stats.verified_samples >= max_samples:
+                            if _window_done():
                                 break
-                            submit_block_candidates(blk, candidates_for_block, cand_count, q_pre)
+                            submit_block_work(blk, p1_c, p2_c, n1, n2, qp)
             else:
                 for blk in range(cur_start, end_block + 1):
                     drain_completed(wait_one=False)
-                    if stats.verified_samples >= max_samples:
+                    if _window_done():
                         break
                     blk_hex = hex(blk)
                     if eff_tracer == "geth":
@@ -2108,40 +2970,380 @@ def harvest_archive_range(
                     else:
                         raise ValueError(f"unsupported tracer: {eff_tracer!r}")
 
-                    candidates_for_block: list[tuple[TxTrace, ValueExtractionResult]] = []
-                    cand_count = 0
-                    q_pre = 0
-                    for tx in tx_traces:
-                        if tx.tx_hash in seen_txs:
-                            continue
-                        prelim_contracts = collect_distinct_contracts(tx.root)
-                        if len(prelim_contracts) < min_contracts or tx.root.reverted:
-                            continue
-                        receipt = rpc.call("eth_getTransactionReceipt", [tx.tx_hash])
-                        val_res = analyze_tx_value_extraction(
-                            tx,
-                            receipt=receipt,
-                            min_contracts=min_contracts,
-                            min_profit_wei=min_profit_int,
-                        )
-                        if not val_res.is_multi_contract_value_extracting or not _has_replayable_cycle(tx, val_res):
-                            continue
-                        cand_count += 1
-                        touched = collect_all_touched_addresses(tx)
-                        if any(q.check_candidate({"address": a}) is not None for a in touched):
-                            q_pre += 1
-                            with io_lock:
-                                seen_txs.add(tx.tx_hash)
-                            continue
-                        candidates_for_block.append((tx, val_res))
-
-                    submit_block_candidates(blk, candidates_for_block, cand_count, q_pre)
+                    p1_c, p2_c, n1, n2, qp = _classify_traced_txs(tx_traces, None, rpc)
+                    submit_block_work(blk, p1_c, p2_c, n1, n2, qp)
 
             while in_flight:
                 drain_completed(wait_one=True)
+    finally:
+        if p1_fh is not None:
+            p1_fh.close()
+        if p2_fh is not None:
+            p2_fh.close()
 
     save_ckpt()
     return stats
+
+
+# =========================================================================
+# 9. `phase0_1k` -> `loom-dataset-v0.4` Corpus Migration (`--migrate-phase0`)
+# =========================================================================
+
+
+@dataclass
+class Phase0MigrationReport:
+    schema: str = CHECKPOINT_SCHEMA
+    lep_version: str = LEP_VERSION
+    migrated_from: str = ""
+    out_dir: str = ""
+    total_source_direct: int = 0
+    quarantined_dropped: int = 0
+    missing_assets_dropped: int = 0
+    unique_topologies: int = 0
+    topology_skipped: int = 0
+    verified_samples: int = 0
+    pillar2_clusters: int = 0
+    lep_compiled: int = 0
+    per_era: dict[str, int] = field(default_factory=dict)
+
+
+def _link_or_copy_file(src: Path, dst: Path) -> None:
+    if dst.is_file() or dst.is_symlink():
+        if dst.resolve() == src.resolve():
+            return
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(src.resolve(), dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _enrich_migrated_steps(
+    steps: Sequence[dict[str, Any]],
+    cid_to_addr: dict[int, str],
+) -> list[dict[str, Any]]:
+    """Enriches migrated `target_skeleton.steps` with concrete `target` addresses & `value_wei`."""
+    out: list[dict[str, Any]] = []
+    for st in steps:
+        if not isinstance(st, dict):
+            continue
+        item = dict(st)
+        cid = item.get("contract")
+        if isinstance(cid, int) and "target" not in item:
+            item["target"] = cid_to_addr.get(cid, "")
+        if item.get("value") is None and "value" in item:
+            item.pop("value", None)
+        if "value_wei" not in item:
+            v = item.get("value")
+            if isinstance(v, dict) and v.get("kind") == "uint":
+                item["value_wei"] = str(v.get("value") or "0")
+            else:
+                item["value_wei"] = "0"
+        if "calldata_hex" not in item and isinstance(item.get("selector"), str):
+            item["calldata_hex"] = item["selector"].lower()
+        body = item.get("body")
+        if isinstance(body, list):
+            item["body"] = _enrich_migrated_steps(body, cid_to_addr)
+        out.append(item)
+    return out
+
+
+def migrate_phase0_corpus(
+    src_dir: Path,
+    out_dir: Path,
+    *,
+    loom_fuzz_bin: Path = Path("target/release/loom-fuzz"),
+    quarantine: Any = None,
+    max_per_topology: int = 0,
+    fork_cache_dir: Path | None = None,
+    lep_cache_dir: Path | None = None,
+) -> Phase0MigrationReport:
+    """Migrates verified `phase0_1k` bundles into a compact `loom-dataset-v0.4` corpus + `v0.21.0` `.lep` cache."""
+    if not src_dir.is_dir():
+        raise FileNotFoundError(f"phase0 source directory not found: {src_dir}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst_manifests = out_dir / "manifests"
+    dst_code_cache = out_dir / "code_cache"
+    dst_fork_cache = fork_cache_dir if fork_cache_dir is not None else (out_dir / "fork_cache")
+    dst_lep_cache = lep_cache_dir if lep_cache_dir is not None else (out_dir / "lep_cache")
+    for d in (dst_manifests, dst_code_cache, dst_fork_cache, dst_lep_cache):
+        d.mkdir(parents=True, exist_ok=True)
+
+    bytecode_cache = BytecodeDiskCache(dst_code_cache)
+    q = quarantine if quarantine is not None else QuarantineIndex()
+
+    fork_search_dirs = [
+        d for d in (fork_cache_dir, src_dir / "fork_cache", src_dir.parent / "fork_cache") if d is not None and d.is_dir()
+    ]
+
+    # Collect raw `"kind": "direct"` records from `src_dir/sft_train.jsonl` (or shard subdirs).
+    sft_files: list[Path] = []
+    root_sft = src_dir / "sft_train.jsonl"
+    if root_sft.is_file():
+        sft_files.append(root_sft)
+    else:
+        sft_files.extend(sorted(src_dir.glob("*/sft_train.jsonl")))
+
+    raw_direct: list[tuple[Path, dict[str, Any]]] = []
+    seen_task_ids: set[str] = set()
+    for sf in sft_files:
+        base = sf.parent
+        with sf.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                # Fast O(1) substring skip avoids parsing ~400 KB `cegis_repair` lines!
+                if '"direct"' not in line:
+                    continue
+                rec = json.loads(line)
+                if rec.get("kind") != "direct":
+                    continue
+                raw_id = str(rec.get("id") or "")
+                task_id = raw_id[:-7] if raw_id.endswith("_direct") else raw_id
+                if not task_id or task_id in seen_task_ids:
+                    continue
+                seen_task_ids.add(task_id)
+                # Drop any inline `graph` dict immediately after extracting lightweight contract roles if needed!
+                rec.pop("graph", None)
+                rec["_task_id"] = task_id
+                raw_direct.append((base, rec))
+
+    report = Phase0MigrationReport(
+        migrated_from=str(src_dir),
+        out_dir=str(out_dir),
+        total_source_direct=len(raw_direct),
+    )
+
+    # Group by `era_tag` and interleave round-robin so `--max-per-topology` preserves multi-era diversity!
+    by_era: dict[str, list[tuple[Path, dict[str, Any]]]] = {}
+    for base, rec in raw_direct:
+        fblk = int(rec.get("fork_block") or 0)
+        blk = int(rec.get("source_block") or (fblk + 1))
+        by_era.setdefault(era_tag_for_block(blk), []).append((base, rec))
+
+    ordered_eras = sorted(by_era.keys(), key=lambda e: int(e.rstrip("M") or "0"))
+    interleaved: list[tuple[Path, dict[str, Any]]] = []
+    max_len = max((len(v) for v in by_era.values()), default=0)
+    for idx in range(max_len):
+        for era in ordered_eras:
+            bucket = by_era[era]
+            if idx < len(bucket):
+                interleaved.append(bucket[idx])
+
+    hex_path_to_codehash: dict[Path, tuple[str, str]] = {}
+    clean_candidates: list[dict[str, Any]] = []
+    all_unique_topos: set[str] = set()
+
+    for base, rec in interleaved:
+        task_id = rec["_task_id"]
+        fblk = int(rec.get("fork_block") or 0)
+        blk = int(rec.get("source_block") or (fblk + 1))
+        rel_mf = str(rec.get("manifest_path") or f"manifests/{task_id}.json")
+        src_mf_path = base / rel_mf
+        if not src_mf_path.is_file():
+            alt_mf = src_dir / "manifests" / Path(rel_mf).name
+            src_mf_path = alt_mf if alt_mf.is_file() else src_mf_path
+        if not src_mf_path.is_file():
+            report.missing_assets_dropped += 1
+            continue
+
+        try:
+            mf_data = json.loads(src_mf_path.read_text(encoding="utf-8"))
+        except Exception:
+            report.missing_assets_dropped += 1
+            continue
+
+        mf_contracts = mf_data.get("contracts") or []
+        if not mf_contracts:
+            report.missing_assets_dropped += 1
+            continue
+
+        target_contracts: list[dict[str, str]] = []
+        new_mf_contracts: list[dict[str, str]] = []
+        cid_to_addr: dict[int, str] = {}
+        missing_code = False
+
+        for cid, c in enumerate(mf_contracts):
+            addr = _norm_addr(c.get("address"))
+            shard_ref = str(c.get("shard") or "")
+            role = str(c.get("role") or ("victim" if cid == 0 else "peer"))
+            if not addr or not shard_ref:
+                missing_code = True
+                break
+            src_hex = (src_mf_path.parent / shard_ref).resolve()
+            if not src_hex.is_file():
+                alt_hex = (src_dir / "code_cache" / Path(shard_ref).name).resolve()
+                src_hex = alt_hex if alt_hex.is_file() else src_hex
+            if not src_hex.is_file():
+                missing_code = True
+                break
+
+            cached_ch = hex_path_to_codehash.get(src_hex)
+            if cached_ch is None:
+                raw_hex = src_hex.read_text(encoding="utf-8").strip().lower().removeprefix("0x")
+                cached_ch = bytecode_cache.ingest_raw_bytes(bytes.fromhex(raw_hex))
+                hex_path_to_codehash[src_hex] = cached_ch
+            ch_0x, code_file = cached_ch
+            ch_no_0x = ch_0x[2:]
+
+            cid_to_addr[cid] = addr
+            target_contracts.append(
+                {
+                    "address": addr,
+                    "codehash": ch_0x,
+                    "role": role,
+                    "lep_relpath": f"lep_cache/{ch_no_0x}.lep",
+                    "code_relpath": f"code_cache/{code_file}",
+                }
+            )
+            new_mf_contracts.append(
+                {
+                    "address": addr,
+                    "shard": f"../code_cache/{code_file}",
+                    "role": role,
+                }
+            )
+
+        if missing_code:
+            report.missing_assets_dropped += 1
+            continue
+
+        # Strict 0% Address & Runtime Codehash Quarantine Audit!
+        if check_contracts_quarantine(q, target_contracts) is not None:
+            report.quarantined_dropped += 1
+            continue
+
+        # Locate `fork_cache/block_<fork_block>.json`.
+        fork_filename = f"block_{fblk}.json"
+        src_fork_file: Path | None = None
+        for fdir in fork_search_dirs:
+            cand_f = fdir / fork_filename
+            if cand_f.is_file():
+                src_fork_file = cand_f
+                break
+        if src_fork_file is None:
+            report.missing_assets_dropped += 1
+            continue
+
+        sk = rec.get("target_skeleton") or {}
+        raw_steps = sk.get("steps") or []
+        if not raw_steps:
+            report.missing_assets_dropped += 1
+            continue
+
+        witness_steps = _enrich_migrated_steps(raw_steps, cid_to_addr)
+        topo_key = compute_topology_key(
+            [c["codehash"] for c in target_contracts],
+            collect_step_selectors(witness_steps),
+        )
+        all_unique_topos.add(topo_key)
+
+        clean_candidates.append(
+            {
+                "task_id": task_id,
+                "era_tag": era_tag_for_block(blk),
+                "block_number": blk,
+                "fork_block": fblk,
+                "tx_hash": str(rec.get("tx_hash") or "").lower(),
+                "topology_key": topo_key,
+                "target_contracts": target_contracts,
+                "new_mf_contracts": new_mf_contracts,
+                "mf_links": mf_data.get("links") or [],
+                "src_fork_file": src_fork_file,
+                "witness_steps": witness_steps,
+                "net_profit_wei": str(rec.get("econ_delta_wei") or "0"),
+            }
+        )
+
+    report.unique_topologies = len(all_unique_topos)
+
+    topology_counts: dict[str, int] = {}
+    seen_tx_hashes: set[str] = set()
+    kept_contracts_for_lep: list[dict[str, str]] = []
+    p1_out_path = out_dir / "pillar1_trajectories.jsonl"
+
+    with p1_out_path.open("w", encoding="utf-8") as out_fh:
+        for cand in clean_candidates:
+            tk = cand["topology_key"]
+            if max_per_topology > 0 and topology_counts.get(tk, 0) >= max_per_topology:
+                report.topology_skipped += 1
+                continue
+
+            topology_counts[tk] = topology_counts.get(tk, 0) + 1
+            task_id = cand["task_id"]
+            fblk = cand["fork_block"]
+
+            dst_mf_path = dst_manifests / f"{task_id}.json"
+            dst_mf_path.write_text(
+                json.dumps(
+                    {"contracts": cand["new_mf_contracts"], "links": cand["mf_links"]},
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            _link_or_copy_file(cand["src_fork_file"], dst_fork_cache / f"block_{fblk}.json")
+            kept_contracts_for_lep.extend(cand["target_contracts"])
+
+            if cand["tx_hash"]:
+                seen_tx_hashes.add(cand["tx_hash"])
+
+            era = cand["era_tag"]
+            report.per_era[era] = report.per_era.get(era, 0) + 1
+            report.verified_samples += 1
+
+            row = {
+                "schema": SCHEMA_VERSION,
+                "pillar": 1,
+                "lep_version": LEP_VERSION,
+                "task_id": task_id,
+                "era_tag": era,
+                "block_number": cand["block_number"],
+                "fork_block": fblk,
+                "tx_hash": cand["tx_hash"],
+                "topology_key": tk,
+                "coalition": [],
+                "target_contracts": cand["target_contracts"],
+                "manifest_relpath": f"manifests/{dst_mf_path.name}",
+                "fork_cache_relpath": f"fork_cache/block_{fblk}.json",
+                "witness_steps": _compact_witness_steps_for_jsonl(cand["witness_steps"]),
+                "net_profit_wei": cand["net_profit_wei"],
+            }
+            out_fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+    # Compile all unique target contract bytecodes into `loom-evm v0.21.0` `lep_cache/<codehash>.lep` shards!
+    if kept_contracts_for_lep and loom_fuzz_bin.is_file():
+        ensure_lep_shards_compiled(
+            loom_fuzz_bin=loom_fuzz_bin,
+            target_contracts=kept_contracts_for_lep,
+            code_cache_dir=dst_code_cache,
+            lep_cache_dir=dst_lep_cache,
+            batch_size=1,
+        )
+
+    unique_kept_chs = {c["codehash"][2:] for c in kept_contracts_for_lep}
+    report.lep_compiled = sum(
+        1 for ch in unique_kept_chs if (dst_lep_cache / f"{ch}.lep").is_file()
+    )
+
+    ckpt_payload = asdict(report)
+    ckpt_payload["topology_counts"] = dict(sorted(topology_counts.items()))
+    ckpt_payload["seen_tx_hashes"] = sorted(seen_tx_hashes)
+    ckpt_payload["seen_p2_tx_hashes"] = []
+    ckpt_payload["range_cursors"] = {}
+    ckpt_payload["range_counts"] = {}
+    ckpt_payload["start_block"] = 0
+    ckpt_payload["end_block"] = 0
+    ckpt_payload["last_processed_block"] = 0
+    (out_dir / "checkpoint.json").write_text(
+        json.dumps(ckpt_payload, indent=2),
+        encoding="utf-8",
+    )
+    return report
+
+
+# =========================================================================
+# 10. Self-Contained `v0.4` Offline Transfer Bundle (`--pack-tarball`)
+# =========================================================================
 
 
 def _sha256_file(path: Path) -> str:
@@ -2157,11 +3359,11 @@ def pack_transfer_tarball(
     tarball_path: Path,
     include_bin: Path | None = None,
 ) -> Path:
-    """Packs JSONLs, checkpoint, `fork_cache/`, `lep_cache/`, `manifests/`, `code_cache/` + SHA-256 manifest."""
+    """Packs `pillar1_trajectories.jsonl`, `pillar2_clusters.jsonl`, `checkpoint.json`, caches, and optional `loom-fuzz` bin."""
     tarball_path.parent.mkdir(parents=True, exist_ok=True)
     files_to_pack: list[tuple[Path, str]] = []
 
-    for name in ("sft_train.jsonl", "grpo_tasks.jsonl", "checkpoint.json"):
+    for name in ("pillar1_trajectories.jsonl", "pillar2_clusters.jsonl", "checkpoint.json"):
         p = out_dir / name
         if p.is_file():
             files_to_pack.append((p, name))
@@ -2170,15 +3372,19 @@ def pack_transfer_tarball(
         subdir = out_dir / subdir_name
         if subdir.is_dir():
             for child in sorted(subdir.rglob("*")):
-                if child.is_file() and not child.name.endswith(".lock"):
-                    rel = child.relative_to(out_dir).as_posix()
-                    files_to_pack.append((child, rel))
+                if (child.is_file() or child.is_symlink()) and not child.name.endswith(".lock"):
+                    resolved = child.resolve()
+                    if resolved.is_file():
+                        rel = child.relative_to(out_dir).as_posix()
+                        files_to_pack.append((resolved, rel))
 
     if include_bin is not None and include_bin.is_file():
-        files_to_pack.append((include_bin, f"bin/{include_bin.name}"))
+        files_to_pack.append((include_bin.resolve(), f"bin/{include_bin.name}"))
 
     manifest: dict[str, Any] = {
-        "format": "loom-synth-dataset-bundle@1",
+        "format": BUNDLE_FORMAT,
+        "schema": SCHEMA_VERSION,
+        "lep_version": LEP_VERSION,
         "created_unix": int(time.time()),
         "files": {},
     }
@@ -2203,59 +3409,144 @@ def pack_transfer_tarball(
 
 
 # =========================================================================
-# 8. CLI Entrypoint
+# 11. CLI Entrypoint
 # =========================================================================
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Standalone Archive Node Multi-Contract Harvester for Loom-Synth v0.3"
+        description="Standalone Two-Pillar Archive Node Harvester for Loom-Fuzz v0.4 (loom-dataset-v0.4)"
     )
-    p.add_argument("--rpc-url", type=str, required=True, help="Archive node JSON-RPC URL")
+    p.add_argument(
+        "--rpc-url",
+        type=str,
+        default=os.environ.get("ARCHIVE_RPC_URL") or os.environ.get("BLOCKMACHINE_RPC_URL"),
+        help="Archive node JSON-RPC URL (not required for --migrate-phase0 or --pack-tarball)",
+    )
     p.add_argument("--api-key", type=str, default=None, help="Optional Bearer API key")
     p.add_argument("--probe", action="store_true", help="Probe RPC capabilities and exit")
     p.add_argument("--probe-block", type=int, default=None, help="Optional block number for --probe")
     p.add_argument("--probe-timeout", type=float, default=15.0, help="Per-RPC timeout in seconds for --probe")
+    p.add_argument(
+        "--pillar",
+        choices=("1", "2", "both"),
+        default="both",
+        help="Dataset pillar(s) to harvest: 1 (verified trajectories), 2 (unlabeled >=3-contract clusters), or both",
+    )
     p.add_argument("--start-block", type=int, default=None, help="First block B to scan (forks at B-1)")
     p.add_argument("--end-block", type=int, default=None, help="Last block B to scan (inclusive)")
-    p.add_argument("--out-dir", type=Path, default=Path("archive_harvest"), help="Output directory")
+    p.add_argument("--out-dir", type=Path, default=Path("archive_harvest_v04"), help="Output corpus directory")
     p.add_argument("--loom-fuzz-bin", type=Path, default=Path("target/release/loom-fuzz"))
     p.add_argument(
         "--quarantine-manifest",
         type=Path,
         action="append",
         default=[],
-        help="DeFiHackLabs groundtruth JSON / blocklist path(s) to strictly quarantine",
+        help="DeFiHackLabs quarantine JSON / blocklist path(s) to strictly exclude (0%% address & codehash overlap)",
     )
     p.add_argument("--tracer", choices=("auto", "geth", "parity"), default="auto")
-    p.add_argument("--max-samples", type=int, default=5000)
-    p.add_argument("--min-contracts", type=int, default=2)
+    p.add_argument("--max-samples", type=int, default=5000, help="Max Pillar-1 verified samples for this range")
+    p.add_argument(
+        "--max-clusters",
+        type=int,
+        default=None,
+        help="Max Pillar-2 unlabeled protocol clusters for this range (defaults to --max-samples)",
+    )
+    p.add_argument(
+        "--max-per-topology",
+        type=int,
+        default=None,
+        help="Max samples per topology_key (defaults to 3 for Pillar 1, 2 for Pillar 2; 0 disables cap)",
+    )
+    p.add_argument(
+        "--max-per-topology-p2",
+        type=int,
+        default=None,
+        help="Optional separate Pillar-2 topology_key cap override",
+    )
+    p.add_argument("--min-contracts", type=int, default=2, help="Min contracts for Pillar-1 value extraction")
+    p.add_argument(
+        "--min-cluster-contracts",
+        type=int,
+        default=DEFAULT_MIN_CLUSTER_CONTRACTS,
+        help="Min distinct non-EOA contracts for Pillar-2 clusters (default: 3)",
+    )
+    p.add_argument(
+        "--min-cluster-tvl-eth-equiv",
+        type=float,
+        default=DEFAULT_MIN_CLUSTER_TVL_ETH_EQUIV,
+        help="Min ETH-equivalent reserves at fork_block B-1 for Pillar-2 clusters (default: 5.0)",
+    )
     p.add_argument("--max-bundle-contracts", type=int, default=12)
     p.add_argument("--min-profit-wei", type=str, default="1000000000000000")
     p.add_argument("--smt-timeout-ms", type=int, default=5000)
     p.add_argument("--fork-cache-dir", type=Path, default=None, help="Defaults to <out-dir>/fork_cache")
     p.add_argument("--lep-cache-dir", type=Path, default=None, help="Defaults to <out-dir>/lep_cache")
-    p.add_argument("--workers", type=int, default=4, help="Concurrent transaction worker threads (default: 4)")
+    p.add_argument("--workers", type=int, default=4, help="Concurrent worker threads (default: 4)")
     p.add_argument(
         "--top-k",
         type=int,
         default=0,
-        help="Scan only top-of-block tx indices [0..top_k) via fast receipt+trace_tx (1 = exact W_{B-1} causality; 0 = full block)",
+        help="Scan only top-of-block tx indices [0..top_k) via fast receipt+trace_tx (0 = full block)",
     )
-    p.add_argument("--resume", action="store_true", help="Resume from checkpoint.json inside --out-dir")
+    p.add_argument("--resume", action="store_true", help="Resume / accumulate from checkpoint.json inside --out-dir")
+    p.add_argument(
+        "--migrate-phase0",
+        type=Path,
+        default=None,
+        help="Migrate an existing verified phase0_1k directory into --out-dir (v0.4 compact schema + v0.21.0 .lep)",
+    )
+    p.add_argument(
+        "--migrate-max-per-topology",
+        type=int,
+        default=None,
+        help="Optional topology cap override for --migrate-phase0 (falls back to --max-per-topology, or 0 uncapped)",
+    )
     p.add_argument("--pack-tarball", type=Path, default=None, help="Pack offline transfer .tar.gz bundle")
     p.add_argument("--include-bin", type=Path, default=None, help="Optional loom-fuzz binary to include in tarball")
     return p
 
 
+def _load_quarantine_from_args(paths: Sequence[Path]) -> Any:
+    q_paths = list(paths)
+    default_gt = Path("/tmp/loom-gt/all_groundtruth.json")
+    if not q_paths and default_gt.is_file():
+        q_paths.append(default_gt)
+    return QuarantineIndex.from_paths(q_paths, load_manifests=True)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    rpc = RpcClient(args.rpc_url, api_key=args.api_key)
 
     if args.probe:
+        if not args.rpc_url:
+            raise SystemExit("--rpc-url is required for --probe")
+        rpc = RpcClient(args.rpc_url, api_key=args.api_key)
         report = probe_archive_node(rpc, probe_block=args.probe_block, timeout_secs=args.probe_timeout)
         print(json.dumps(asdict(report), indent=2))
         return 0 if report.recommended_tracer != "none" else 2
+
+    if args.migrate_phase0 is not None:
+        quarantine = _load_quarantine_from_args(args.quarantine_manifest)
+        eff_mig_cap = (
+            args.migrate_max_per_topology
+            if args.migrate_max_per_topology is not None
+            else (args.max_per_topology if args.max_per_topology is not None else 0)
+        )
+        mig_report = migrate_phase0_corpus(
+            src_dir=args.migrate_phase0,
+            out_dir=args.out_dir,
+            loom_fuzz_bin=args.loom_fuzz_bin,
+            quarantine=quarantine,
+            max_per_topology=eff_mig_cap,
+            fork_cache_dir=args.fork_cache_dir,
+            lep_cache_dir=args.lep_cache_dir,
+        )
+        print(json.dumps(asdict(mig_report), indent=2))
+        if args.pack_tarball is not None:
+            packed = pack_transfer_tarball(args.out_dir, args.pack_tarball, include_bin=args.include_bin)
+            print(f"[PACKED] {packed}")
+        return 0
 
     if args.start_block is None or args.end_block is None:
         if args.pack_tarball is not None and args.out_dir.is_dir():
@@ -2263,25 +3554,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"[PACKED] {packed}")
             return 0
         raise SystemExit(
-            "--start-block and --end-block are required unless --probe (or --pack-tarball on existing --out-dir) is used"
+            "--start-block and --end-block are required unless --probe, --migrate-phase0, or --pack-tarball is used"
         )
 
-    q_paths = list(args.quarantine_manifest)
-    default_gt = Path("/tmp/loom-gt/all_groundtruth.json")
-    if not q_paths and default_gt.is_file():
-        q_paths.append(default_gt)
-    quarantine = QuarantineIndex.from_paths(q_paths, load_manifests=True)
+    if not args.rpc_url:
+        raise SystemExit("--rpc-url (or ARCHIVE_RPC_URL) is required for live block harvesting")
+
+    rpc = RpcClient(args.rpc_url, api_key=args.api_key)
+    quarantine = _load_quarantine_from_args(args.quarantine_manifest)
 
     stats = harvest_archive_range(
         rpc=rpc,
         start_block=args.start_block,
         end_block=args.end_block,
         out_dir=args.out_dir,
+        pillar=args.pillar,
         loom_fuzz_bin=args.loom_fuzz_bin,
         quarantine=quarantine,
         tracer=args.tracer,
         max_samples=args.max_samples,
+        max_clusters=args.max_clusters,
+        max_per_topology=args.max_per_topology,
+        max_per_topology_p2=args.max_per_topology_p2,
         min_contracts=args.min_contracts,
+        min_cluster_contracts=args.min_cluster_contracts,
+        min_cluster_tvl_eth_equiv=args.min_cluster_tvl_eth_equiv,
         max_bundle_contracts=args.max_bundle_contracts,
         min_profit_wei=args.min_profit_wei,
         smt_timeout_ms=args.smt_timeout_ms,

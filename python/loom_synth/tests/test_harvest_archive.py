@@ -1,7 +1,8 @@
-"""Unit & integration tests for standalone Archive Node Harvester (`harvest_archive.py`)."""
+"""Unit & integration tests for Two-Pillar v0.4 Archive Harvester (`harvest_archive.py`)."""
 
 from __future__ import annotations
 
+import hashlib
 import http.server
 import inspect
 import json
@@ -21,9 +22,13 @@ if _PY_ROOT not in sys.path:
 
 from loom_synth.grammar import parse_skeleton, validate_against_graph
 from loom_synth.harvest_archive import (
+    CHECKPOINT_SCHEMA,
     ECRECOVER_PRECOMPILE,
+    LEP_VERSION,
     MAX_APPROVE_UINT,
+    SCHEMA_VERSION,
     SEL_APPROVE,
+    SEL_BALANCE_OF,
     SEL_TRANSFER,
     SEL_TRANSFER_FROM,
     SEL_WETH_DEPOSIT,
@@ -36,11 +41,15 @@ from loom_synth.harvest_archive import (
     TxTrace,
     abstract_call_tree_to_lambda_evm,
     analyze_tx_value_extraction,
+    collect_step_selectors,
+    compute_topology_key,
     decompose_independent_cycles,
     detect_attacker_coalition,
+    ensure_lep_shards_compiled,
     extract_call_tree_topology,
-    generate_ablated_skeletons,
     harvest_archive_range,
+    keccak256_hex,
+    migrate_phase0_corpus,
     pack_transfer_tarball,
     parse_geth_call_tracer_block,
     parse_parity_trace_block,
@@ -108,13 +117,86 @@ def _pad_word_u256(val: int) -> str:
     return f"{val:064x}"
 
 
+def _write_mock_loom_fuzz_bin(
+    mock_bin: Path,
+    invocations_log: Path,
+    clean_graph: dict[str, Any],
+    poison_addr: str | None = None,
+    poison_graph: dict[str, Any] | None = None,
+) -> Path:
+    """Writes an executable mock `loom-fuzz` binary writing `<keccak256>.lep` shards from manifests."""
+    mock_bin.write_text(
+        f"""#!{sys.executable}
+import json, pathlib, sys
+sys.path.insert(0, {_PY_ROOT!r})
+from loom_synth.harvest_archive import keccak256
+
+sub = sys.argv[1]
+assert "--manifest" in sys.argv, f"missing --manifest: {{sys.argv}}"
+assert "--auto-topology" not in sys.argv, f"unexpected --auto-topology: {{sys.argv}}"
+assert "--lep-cache-dir" in sys.argv, f"missing --lep-cache-dir: {{sys.argv}}"
+
+mf_path = pathlib.Path(sys.argv[sys.argv.index("--manifest") + 1])
+mf = json.loads(mf_path.read_text(encoding="utf-8"))
+lcache = pathlib.Path(sys.argv[sys.argv.index("--lep-cache-dir") + 1])
+lcache.mkdir(parents=True, exist_ok=True)
+
+fblk = int(sys.argv[sys.argv.index("--fork-block") + 1]) if "--fork-block" in sys.argv else 0
+if "--fork-cache-dir" in sys.argv and fblk > 0:
+    fcache = pathlib.Path(sys.argv[sys.argv.index("--fork-cache-dir") + 1])
+    fcache.mkdir(parents=True, exist_ok=True)
+    fc_file = fcache / f"block_{{fblk}}.json"
+    if not fc_file.is_file():
+        fc_file.write_text(json.dumps({{"pinned_block": fblk, "accounts": [], "storage": []}}), encoding="utf-8")
+
+for c in mf["contracts"]:
+    shard_ref = c["shard"]
+    hp = pathlib.Path(shard_ref)
+    if not hp.is_absolute():
+        hp = (mf_path.parent / shard_ref).resolve()
+    raw = bytes.fromhex(hp.read_text(encoding="utf-8").strip().removeprefix("0x"))
+    ch = keccak256(raw).hex()
+    (lcache / f"{{ch}}.lep").write_bytes(b"LEPV0210" + raw[:16])
+
+addrs = [c["address"].lower() for c in mf["contracts"]]
+if sub == "export-graph":
+    with open({str(invocations_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"sub": sub, "fblk": fblk, "num_contracts": len(addrs), "links": mf.get("links", [])}}) + "\\n")
+    out_obj = {poison_graph!r} if ({poison_addr!r} and {poison_addr!r} in addrs) else {clean_graph!r}
+    if "--out" in sys.argv:
+        out_p = pathlib.Path(sys.argv[sys.argv.index("--out") + 1])
+        out_p.write_text(json.dumps(out_obj), encoding="utf-8")
+    else:
+        print(json.dumps(out_obj))
+elif sub == "eval-cegis":
+    reqs = [json.loads(line) for line in sys.stdin if line.strip()]
+    with open({str(invocations_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"sub": sub, "fblk": fblk, "batch_len": len(reqs), "ids": [r["id"] for r in reqs]}}) + "\\n")
+    for req in reqs:
+        out = {{
+            "id": req["id"],
+            "verdict": "sat_confirmed",
+            "reward": 1.0,
+            "unsat_core": None,
+            "econ_delta_wei": "2000000000000000000",
+            "poc": None,
+            "smt_ms": 9.4,
+            "revm_ms": 0.6,
+        }}
+        print(json.dumps(out))
+""",
+        encoding="utf-8",
+    )
+    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IEXEC)
+    return mock_bin
+
+
 # =========================================================================
 # 1. `--probe` Capability Detection (Transfer Filter, >=15s Timeout, Standalone)
 # =========================================================================
 
 
 def test_probe_uses_transfer_topic_filter_15s_timeout_and_runs_standalone_cli() -> None:
-    # Verify default timeout is >= 15.0s (prevents false timeout on dense Erigon blocks).
     sig = inspect.signature(probe_archive_node)
     assert sig.parameters["timeout_secs"].default >= 15.0
 
@@ -142,12 +224,10 @@ def test_probe_uses_transfer_topic_filter_15s_timeout_and_runs_standalone_cli() 
         assert report.recommended_tracer == "geth"
         assert all(h == "Bearer secret-token" for h in srv.received_auth_headers)
 
-        # Verify `eth_getLogs` explicitly filters by `topics: [TRANSFER_TOPIC0]`!
         get_logs_calls = [p for m, p in srv.calls if m == "eth_getLogs"]
         assert len(get_logs_calls) == 1
         assert get_logs_calls[0][0]["topics"] == [TRANSFER_TOPIC0]
 
-        # Verify zero-dep standalone execution directly via `python3 .../harvest_archive.py --probe`.
         script = Path(__file__).resolve().parent.parent / "harvest_archive.py"
         proc = subprocess.run(
             [sys.executable, str(script), "--rpc-url", srv.url, "--api-key", "secret-token", "--probe"],
@@ -180,7 +260,32 @@ def test_probe_uses_transfer_topic_filter_15s_timeout_and_runs_standalone_cli() 
 
 
 # =========================================================================
-# 2. Strict Zero-Altcoin-Spend Conservation Filter (Rejects PEPE->WETH & ETH->USDC)
+# 2. Pure-Python Keccak-256 & Deterministic `topology_key` Algebra
+# =========================================================================
+
+
+def test_keccak256_and_deterministic_topology_key_invariants() -> None:
+    # Canonical Ethereum empty runtime bytecode hash (`EXTCODEHASH` of empty account).
+    assert keccak256_hex(b"") == "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+    assert keccak256_hex(b"hello") == "0x1c8aff950685c2ed4bc3174f3472287b56d9517b9c948127319a09a7a36deac8"
+
+    ch_a = "0x" + "aa" * 32
+    ch_b = "bb" * 32  # unprefixed -> normalized identically
+    # Set-invariance on target codehashes (duplicates collapsed, order ignored)
+    # and multiset-invariance on 4-byte selectors (order ignored, multiplicity preserved!).
+    k1 = compute_topology_key([ch_b, ch_a, ch_a], ["0x022c0d9f", "0x128acb08", "0x022c0d9f"])
+    k2 = compute_topology_key([ch_a, "0x" + ch_b], ["0x022c0d9f", "0x022c0d9f", "0x128ACB08"])
+    k_diff_multiset = compute_topology_key([ch_a, ch_b], ["0x022c0d9f", "0x128acb08"])
+    k_p2_cluster = compute_topology_key([ch_a, ch_b], ())
+
+    assert k1 == k2
+    assert k1.startswith("0x") and len(k1) == 66
+    assert k1 != k_diff_multiset
+    assert k1 != k_p2_cluster
+
+
+# =========================================================================
+# 3. Strict Zero-Altcoin-Spend Conservation Filter (Rejects PEPE->WETH & ETH->USDC)
 # =========================================================================
 
 
@@ -190,7 +295,6 @@ def test_value_extraction_rejects_pepe_to_weth_and_eth_to_usdc_swaps() -> None:
     pool = "0xcccccccccccccccccccccccccccccccccccccccc"
     pepe = "0x6982508145454ce325ddbe47a25d4ec3d2311933"
 
-    # Case A: Normal user selling 1M PEPE for +1 WETH via Permit2/Router -> MUST BE REJECTED!
     pepe_swap_tx = TxTrace(
         tx_hash="0x" + "01" * 32,
         block_number=18_500_000,
@@ -213,13 +317,11 @@ def test_value_extraction_rejects_pepe_to_weth_and_eth_to_usdc_swaps() -> None:
         "gasUsed": hex(150_000),
         "effectiveGasPrice": hex(20 * 10**9),
         "logs": [
-            # User spends 1,000,000 PEPE
             {
                 "address": pepe,
                 "topics": [TRANSFER_TOPIC0, _pad_topic_addr(user), _pad_topic_addr(pool)],
                 "data": hex(1_000_000 * 10**18),
             },
-            # User receives 1 WETH
             {
                 "address": WETH_MAINNET,
                 "topics": [TRANSFER_TOPIC0, _pad_topic_addr(pool), _pad_topic_addr(user)],
@@ -232,7 +334,6 @@ def test_value_extraction_rejects_pepe_to_weth_and_eth_to_usdc_swaps() -> None:
     assert res_pepe.token_deltas["WETH"] == 10**18
     assert res_pepe.is_multi_contract_value_extracting is False
 
-    # Case B: Normal user spending 1 ETH to buy 3000 USDC -> MUST BE REJECTED!
     eth_usdc_tx = TxTrace(
         tx_hash="0x" + "02" * 32,
         block_number=18_500_000,
@@ -264,7 +365,6 @@ def test_value_extraction_rejects_pepe_to_weth_and_eth_to_usdc_swaps() -> None:
     res_usdc = analyze_tx_value_extraction(eth_usdc_tx, receipt=usdc_receipt)
     assert res_usdc.is_multi_contract_value_extracting is False
 
-    # Case C: True 3-contract atomic arb (0 altcoin spent, +0 PEPE net, +0.5 WETH net profit) -> ACCEPTED!
     arb_bot = "0xdddddddddddddddddddddddddddddddddddddddd"
     pool2 = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
     arb_tx = TxTrace(
@@ -288,12 +388,10 @@ def test_value_extraction_rejects_pepe_to_weth_and_eth_to_usdc_swaps() -> None:
     )
     arb_receipt = {
         "gasUsed": hex(200_000),
-        "effectiveGasPrice": hex(20 * 10**9),  # 0.004 ETH gas
+        "effectiveGasPrice": hex(20 * 10**9),
         "logs": [
-            # Flash-borrowed / routed PEPE in & out -> net 0 PEPE!
             {"address": pepe, "topics": [TRANSFER_TOPIC0, _pad_topic_addr(pool), _pad_topic_addr(arb_bot)], "data": hex(500_000)},
             {"address": pepe, "topics": [TRANSFER_TOPIC0, _pad_topic_addr(arb_bot), _pad_topic_addr(pool2)], "data": hex(500_000)},
-            # Net +0.5 WETH profit!
             {"address": WETH_MAINNET, "topics": [TRANSFER_TOPIC0, _pad_topic_addr(pool2), _pad_topic_addr(arb_bot)], "data": hex(5 * 10**17)},
         ],
     }
@@ -302,7 +400,6 @@ def test_value_extraction_rejects_pepe_to_weth_and_eth_to_usdc_swaps() -> None:
     assert res_arb.all_token_deltas[pepe] == 0
     assert res_arb.token_deltas["WETH"] == 5 * 10**17
 
-    # Also verify DELEGATECALL proxy -> impl link preservation in topology extraction!
     contracts_roles, links = extract_call_tree_topology(arb_tx, res_arb.coalition)
     role_map = dict(contracts_roles)
     assert role_map[pool2] == "proxy"
@@ -311,7 +408,7 @@ def test_value_extraction_rejects_pepe_to_weth_and_eth_to_usdc_swaps() -> None:
 
 
 # =========================================================================
-# 3. Geth callTracer & Parity trace_block -> λ_EVM Splice
+# 4. Geth callTracer & Parity trace_block -> Structured `Step`/`Splice` Witness
 # =========================================================================
 
 
@@ -409,17 +506,23 @@ def test_geth_and_parity_multicontract_callback_tree_lifts_to_valid_splice() -> 
         sk_src, sk_dict = abstract_call_tree_to_lambda_evm(tx.root, graph_dict, attacker_addrs={eoa, atk_helper})
         assert "splice(" in sk_src
         assert validate_against_graph(parse_skeleton(sk_src), ExportedGraph.model_validate(graph_dict)) == []
-        ablated = {n for n, _ in generate_ablated_skeletons(sk_dict)}
-        assert "flatten_splice_2" in ablated and "drop_step_0" in ablated
+        # Verify recursive selector collection and concrete calldata/value enrichment on witness_steps!
+        steps = sk_dict["steps"]
+        assert steps[2]["kind"] == "splice"
+        assert steps[2]["target"] == c1_addr
+        assert steps[2]["calldata_hex"] == cd_c1_hook
+        assert steps[2]["body"][0]["target"] == c0_addr
+        assert steps[2]["body"][0]["calldata_hex"] == cd_c0_sink
+        assert collect_step_selectors(steps) == [s_c1_step, s_c0_arm, s_c1_hook, s_c0_sink]
 
 
 # =========================================================================
-# 4. End-to-End Multi-Contract Manifest, Single-Batch eval-cegis,
-#    Workers, Quarantine, B-1 Snap & Full Offline Tarball
+# 5. Compact `loom-dataset-v0.4` Pillar-1 Schema (<4 KB/row, Zero ExportedGraph),
+#    `--max-per-topology` Persistence Across Resume, O(1) `.lep` Cache Skip & Tarball
 # =========================================================================
 
 
-def test_resumable_archive_harvest_manifest_single_batch_workers_and_tarball(tmp_path: Path) -> None:
+def test_v04_pillar1_compact_schema_topology_cap_resume_and_o1_lep_cache(tmp_path: Path) -> None:
     sample = generate_random_multicontract_system(
         seed=9001, min_contracts=3, max_contracts=3, mechanism_hint="dag_callback_splice"
     )
@@ -428,6 +531,7 @@ def test_resumable_archive_harvest_manifest_single_batch_workers_and_tarball(tmp
     c0_addr = sample.graph.contracts[0].address.lower()
     c1_addr = sample.graph.contracts[1].address.lower()
     c2_addr = sample.graph.contracts[2].address.lower()
+    alt_c2_addr = "0x9999999999999999999999999999999999999999"
     s_c0_arm = sample.graph.contracts[0].entries[0].selector
     s_c0_sink = sample.graph.contracts[0].entries[1].selector
     s_c1_step = sample.graph.contracts[1].entries[0].selector
@@ -446,78 +550,22 @@ def test_resumable_archive_harvest_manifest_single_batch_workers_and_tarball(tmp
     gt_file.write_text(json.dumps([{"address": dhl_victim, "peers": [dhl_1hop_peer]}]), encoding="utf-8")
     quarantine = QuarantineIndex.from_paths([gt_file], load_manifests=True)
 
-    # Mock `loom-fuzz` binary asserting `--manifest`, `--fork-cache-dir`, `--lep-cache-dir`,
-    # NO `--auto-topology`, strict `fork_block == B - 1`, and SINGLE batched `eval-cegis` per tx!
     invocations_log = tmp_path / "invocations.jsonl"
-    mock_bin = tmp_path / "mock_loom_fuzz.py"
-    mock_bin.write_text(
-        f"""#!{sys.executable}
-import json, pathlib, sys
-sub = sys.argv[1]
-assert "--manifest" in sys.argv, f"missing --manifest: {{sys.argv}}"
-assert "--auto-topology" not in sys.argv, f"unexpected --auto-topology: {{sys.argv}}"
-assert "--fork-cache-dir" in sys.argv and "--lep-cache-dir" in sys.argv
-mf_path = pathlib.Path(sys.argv[sys.argv.index("--manifest") + 1])
-mf = json.loads(mf_path.read_text(encoding="utf-8"))
-fblk = int(sys.argv[sys.argv.index("--fork-block") + 1])
-fcache = pathlib.Path(sys.argv[sys.argv.index("--fork-cache-dir") + 1])
-lcache = pathlib.Path(sys.argv[sys.argv.index("--lep-cache-dir") + 1])
-fcache.mkdir(parents=True, exist_ok=True)
-lcache.mkdir(parents=True, exist_ok=True)
-(fcache / f"block_{{fblk}}.json").write_text(json.dumps({{"pinned_block": fblk}}), encoding="utf-8")
-(lcache / "deadbeef.lep").write_bytes(b"LOOMEP")
-
-addrs = [c["address"].lower() for c in mf["contracts"]]
-if sub == "export-graph":
-    with open({str(invocations_log)!r}, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps({{"sub": sub, "fblk": fblk, "num_contracts": len(addrs), "links": mf["links"]}}) + "\\n")
-    if {poison_entry!r} in addrs:
-        print(json.dumps({poison_graph!r}))
-    else:
-        print(json.dumps({clean_graph!r}))
-elif sub == "eval-cegis":
-    reqs = [json.loads(line) for line in sys.stdin if line.strip()]
-    with open({str(invocations_log)!r}, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps({{"sub": sub, "fblk": fblk, "batch_len": len(reqs), "ids": [r["id"] for r in reqs]}}) + "\\n")
-    for req in reqs:
-        if req["id"] == "gt":
-            out = {{
-                "id": "gt",
-                "verdict": "sat_confirmed",
-                "reward": 1.0,
-                "unsat_core": None,
-                "econ_delta_wei": "2000000000000000000",
-                "poc": None,
-                "smt_ms": 11.2,
-                "revm_ms": 0.8,
-            }}
-        else:
-            out = {{
-                "id": req["id"],
-                "verdict": "unsat",
-                "reward": 0.0,
-                "unsat_core": {{
-                    "skeleton_id": req["id"],
-                    "guards": [{{
-                        "step_idx": 0,
-                        "contract": 0,
-                        "selector": {s_c0_sink!r},
-                        "guard_pc": 400,
-                        "guard_id": "c0_sink_pc190_0",
-                        "expr": "armed != 0 && callback_splice",
-                        "reason": "ablated step caused guard failure",
-                    }}],
-                }},
-                "econ_delta_wei": None,
-                "poc": None,
-                "smt_ms": 5.5,
-                "revm_ms": 0.0,
-            }}
-        print(json.dumps(out))
-""",
-        encoding="utf-8",
+    mock_bin = _write_mock_loom_fuzz_bin(
+        tmp_path / "mock_loom_fuzz.py",
+        invocations_log,
+        clean_graph,
+        poison_addr=poison_entry,
+        poison_graph=poison_graph,
     )
-    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IEXEC)
+
+    code_by_addr = {
+        c0_addr: "0x6080604052600100",
+        c1_addr: "0x6080604052600200",
+        c2_addr: "0x6080604052600300",
+        alt_c2_addr: "0x6080604052609900",
+        poison_entry: "0x608060405260ff00",
+    }
 
     def make_profit_tx(tx_hash: str, target0: str, target1: str, impl_target: str) -> dict[str, Any]:
         return {
@@ -567,10 +615,17 @@ elif sub == "eval-cegis":
         19_000_001: [
             make_profit_tx("0x" + "aa" * 32, dhl_victim, c1_addr, c2_addr),   # blocked pre-export
             make_profit_tx("0x" + "bb" * 32, c0_addr, poison_entry, c2_addr), # blocked post-export (1-hop peer!)
-            make_profit_tx("0x" + "cc" * 32, c0_addr, c1_addr, c2_addr),      # CLEAN 3-contract w/ DELEGATECALL!
+            make_profit_tx("0x" + "cc" * 32, c0_addr, c1_addr, c2_addr),      # CLEAN topo A #1
         ],
         19_000_002: [
-            make_profit_tx("0x" + "dd" * 32, c0_addr, c1_addr, c2_addr),      # CLEAN on resumed run!
+            make_profit_tx("0x" + "dd" * 32, c0_addr, c1_addr, c2_addr),      # CLEAN topo A #2 (hits cap=2!)
+        ],
+        19_000_003: [
+            make_profit_tx("0x" + "ee" * 32, c0_addr, c1_addr, c2_addr),      # SKIPPED by topo A cap=2 across resume!
+        ],
+        21_000_001: [
+            make_profit_tx("0x" + "f1" * 32, c0_addr, c1_addr, c2_addr),      # SKIPPED in disjoint era 21M (topo A at cap=2)!
+            make_profit_tx("0x" + "f2" * 32, c0_addr, c1_addr, alt_c2_addr),  # ACCEPTED in era 21M (distinct topo B #1)!
         ],
     }
 
@@ -580,77 +635,487 @@ elif sub == "eval-cegis":
         if method == "eth_getTransactionReceipt":
             return {"gasUsed": "0x5208", "effectiveGasPrice": "0x3b9aca00", "logs": []}
         if method == "eth_getCode":
-            return "0x608060405200"
+            return code_by_addr.get(params[0].lower(), "0x608060405200")
         raise ValueError(f"unexpected {method}")
 
-    out_dir = tmp_path / "harvest_out"
+    out_dir = tmp_path / "harvest_v04_out"
     with _MockRpcServer(archive_rpc) as srv:
         rpc = RpcClient(srv.url)
+        # Run 1: blocks 19_000_001..19_000_002 with max_per_topology=2
         s1 = harvest_archive_range(
-            rpc,
-            start_block=19_000_001,
-            end_block=19_000_001,
-            out_dir=out_dir,
-            loom_fuzz_bin=mock_bin,
-            quarantine=quarantine,
-            tracer="geth",
-            max_samples=10,
-            workers=2,
-            resume=False,
-        )
-        assert s1.scanned_blocks == 1
-        assert s1.quarantined_pre == 1
-        assert s1.quarantined_post == 1
-        assert s1.verified_samples == 1
-        assert s1.repair_samples == 2
-
-        s2 = harvest_archive_range(
             rpc,
             start_block=19_000_001,
             end_block=19_000_002,
             out_dir=out_dir,
+            pillar="1",
             loom_fuzz_bin=mock_bin,
             quarantine=quarantine,
             tracer="geth",
             max_samples=10,
-            workers=2,
+            max_per_topology=2,
+            workers=1,
+            resume=False,
+        )
+        assert s1.scanned_blocks == 2
+        assert s1.quarantined_pre == 1
+        assert s1.quarantined_post == 1
+        assert s1.verified_samples == 2
+        assert s1.topology_skipped == 0
+
+        # Run 2: resume 19_000_001..19_000_003 -> block 19_000_003 has identical topo A -> MUST be skipped!
+        s2 = harvest_archive_range(
+            rpc,
+            start_block=19_000_001,
+            end_block=19_000_003,
+            out_dir=out_dir,
+            pillar="1",
+            loom_fuzz_bin=mock_bin,
+            quarantine=quarantine,
+            tracer="geth",
+            max_samples=10,
+            max_per_topology=2,
+            workers=1,
             resume=True,
         )
-        assert s2.scanned_blocks == 2
+        assert s2.scanned_blocks == 3
         assert s2.verified_samples == 2
-        assert s2.repair_samples == 4
+        assert s2.topology_skipped == 1
 
-    # Verify SINGLE batched `eval-cegis` invocation per verified tx (2 verified txs => exactly 2 eval-cegis calls, each batch_len == 3)!
+        # Run 3: disjoint era 21_000_001..21_000_001 with resume=True -> skips topo A clone, accepts topo B!
+        s3 = harvest_archive_range(
+            rpc,
+            start_block=21_000_001,
+            end_block=21_000_001,
+            out_dir=out_dir,
+            pillar="1",
+            loom_fuzz_bin=mock_bin,
+            quarantine=quarantine,
+            tracer="geth",
+            max_samples=10,
+            max_per_topology=2,
+            workers=1,
+            resume=True,
+        )
+        assert s3.scanned_blocks == 4
+        assert s3.verified_samples == 3
+        assert s3.topology_skipped == 2
+
+    # ZERO legacy v0.3 `sft_train.jsonl` or `grpo_tasks.jsonl` bloat!
+    assert not (out_dir / "sft_train.jsonl").exists()
+    assert not (out_dir / "grpo_tasks.jsonl").exists()
+
+    raw_lines = (out_dir / "pillar1_trajectories.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(raw_lines) == 3
+
+    for raw_line in raw_lines:
+        # Strict compact `< 4 KB/row` & zero ExportedGraph / LLM text-IR invariant!
+        assert len(raw_line.encode("utf-8")) < 4096
+        rec = json.loads(raw_line)
+        for banned_key in ("graph", "target_source", "target_skeleton", "unsat_history", "prompt", "completion"):
+            assert banned_key not in rec
+        assert rec["schema"] == SCHEMA_VERSION
+        assert rec["pillar"] == 1
+        assert rec["lep_version"] == LEP_VERSION
+        assert rec["fork_block"] == rec["block_number"] - 1
+        assert rec["era_tag"] in ("19M", "21M")
+        assert rec["topology_key"].startswith("0x") and len(rec["topology_key"]) == 66
+        assert rec["coalition"] == sorted([eoa, atk])
+        assert rec["net_profit_wei"] == "2000000000000000000"
+        assert (out_dir / rec["manifest_relpath"]).is_file()
+        assert (out_dir / rec["fork_cache_relpath"]).is_file()
+        assert len(rec["target_contracts"]) == 3
+        for tc in rec["target_contracts"]:
+            assert set(tc.keys()) >= {"address", "codehash", "lep_relpath", "code_relpath"}
+            assert (out_dir / tc["code_relpath"]).is_file()
+            assert (out_dir / tc["lep_relpath"]).is_file()
+        assert any(st["kind"] == "splice" for st in rec["witness_steps"])
+
+    # Verify checkpoint persisted `topology_counts` (`topo A == 2`, `topo B == 1`).
+    ckpt = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+    assert ckpt["schema"] == CHECKPOINT_SCHEMA
+    assert sorted(ckpt["topology_counts"].values()) == [1, 2]
+
+    # Verify `eval-cegis` ran ONLY for the 3 non-skipped candidates (topology-capped clones never invoked Z3!),
+    # and each `eval-cegis` call had `batch_len == 1` (`ids == ["gt"]`, zero v0.3 `cegis_repair` waste).
     invs = [json.loads(l) for l in invocations_log.read_text(encoding="utf-8").splitlines()]
     eval_invs = [i for i in invs if i["sub"] == "eval-cegis"]
-    export_invs = [i for i in invs if i["sub"] == "export-graph"]
-    assert len(eval_invs) == 2
-    assert all(i["batch_len"] == 3 and i["ids"][0] == "gt" for i in eval_invs)
-    assert {i["fblk"] for i in eval_invs} == {19_000_000, 19_000_001}
-    assert all(i["num_contracts"] == 3 and len(i["links"]) >= 1 for i in export_invs)
+    assert len(eval_invs) == 3
+    assert all(i["batch_len"] == 1 and i["ids"] == ["gt"] for i in eval_invs)
 
-    # Verify portable `manifest_path` recorded in `grpo_tasks.jsonl`.
-    grpo_lines = [json.loads(l) for l in (out_dir / "grpo_tasks.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert len(grpo_lines) == 2
-    assert all(r["manifest_path"].startswith("manifests/") for r in grpo_lines)
-    assert all((out_dir / r["manifest_path"]).is_file() for r in grpo_lines)
+    # Verify `ensure_lep_shards_compiled` skips in O(1) (0 subprocess calls) when `.lep` shards already exist!
+    prev_inv_count = len(invs)
+    first_rec = json.loads(raw_lines[0])
+    compiled_again = ensure_lep_shards_compiled(
+        loom_fuzz_bin=mock_bin,
+        target_contracts=first_rec["target_contracts"],
+        code_cache_dir=out_dir / "code_cache",
+        lep_cache_dir=out_dir / "lep_cache",
+    )
+    assert compiled_again == 0
+    assert len(invocations_log.read_text(encoding="utf-8").splitlines()) == prev_inv_count
 
-    # Verify tarball packs JSONLs + fork_cache/ + lep_cache/ + manifests/ + code_cache/ + bin!
-    tar_path = tmp_path / "dataset_bundle.tar.gz"
+    # Verify v0.4 transfer tarball packs `pillar1_trajectories.jsonl` + caches + bin!
+    tar_path = tmp_path / "dataset_bundle_v04.tar.gz"
     pack_transfer_tarball(out_dir, tar_path, include_bin=mock_bin)
     with tarfile.open(tar_path, "r:gz") as tar:
         names = set(tar.getnames())
         assert "bundle_manifest.json" in names
-        assert "sft_train.jsonl" in names and "grpo_tasks.jsonl" in names
+        assert "pillar1_trajectories.jsonl" in names
+        assert "sft_train.jsonl" not in names and "grpo_tasks.jsonl" not in names
         assert "fork_cache/block_19000000.json" in names
-        assert "lep_cache/deadbeef.lep" in names
-        assert any(n.startswith("manifests/") and n.endswith(".json") for n in names)
+        assert any(n.startswith("lep_cache/") and n.endswith(".lep") for n in names)
         assert any(n.startswith("code_cache/") and n.endswith(".hex") for n in names)
         assert f"bin/{mock_bin.name}" in names
 
 
 # =========================================================================
-# 5. Systemic Lifter Abstractions: Transitive Coalition, ecrecover Filter,
+# 6. Pillar-2 `>= 3`-Contract Cluster Sampler: Address + Codehash Quarantine,
+#    TVL Gate (`>= 5.0` ETH Equiv), Topology Dedup & Zero-Z3 Fast Path
+# =========================================================================
+
+
+def test_pillar2_cluster_extraction_quarantine_address_and_codehash_and_zero_z3(tmp_path: Path) -> None:
+    sample = generate_random_multicontract_system(seed=77, min_contracts=3, max_contracts=3)
+    clean_graph = sample.graph.model_dump(by_alias=True, mode="json")
+
+    user = "0x1000000000000000000000000000000000000001"
+    router = "0x2000000000000000000000000000000000000002"
+    pool = "0x3000000000000000000000000000000000000003"
+    vault = "0x4000000000000000000000000000000000000004"
+
+    low_tvl_a = "0x5000000000000000000000000000000000000005"
+    low_tvl_b = "0x5000000000000000000000000000000000000006"
+    low_tvl_c = "0x5000000000000000000000000000000000000007"
+
+    eoa_callee = "0x6000000000000000000000000000000000000008"  # empty code at B - 1!
+    q_addr = "0x7000000000000000000000000000000000000009"
+    clone_of_quarantined_code = "0x800000000000000000000000000000000000000a"
+
+    quarantined_bytecode_hex = "0x608060405260deadbeef00"
+    quarantined_codehash = keccak256_hex(bytes.fromhex(quarantined_bytecode_hex[2:]))
+
+    q_file = tmp_path / "defihacklabs_quarantine.json"
+    q_file.write_text(
+        json.dumps({"addresses": [q_addr], "codehashes": [quarantined_codehash]}),
+        encoding="utf-8",
+    )
+    quarantine = QuarantineIndex.from_paths([q_file])
+
+    invocations_log = tmp_path / "p2_invocations.jsonl"
+    mock_bin = _write_mock_loom_fuzz_bin(tmp_path / "mock_loom_fuzz_p2.py", invocations_log, clean_graph)
+
+    code_map = {
+        router: "0x608060405260aa00",
+        pool: "0x608060405260bb00",
+        vault: "0x608060405260cc00",
+        low_tvl_a: "0x608060405260d100",
+        low_tvl_b: "0x608060405260d200",
+        low_tvl_c: "0x608060405260d300",
+        eoa_callee: "0x",  # EOA -> must NOT count toward >= 3 contracts!
+        q_addr: "0x608060405260ee00",
+        clone_of_quarantined_code: quarantined_bytecode_hex,  # clean address, QUARANTINED codehash!
+    }
+
+    def make_3hop_tx(tx_hash: str, a: str, b: str, c: str) -> dict[str, Any]:
+        return {
+            "txHash": tx_hash,
+            "result": {
+                "type": "CALL",
+                "from": user,
+                "to": a,
+                "input": "0x11111111",
+                "value": "0x0",
+                "calls": [
+                    {
+                        "type": "CALL",
+                        "from": a,
+                        "to": b,
+                        "input": "0x22222222",
+                        "value": "0x0",
+                        "calls": [
+                            {"type": "CALL", "from": b, "to": c, "input": "0x33333333", "value": "0x0"},
+                        ],
+                    }
+                ],
+            },
+        }
+
+    blocks = {
+        19_100_001: [
+            # 1. Only 2 live contracts (3rd callee is EOA with empty code at B-1) -> REJECTED!
+            make_3hop_tx("0x" + "11" * 32, router, pool, eoa_callee),
+            # 2. Quarantined address -> BLOCKED pre-export!
+            make_3hop_tx("0x" + "22" * 32, router, pool, q_addr),
+            # 3. Clean addresses, but 3rd contract has quarantined DeFiHackLabs codehash -> BLOCKED!
+            make_3hop_tx("0x" + "33" * 32, router, pool, clone_of_quarantined_code),
+            # 4. Clean 3-contract cluster, but TVL = 0.2 ETH (< 5.0 ETH min) -> REJECTED!
+            make_3hop_tx("0x" + "44" * 32, low_tvl_a, low_tvl_b, low_tvl_c),
+            # 5. Clean 3-contract cluster holding 20,000 USDC (~8 ETH equiv >= 5.0 ETH) -> ACCEPTED (#1)!
+            make_3hop_tx("0x" + "55" * 32, router, pool, vault),
+        ],
+        19_100_002: [
+            # 6. Same cluster topology in next block -> ACCEPTED (#2, hits default Pillar-2 cap=2)!
+            make_3hop_tx("0x" + "66" * 32, router, pool, vault),
+        ],
+        19_100_003: [
+            # 7. Same cluster topology 3rd time -> SKIPPED by default Pillar-2 topology cap=2!
+            make_3hop_tx("0x" + "77" * 32, router, pool, vault),
+        ],
+    }
+
+    def p2_rpc(method: str, params: list[Any], _headers: dict[str, str]) -> Any:
+        if method == "eth_chainId":
+            return "0x1"
+        if method == "eth_getBlockByNumber":
+            bnum = int(params[0], 16)
+            return {"number": hex(bnum), "timestamp": hex(1_705_000_000 + bnum), "baseFeePerGas": hex(15 * 10**9)}
+        if method == "debug_traceBlockByNumber":
+            return blocks.get(int(params[0], 16), [])
+        if method == "eth_getCode":
+            return code_map.get(params[0].lower(), "0x")
+        if method == "eth_getBalance":
+            addr = params[0].lower()
+            if addr == low_tvl_a:
+                return hex(2 * 10**17)  # 0.2 ETH (< 5.0 ETH threshold)
+            return "0x0"
+        if method == "eth_getTransactionCount":
+            return "0x1"
+        if method == "eth_call":
+            call_obj = params[0]
+            to_tok = call_obj["to"].lower()
+            data = call_obj["data"].lower()
+            # `vault` holds 20,000 USDC (= 8.0 ETH equiv at 2,500 USDC/ETH >= 5.0 ETH threshold!).
+            if to_tok == USDC_MAINNET and data.startswith(SEL_BALANCE_OF) and data.endswith(vault[2:]):
+                return "0x" + _pad_word_u256(20_000 * 10**6)
+            return "0x" + _pad_word_u256(0)
+        if method == "debug_traceTransaction":
+            # Prestate tracer pinning slot 0x0 = 0x1234 on `vault`!
+            return {
+                router: {"balance": "0x0", "nonce": 1, "code": code_map[router], "storage": {}},
+                pool: {"balance": "0x0", "nonce": 1, "code": code_map[pool], "storage": {"0x0": "0x99"}},
+                vault: {"balance": "0x0", "nonce": 1, "code": code_map[vault], "storage": {"0x0": "0x1234"}},
+            }
+        raise ValueError(f"unexpected {method}")
+
+    out_dir = tmp_path / "p2_out"
+    with _MockRpcServer(p2_rpc) as srv:
+        stats = harvest_archive_range(
+            RpcClient(srv.url),
+            start_block=19_100_001,
+            end_block=19_100_003,
+            out_dir=out_dir,
+            pillar="2",
+            loom_fuzz_bin=mock_bin,
+            quarantine=quarantine,
+            tracer="geth",
+            max_clusters=10,
+            min_cluster_tvl_eth_equiv=5.0,
+            workers=1,
+        )
+
+    assert stats.scanned_blocks == 3
+    assert stats.quarantined_pre == 1     # q_addr blocked!
+    assert stats.quarantined_post == 1    # quarantined_codehash blocked!
+    assert stats.tvl_rejected == 1        # 0.2 ETH cluster rejected!
+    assert stats.eval_rejected == 1       # 2-live-contract + 1-EOA tx rejected!
+    assert stats.pillar2_clusters == 2    # capped at default Pillar-2 topology cap = 2!
+    assert stats.topology_skipped == 1    # 3rd identical cluster skipped!
+
+    # CRITICAL ZERO-Z3 INVARIANT: `eval-cegis` was NEVER invoked during Pillar-2 harvesting!
+    invs = [
+        json.loads(l)
+        for l in invocations_log.read_text(encoding="utf-8").splitlines()
+        if l.strip()
+    ]
+    assert all(i["sub"] != "eval-cegis" for i in invs)
+    # And `.lep` compilation only ran ONCE for `{router, pool, vault}`; the 2nd snapshot hit `lep_cache/` in O(1)!
+    assert len(invs) == 1
+
+    p2_lines = (out_dir / "pillar2_clusters.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(p2_lines) == 2
+    for raw_line in p2_lines:
+        assert len(raw_line.encode("utf-8")) < 4096
+        rec = json.loads(raw_line)
+        assert rec["schema"] == SCHEMA_VERSION
+        assert rec["pillar"] == 2
+        assert rec["lep_version"] == LEP_VERSION
+        assert "graph" not in rec and "witness_steps" not in rec
+        assert rec["tvl_eth_equiv"] >= 5.0
+        assert len(rec["target_contracts"]) == 3
+        for tc in rec["target_contracts"]:
+            assert tc["address"] not in quarantine.addresses
+            assert tc["codehash"] not in quarantine.codehashes
+            assert (out_dir / tc["code_relpath"]).is_file()
+            assert (out_dir / tc["lep_relpath"]).is_file()
+        fc_data = json.loads((out_dir / rec["fork_cache_relpath"]).read_text(encoding="utf-8"))
+        assert fc_data["pinned_block"] == rec["fork_block"]
+        stored_addrs = {a for a, _ in fc_data["accounts"]}
+        assert {router, pool, vault} <= stored_addrs
+        assert [vault, "0x0", "0x1234"] in fc_data["storage"]
+
+
+# =========================================================================
+# 7. `phase0_1k` Migration Mode (`--migrate-phase0` Function & Standalone CLI)
+# =========================================================================
+
+
+def test_migrate_phase0_corpus_enforces_quarantine_topology_cap_and_compiles_lep(tmp_path: Path) -> None:
+    sample = generate_random_multicontract_system(seed=55, min_contracts=2, max_contracts=2)
+    dummy_bloated_graph = sample.graph.model_dump(by_alias=True, mode="json")
+
+    harvest_root = tmp_path / "harvest"
+    src_dir = harvest_root / "phase0_1k"
+    src_manifests = src_dir / "manifests"
+    src_code_cache = src_dir / "code_cache"
+    sibling_fork_cache = harvest_root / "fork_cache"  # mirrors real `/home/stl/loom/harvest/fork_cache` layout!
+    for d in (src_manifests, src_code_cache, sibling_fork_cache):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Valid minimal EVM runtime bytecodes (`STOP`, `PUSH1 1 STOP`, `PUSH1 2 STOP`, poisoned bytecode).
+    code_a = bytes.fromhex("600160005500")
+    code_b = bytes.fromhex("600260005500")
+    code_c = bytes.fromhex("600360005500")
+    code_poison = bytes.fromhex("60ff60005500")
+
+    def write_legacy_sha256_hex(raw: bytes) -> str:
+        sha = hashlib.sha256(raw).hexdigest()
+        (src_code_cache / f"{sha}.hex").write_text("0x" + raw.hex(), encoding="utf-8")
+        return f"../code_cache/{sha}.hex"
+
+    sh_a = write_legacy_sha256_hex(code_a)
+    sh_b = write_legacy_sha256_hex(code_b)
+    sh_c = write_legacy_sha256_hex(code_c)
+    sh_poison = write_legacy_sha256_hex(code_poison)
+
+    addr_a = "0x1111111111111111111111111111111111111111"
+    addr_b = "0x2222222222222222222222222222222222222222"
+    addr_c = "0x3333333333333333333333333333333333333333"
+    addr_poison = "0x4444444444444444444444444444444444444444"
+
+    sft_rows: list[dict[str, Any]] = []
+
+    def add_phase0_bundle(task_id: str, blk: int, c_list: list[tuple[str, str, str]], sel: str) -> None:
+        fblk = blk - 1
+        (sibling_fork_cache / f"block_{fblk}.json").write_text(
+            json.dumps({"pinned_block": fblk, "accounts": [], "storage": []}),
+            encoding="utf-8",
+        )
+        mf = {
+            "contracts": [{"address": a, "shard": sh, "role": r} for a, sh, r in c_list],
+            "links": [{"from": c_list[0][0], "to": c_list[1][0]}],
+        }
+        (src_manifests / f"{task_id}.json").write_text(json.dumps(mf), encoding="utf-8")
+        sk = {
+            "goal": {"kind": "econ", "min_profit_wei": "1000000000000000"},
+            "steps": [
+                {"kind": "call", "contract": 0, "selector": sel, "args": [{"kind": "hole", "name": "x0"}]},
+                {"kind": "call", "contract": 1, "selector": "0x2e1a7d4d", "args": [{"kind": "uint", "value": "1"}]},
+            ],
+        }
+        sft_rows.append(
+            {
+                "id": f"{task_id}_direct",
+                "kind": "direct",
+                "tx_hash": "0x" + hashlib.sha256(task_id.encode()).hexdigest(),
+                "source_block": blk,
+                "fork_block": fblk,
+                "manifest_path": f"manifests/{task_id}.json",
+                "econ_delta_wei": "99000000000000000",
+                "graph": dummy_bloated_graph,
+                "target_skeleton": sk,
+            }
+        )
+        # Also add a legacy `cegis_repair` row that MUST be ignored during v0.4 migration!
+        sft_rows.append(
+            {
+                "id": f"{task_id}_repair_drop_step_0",
+                "kind": "cegis_repair",
+                "tx_hash": "0x" + hashlib.sha256(task_id.encode()).hexdigest(),
+                "source_block": blk,
+                "fork_block": fblk,
+                "manifest_path": f"manifests/{task_id}.json",
+                "graph": dummy_bloated_graph,
+                "target_skeleton": sk,
+            }
+        )
+
+    # 3 clones of Topology AB across 13M (x2) and 19M (x1) -> with `--max-per-topology 2`, round-robin keeps 1 from 13M + 1 from 19M!
+    add_phase0_bundle("archive_b13000010_aa01", 13_000_010, [(addr_a, sh_a, "victim"), (addr_b, sh_b, "peer")], "0x022c0d9f")
+    add_phase0_bundle("archive_b13000020_aa02", 13_000_020, [(addr_a, sh_a, "victim"), (addr_b, sh_b, "peer")], "0x022c0d9f")
+    add_phase0_bundle("archive_b19000010_aa03", 19_000_010, [(addr_a, sh_a, "victim"), (addr_b, sh_b, "peer")], "0x022c0d9f")
+    # 1 distinct Topology AC in 21M -> KEPT!
+    add_phase0_bundle("archive_b21000010_bb01", 21_000_010, [(addr_a, sh_a, "victim"), (addr_c, sh_c, "peer")], "0x128acb08")
+    # 1 bundle containing quarantined runtime `codehash` -> DROPPED (0 leaks)!
+    add_phase0_bundle("archive_b16000010_poison", 16_000_010, [(addr_a, sh_a, "victim"), (addr_poison, sh_poison, "peer")], "0x022c0d9f")
+
+    (src_dir / "sft_train.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in sft_rows) + "\n",
+        encoding="utf-8",
+    )
+
+    q_file = tmp_path / "quarantine.json"
+    q_file.write_text(
+        json.dumps({"addresses": [], "codehashes": [keccak256_hex(code_poison)]}),
+        encoding="utf-8",
+    )
+
+    real_bin = Path(__file__).resolve().parents[3] / "target" / "release" / "loom-fuzz"
+    inv_log = tmp_path / "mig_inv.jsonl"
+    bin_to_use = real_bin if real_bin.is_file() else _write_mock_loom_fuzz_bin(tmp_path / "mock_mig.py", inv_log, dummy_bloated_graph)
+
+    dst_dir = harvest_root / "v04_corpus"
+    script = Path(__file__).resolve().parent.parent / "harvest_archive.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--migrate-phase0",
+            str(src_dir),
+            "--out-dir",
+            str(dst_dir),
+            "--loom-fuzz-bin",
+            str(bin_to_use),
+            "--quarantine-manifest",
+            str(q_file),
+            "--max-per-topology",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    mig_summary = json.loads(proc.stdout)
+    assert mig_summary["total_source_direct"] == 5
+    assert mig_summary["quarantined_dropped"] == 1
+    assert mig_summary["unique_topologies"] == 2
+    assert mig_summary["topology_skipped"] == 1
+    assert mig_summary["verified_samples"] == 3
+    assert mig_summary["lep_compiled"] == 3
+    # Round-robin interleaving preserved 13M, 19M, AND 21M eras!
+    assert mig_summary["per_era"] == {"13M": 1, "19M": 1, "21M": 1}
+
+    p1_rows = [
+        json.loads(line)
+        for line in (dst_dir / "pillar1_trajectories.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(p1_rows) == 3
+    poison_ch = keccak256_hex(code_poison)
+    for line_raw in (dst_dir / "pillar1_trajectories.jsonl").read_text(encoding="utf-8").splitlines():
+        assert len(line_raw.encode("utf-8")) < 4096
+    for r in p1_rows:
+        assert r["schema"] == SCHEMA_VERSION and r["pillar"] == 1 and r["lep_version"] == LEP_VERSION
+        assert "graph" not in r
+        assert (dst_dir / r["manifest_relpath"]).is_file()
+        assert (dst_dir / r["fork_cache_relpath"]).is_file()
+        for tc in r["target_contracts"]:
+            assert tc["codehash"] != poison_ch
+            assert (dst_dir / tc["code_relpath"]).is_file()
+            assert (dst_dir / tc["lep_relpath"]).is_file()
+
+
+# =========================================================================
+# 8. Systemic Lifter Abstractions: Transitive Coalition, ecrecover Filter,
 #    Cycle Decomposition, Proxy ABI Inheritance, Trace-Derived Preconditions
 # =========================================================================
 
@@ -664,7 +1129,6 @@ def test_transitive_coalition_closure_handles_multihop_wrappers_without_false_po
     tok_a = "0x6666666666666666666666666666666666666666"
     tok_b = "0x7777777777777777777777777777777777777777"
 
-    # 2-hop attacker wrapper (EOA -> BotProxy -> BotExec -> [victim.init, victim.withdraw, EOA])
     tx_2hop = TxTrace(
         tx_hash="0x" + "21" * 32,
         block_number=19_018_015,
@@ -685,7 +1149,6 @@ def test_transitive_coalition_closure_handles_multihop_wrappers_without_false_po
     )
     assert detect_attacker_coalition(tx_2hop) == {eoa, bot_proxy, bot_exec}
 
-    # Single-child flash-swap bot (EOA -> Bot -> Pool -> Bot.callback -> [swap, repay]) with 0 STATICCALLs
     tx_single_flash = TxTrace(
         tx_hash="0x" + "24" * 32,
         block_number=19_009_524,
@@ -709,7 +1172,6 @@ def test_transitive_coalition_closure_handles_multihop_wrappers_without_false_po
     )
     assert detect_attacker_coalition(tx_single_flash) == {eoa, bot_exec}
 
-    # Negative control 1: public Router -> Pair -> [TokenA.transfer, TokenB.transfer]
     tx_router_pair = TxTrace(
         tx_hash="0x" + "22" * 32,
         block_number=19_018_015,
@@ -729,7 +1191,6 @@ def test_transitive_coalition_closure_handles_multihop_wrappers_without_false_po
     )
     assert detect_attacker_coalition(tx_router_pair) == {eoa}
 
-    # Negative control 2: public Proxy -> DELEGATECALL Impl -> [burn, sendETH] (must NOT cross DELEGATECALL)
     tx_pub_proxy = TxTrace(
         tx_hash="0x" + "23" * 32,
         block_number=21_008_883,
@@ -797,7 +1258,6 @@ def test_ecrecover_prefilter_and_independent_cycle_decomposition() -> None:
     assert len(cycles) == 2
     assert trace_uses_ecrecover(cycles[0].root) is True
     assert trace_uses_ecrecover(cycles[1].root) is False
-    # Minimal per-cycle topology of Cycle 1 excludes Cycle 0's pool0 & rfq!
     c1_addrs = {a for a, _ in extract_call_tree_topology(cycles[1], sorted(coal))[0]}
     assert pool1 in c1_addrs and pool2 in c1_addrs
     assert pool0 not in c1_addrs and rfq not in c1_addrs
@@ -811,7 +1271,6 @@ def test_proxy_abi_inheritance_and_trace_derived_approve_and_weth_closure() -> N
     tok_proxy = "0x5555555555555555555555555555555555555555"
     tok_impl = "0x6666666666666666666666666666666666666666"
 
-    # Graph where `tok_proxy` (c2) has NO entries of its own; its `tok_impl` (c3) has ERC20 ABI entries.
     graph_dict: dict[str, Any] = {
         "contracts": [
             {"id": 0, "address": pool, "entries": [{"selector": "0x128acb08", "params": [{"ty": "address"}, {"ty": "bool"}, {"ty": "int256"}, {"ty": "uint160"}, {"ty": "bytes"}]}]},
@@ -838,8 +1297,6 @@ def test_proxy_abi_inheritance_and_trace_derived_approve_and_weth_closure() -> N
         "edges": [],
     }
 
-    # Case A: Flash-swap receives WETH first (no WETH.deposit needed!), and inside callback `router`
-    # calls `tok_proxy.transferFrom(bot, router, amt)` via DELEGATECALL to `tok_impl` -> auto-inserts `c2.approve(c1, MAX)`!
     cd_swap = "0x128acb08" + _pad_word_addr(bot) + _pad_word_u256(1) + _pad_word_u256(1000) + _pad_word_u256(9999) + _pad_word_u256(0xa0)
     cd_weth_in = SEL_TRANSFER + _pad_word_addr(bot) + _pad_word_u256(5000)
     cd_router = "0xa515366a" + _pad_word_addr(tok_proxy) + _pad_word_u256(1000)
@@ -875,18 +1332,13 @@ def test_proxy_abi_inheritance_and_trace_derived_approve_and_weth_closure() -> N
         ],
     )
     sk_src, sk_dict = abstract_call_tree_to_lambda_evm(root_flash, graph_dict, attacker_addrs={eoa, bot})
-    # No spurious WETH.deposit because pool transferred WETH to bot BEFORE WETH.withdraw!
     assert SEL_WETH_DEPOSIT not in sk_src
-    # Trace-derived ERC20.approve(c1, MAX) automatically inserted inside splice body right before router call!
     body = sk_dict["steps"][0]["body"]
     assert body[0]["contract"] == 2 and body[0]["selector"] == SEL_APPROVE
     assert body[0]["args"] == [{"kind": "contract", "id": 1}, {"kind": "uint", "value": MAX_APPROVE_UINT}]
     assert body[1]["contract"] == 1 and body[1]["selector"] == "0xa515366a"
-    # Single canonical principal (`callback`) used consistently.
     assert "attacker" not in sk_src and "callback" in sk_src
 
-    # Case B: Capital-funded sequence spending WETH at step index 2 (past old `steps[:2]` cutoff!)
-    # MUST causally prepend `WETH.deposit{value=?v0}()`.
     cd_tok_tr = SEL_TRANSFER + _pad_word_addr(pool) + _pad_word_u256(777)
     cd_weth_out = SEL_TRANSFER + _pad_word_addr(pool) + _pad_word_u256(2000)
     root_cap = CallFrame(
@@ -903,7 +1355,6 @@ def test_proxy_abi_inheritance_and_trace_derived_approve_and_weth_closure() -> N
     assert sk_cap_dict["steps"][0]["contract"] == 4
     assert sk_cap_dict["steps"][0]["selector"] == SEL_WETH_DEPOSIT
     assert sk_cap_dict["steps"][0]["value"]["kind"] == "hole"
-    # Proxy ABI inheritance gave `tok_proxy.transfer` exact 2-arg layout (c0, ?x0)!
     assert sk_cap_dict["steps"][1]["contract"] == 2 and len(sk_cap_dict["steps"][1]["args"]) == 2
     assert "callback" not in sk_cap_src
 

@@ -12,7 +12,8 @@ use loom_evm::ep::model::EffectKind;
 use loom_evm::ep::render::term_text;
 use loom_evm::ep::Program as EpProgram;
 use loom_evm::lq::{
-    expand_includes, run_with_config, QueryConfig, QueryStatus, RowExplanation,
+    expand_includes, min_contracts_required, run_with_config, QueryConfig, QueryStatus,
+    RowExplanation,
 };
 use loom_evm::reason::Completeness;
 use loom_evm::rpc::StorageSnapshot;
@@ -117,7 +118,10 @@ impl VulnFamily {
     /// Maps a LoomQL `.query` predicate name back to its [`VulnFamily`].
     pub fn from_predicate(pred: &str) -> Self {
         match pred {
-            "vuln_access_control" => Self::AccessControl,
+            "vuln_access_control"
+            | "vuln_erc20_allowance_bypass"
+            | "vuln_privileged_balance_override"
+            | "vuln_third_party_allowance_override" => Self::AccessControl,
             "vuln_arbitrary_call_target" => Self::ArbitraryCall,
             "vuln_arbitrary_delegatecall" => Self::ArbitraryDelegatecall,
             "vuln_calldata_tail_sender" => Self::CalldataTailSender,
@@ -446,6 +450,11 @@ pub fn detect_bundle_filtered(
     let mut site_cache: SiteCache = BTreeMap::new();
 
     for (_label, source) in &pack_jobs {
+        if let Ok(min_c) = min_contracts_required(source) {
+            if bundle.contracts.len() < min_c {
+                continue;
+            }
+        }
         let output = run_with_config(
             source,
             &program_refs,

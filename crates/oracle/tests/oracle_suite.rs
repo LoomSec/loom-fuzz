@@ -592,7 +592,20 @@ fn end_to_end_bridge_deputy_vault_hit_confirms_and_roundtrips_poc_and_report() {
 
 #[test]
 fn end_to_end_bridge_trv_like_unchecked_call_and_multistep_lock_expiry() {
-    // Real TrvLikeRouter via loom-fuzz-bridge -> UncheckedCall hit on forwardRequest(0x90ce82d4).
+    // Real TrvLikeRouter via loom-fuzz-bridge (`loom-evm v0.21.0`) -> bare-calldata forwarding hit on forwardRequest(0x90ce82d4).
+    const TRV_BARE_FORWARD_LQ: &str = r#"
+    .include "../generic/auth.lq"
+    .decl vuln_arbitrary_call_target(c:contract, f:func, i:node, t:expr).
+    vuln_arbitrary_call_target(c, f, i, t) :-
+        public_entry(f, c),
+        state_changing_call(f, i),
+        effect_arg(f, i, "target", t),
+        effect_arg(f, i, "input", data),
+        subterm(f, data, cd), source(f, cd, "calldata"),
+        not bytes_at(f, data, 0, 4, _),
+        not caller_checked(f, i).
+    .query vuln_arbitrary_call_target.
+    "#;
     let bundle = AnalysisBundle::from_runtime_hex_file(&fixture_path(
         "trv-like/TrvLikeRouter.bin-runtime",
     ))
@@ -600,7 +613,8 @@ fn end_to_end_bridge_trv_like_unchecked_call_and_multistep_lock_expiry() {
     let det = detect_bundle(
         &bundle,
         &DetectOptions {
-            families: vec![VulnFamily::UncheckedCall],
+            families: Vec::new(),
+            custom_pack_sources: vec![("trv_bare_forward.lq".into(), TRV_BARE_FORWARD_LQ.into())],
             ..DetectOptions::default()
         },
     )
