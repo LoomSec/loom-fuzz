@@ -24,12 +24,13 @@ use loom_fuzz_bridge::{
     detect_bundle_filtered, recover_contract_abis, AnalysisBundle, ContractInput, DetectOptions,
     FunctionAbi, Hit, HitFilter, VulnFamily,
 };
+use loom_fuzz_cegis::vm::econ::CANONICAL_BLUECHIP_TOKENS;
 use loom_fuzz_cegis::{
     eval_skeleton, eval_terminal_econ_delta, exec_concrete_sequence, parse_lambda_evm,
-    parse_selector_hex, render_lambda_evm, run_cegis, snapshot_initial_equity, BaseState,
-    BytecodeCache, CegisConfig, CegisDb, ContractUnrollView, EvalVerdict, ForkConfig, ForkDb,
-    GoalSpec, SkeletonProgram, SmtSolver, TxSequence, TxStep as CegisTxStep, DEFAULT_ATTACKER_ADDR,
-    DEFAULT_CALLBACK_ADDR, FALLBACK_SELECTOR,
+    parse_selector_hex, render_lambda_evm, run_cegis, seed_icfg_cache, snapshot_initial_equity,
+    BaseState, BytecodeCache, CegisConfig, CegisDb, ContractUnrollView, EvalVerdict, ForkConfig,
+    ForkDb, GoalSpec, SkeletonProgram, SmtSolver, TxSequence, TxStep as CegisTxStep,
+    DEFAULT_ATTACKER_ADDR, DEFAULT_CALLBACK_ADDR, FALLBACK_SELECTOR,
 };
 use loom_fuzz_cli::convert::{
     from_poc_deployments, to_econ_valuation, to_poc_deployments, to_witness_trace,
@@ -238,6 +239,18 @@ struct LoadedEnv {
     bytecodes: Arc<BytecodeCache>,
 }
 
+impl LoadedEnv {
+    /// Effective gas price in wei: uses the pinned fork block's `base_fee_per_gas` when
+    /// available (post-London), falling back to `CegisConfig::default().gas_price_wei` (20 gwei).
+    fn gas_price_wei(&self) -> u128 {
+        self.fork
+            .as_ref()
+            .and_then(|f| f.pinned().base_fee_per_gas)
+            .filter(|&bf| bf > 0)
+            .unwrap_or_else(|| CegisConfig::default().gas_price_wei)
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -420,6 +433,7 @@ fn prepare_bundle(env: &LoadedEnv, attacker: Address) -> PreparedBundle {
     let mut tracked_tokens: Vec<Address> = Vec::new();
 
     for unit in &env.bundle.contracts {
+        seed_icfg_cache(unit.codehash, unit.icfg.clone());
         ops.push(extract_contract_operators(unit.index, &unit.program));
         let cabis = recover_contract_abis(&unit.program);
         for (sel_opt, fabi) in cabis {
@@ -428,7 +442,9 @@ fn prepare_bundle(env: &LoadedEnv, attacker: Address) -> PreparedBundle {
         }
         let addr = Address::from(unit.address);
         contract_codes.push((addr, unit.runtime_code().to_vec()));
-        if unit.role.to_ascii_lowercase().contains("token") && !tracked_tokens.contains(&addr) {
+        let is_token = unit.role.to_ascii_lowercase().contains("token")
+            || CANONICAL_BLUECHIP_TOKENS.contains(&addr);
+        if is_token && !tracked_tokens.contains(&addr) {
             tracked_tokens.push(addr);
         }
     }
@@ -609,6 +625,7 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         callback_addr: DEFAULT_CALLBACK_ADDR,
         block_timestamp: env.block_timestamp,
         block_number: env.block_number,
+        gas_price_wei: env.gas_price_wei(),
         ..CegisConfig::default()
     };
 
@@ -749,6 +766,7 @@ fn cmd_eval_cegis(args: EvalCegisArgs) -> Result<(), String> {
         callback_addr: DEFAULT_CALLBACK_ADDR,
         block_timestamp: env.block_timestamp,
         block_number: env.block_number,
+        gas_price_wei: env.gas_price_wei(),
         ..CegisConfig::default()
     };
 
@@ -1051,7 +1069,7 @@ fn cmd_replay(mut args: ReplayArgs) -> Result<(), String> {
             &init_eq,
             &tracked_tokens,
             trace.gas_used,
-            20_000_000_000,
+            env.gas_price_wei(),
             init_ts,
             init_blk,
         );

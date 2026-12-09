@@ -1,496 +1,501 @@
-# Loom-Synth v0.3 — 3-Machine Agent-Executable Data, Training & Inference Runbook
+# Indigenous `.lep` Stateful RL Fuzzer (`loom-fuzz v0.4`) — 2-Machine Data Harvesting & Training Plan
 
-This document is the **100% self-contained, agent-executable runbook** for harvesting verified multi-contract EVM data, running 4-phase GPU training within a **2,583.08 Colab Compute Unit (CU)** budget, and deploying **Loom-Synth v0.3** across three physically isolated machines / internal networks.
+This document is the **self-contained, agent-executable data harvesting, training, and blind evaluation runbook** for **`loom-fuzz v0.4`**, the single-process indigenous `.lep`-born stateful RL fuzzer built over **`loom-evm v0.21.0`** Forward Region-MemorySSA shards.
+
+For the formal mathematical specification and single-binary Rust architecture, see:
+- [`docs/design.md`](design.md) — Master Mathematical & System Specification (`loom-fuzz v0.4` over `loom-evm v0.21.0`)
+- [`docs/architecture.md`](architecture.md) — End-to-End Single-Process Pipeline & Module Architecture
 
 ---
 
 ## Quick Index for Executing Agents
 
-If you are an AI agent (or engineer) landing on one of the three machines, jump directly to your assigned section and enforce every precondition and pass/fail gate in order:
+`loom-fuzz v0.4` operates across **two** local/internal servers (**0 Google Colab Compute Units required**):
 
-| Machine | Hardware & Network Role | Jump To | Primary Inputs | Required Outputs & Success Gate |
+| Machine | Hardware & Network Role | Jump To | Primary Inputs | Required Outputs & Pass/Fail Gate |
 |---|---|---|---|---|
-| **Machine A** | **Internal Archive Node Server** *(EPYC 7713 / Linux x86_64, 0 Colab CU, internal RPC only)* | [§1. Machine A — Archive Node Server](#1-machine-a--archive-node-server-offline-data-harvesting-0-colab-cu) | Sibling `loom-evm` + `loom-fuzz`, `z3`, internal `ARCHIVE_RPC_URL`, DeFiHackLabs quarantine manifest | `dataset_bundle.tar.gz` (`sft_train.jsonl`, `quarantined_mainnet_tasks.jsonl`, `bin/loom-fuzz`, `fork_cache/`, `lep_cache/`, `manifests/`, `code_cache/`, `checkpoint.json`) uploaded to Google Drive `MyDrive/loom-synth-v0.3/` (`<= 5 GB`) or HuggingFace Private Dataset (`> 5 GB`). Gate: `--probe` `recommended_tracer != none`, 50-sample smoke → 1,000-sample Phase 0 → 15k–25k deduplicated formal corpus, `0` quarantine leaks. |
-| **Machine B** | **Google Colab** *(L4 24 GB + A100-80GB, 2,583.08 CU budget, no access to internal archive IP)* | [§2. Machine B — Google Colab](#2-machine-b--google-colab-258308-cu-4-phase-training-plan) | `dataset_bundle.tar.gz` in `MyDrive/loom-synth-v0.3/` (or HF Private Dataset), `apt install z3` | Trained & merged `loom-synth-7b-rtx4090/` FP8/BF16 checkpoint in `MyDrive/loom-synth-v0.3/`. Gate: `phase0_smoke_3b` PASS → `phase1_sft_7b` loss converges → `phase2_grpo_7b` reward rises (`0% sat_spurious`) → `phase3_export_4090` + `runtime.unassign()`. |
-| **Machine C** | **Internal RTX 4090 (24 GB) Server** *(Step 0 zero-shot baseline & final production inference)* | [§3. Machine C — RTX 4090 Server](#3-machine-c--rtx-4090-24-gb-server-step-0-zero-shot-baseline--production-inference) | `loom-fuzz` release binary, `requirements.txt`, pretrained `Qwen/Qwen2.5-Coder-7B-Instruct` (Step 0) → trained `loom-synth-7b-rtx4090/` (final) | Step C.0 zero-shot 21-case baseline JSON/log **before** Phase 1; Step C.1 live `loom-synth.server` (`--dtype fp8 --batch-g 8..16`) + end-to-end `loom-fuzz run` → 1-cmd `replay` → `exploit --fork`. |
+| **Machine A** | **Internal Archive Node Server** *(Linux x86_64, EPYC 7713, internal `ARCHIVE_RPC_URL`, 0 GPU required)* | [§3. Machine A Pre-Harvest Gate & Execution Runbook](#3-machine-a-archive-node-server--pre-harvest-gate--execution-runbook) | Sibling `loom-evm v0.21.0` (`5fa1e964`+) + `loom-fuzz`, `z3`, local archive RPC, `defihacklabs_quarantine*.json`, reusable `phase0_1k` caches | `dataset_bundle_v04.tar.gz` containing compact `~1.5 KB/row` `pillar1_trajectories.jsonl` (15k–25k deduplicated bundles), `pillar2_clusters.jsonl` (2k–5k unlabeled protocol clusters), `phase0_1k_v04.jsonl`, `manifests/`, `code_cache/`, `v0.21.0` `lep_cache/`, `fork_cache/`, and `bin/loom-fuzz`. Gate: `loom-evm >= v0.21.0`, `0` quarantine address/codehash leaks, `100%` air-gapped offline replay. |
+| **Machine C** | **Internal Single RTX 4090 (24 GB) Server** *(All training, closed-loop self-play, and blind exploit evaluation — 0 Colab CU)* | [§4. Machine C Single RTX 4090 Training & Evaluation Runbook](#4-machine-c-single-rtx-4090-24-gb-server--training--evaluation-runbook) | `dataset_bundle_v04.tar.gz` unpacked onto local NVMe SSD, `z3`, Foundry (`forge`) for final PoC reproduction | Stage C.0 Day-0 parameter-free baseline (`\ell_{\theta_0} \equiv 0`), Stage C.1 Pillar-1 warm-started `~1.5M` `.lep` Hypergraph MPNN checkpoint, Stage C.2 online Gumbel-PUCT + Depth-`>= 2` Causal-Cone HER checkpoint, and Stage C.3 blind quarantined evaluation + Foundry PoC report (`0%` `sat_spurious`). |
 
-> **Air-Gap Transfer Rule**: Machine A, Machine B, and Machine C **never** need direct network connectivity to each other. All datasets, binaries, and pinned RPC disk caches (`fork_cache/`) move offline via `dataset_bundle.tar.gz` (Machine A → Google Drive / HF Private Dataset → Machine B) and `loom-synth-7b-rtx4090/` (Machine B → Google Drive → Machine C).
+> **Air-Gap Rule**: Machine C never requires live archive RPC access during training or self-play. Every Pillar-1 trajectory and Pillar-2 protocol cluster executes 100% offline in-process against pinned `fork_cache/block_<B-1>.json` state snapshots and precompiled `loom-evm v0.21.0` `lep_cache/<codehash>.lep` shards transferred via `dataset_bundle_v04.tar.gz`.
 
 ---
 
-## 0. Verified v0.3.0 Core 1 Baseline (Concolic Symbolic EVM in `revm 42`)
+## 0. Why 2-Machine Single RTX 4090 Replaces 3-Machine Colab A100 Training (`v0.3 -> v0.4` Purge Ledger)
 
-Core 1 (`crates/cegis/src/concolic/`, exact 1-to-1 shadow symbolic execution inside `revm 42` + `.lep`-ICFG-guided generational branch negation + `QF_ABV` Z3/Yices) has been end-to-end verified on **21 real Ethereum mainnet exploit contracts** with **zero manual concrete constants**:
+In the superseded `v0.3` design, training required a third cloud hop (**Machine B: 2,583 Google Colab A100/L4 Compute Units** across ~99 hours of 4-phase 7B Qwen LoRA + soft-token projector SFT and open-loop stateless GRPO), synthetic Solidity grammar scaffolding (`synth_data.py`), and `1.1 MB/row` inline `ExportedGraph` text-IR JSONL dumps served over HTTP `POST /propose`. **All of those components are permanently eliminated in `v0.4`.**
 
-| Metric | Verified Result |
+### First-Principles Mathematical & Systems Root Cause
+
+1. **`.lep` Already Closed Intra-Contract Symbolic Semantics**: `loom-evm v0.21.0` precompiles raw EVM bytecode once into closed Forward Region-MemorySSA `.lep` shards (`Region`, `MemoryChain`/`StorageChain`, `ApplyProjection`, `ReducedProduct = TNum × Interval × DstClosure × ScopedZone(DBM)`, 5-element `RoundingDir`, WPDS `ROBDD`, `lq::world::{reentrant_feasible, torn_return}`, `lq::cross` $\theta_{\text{call}}$, `ep::eval`). Neural parameters never need to learn Solidity lexical tokens, EBNF text syntax, or 256-bit bitvector algebra.
+2. **4,600x Parameter Collapse (`7B` Text LLM -> `~1.5M` Quotiented `.lep` Hypergraph MPNN)**: Conditioning directly on the live Static/Dynamic Quotiented `.lep` Effect Hypergraph $\mathcal{H}_{\text{lep}}(s)$ (`RegionMorphism`, `SlotFamily`, `CallSite`, and `FrontierGuard` nodes — 50–300 typed nodes per multi-contract bundle) replaces autoregressive token generation with an in-process **~1.5M-parameter Relational Message-Passing Pointer-Value Network**:
+   $$f_\theta\big(\mathcal{H}_{\text{lep}}(s), g\big) \mapsto \big(\ell_\theta(a \mid s, g),\; V_\theta(s, g) \in (0, 1)\big)$$
+   over typed in-memory arena actions (`Step`, `Splice`, `CommitTx`). Model weights occupy **`< 6 MB`** in BF16/FP32, and full batched replay + hypergraph message passing uses **`< 2 GB` VRAM** on a single 24 GB RTX 4090.
+3. **5,000x Step-Latency Collapse (`350–900 ms` HTTP IPC -> `< 50 µs – 0.15 ms` In-Process Rust FFI)**: Static `.lep` topology embeddings $E_{\text{static}}$ compile once per bundle load; per-transition dynamic inference updates only dirty `(ContractId, SlotFamily)` nodes, live `ROBDD` cofactor bits, `div_sign_regime` + Pareto ratio deltas, suspended $\Phi^{\text{post}}$ callback continuations, and active `UnsatCore` markers in sub-millisecond Rust FFI. This matches the `< 20 µs` Tier-0 `ReducedProduct` + raw `revm 42` execution engine instead of starving it behind an HTTP Python server.
+4. **Closed-Loop Stateful Search Replaces Open-Loop Stateless Rejection Sampling**: Stateless open-loop trajectory sampling discards intermediate EVM worlds ($W_t$, intra-tx `JournaledState` $J_{t,i}$, and callback splices $(J_p, \Phi^{\text{post}})$), collapsing multi-step search to zero-gradient noise (`std(R) = 0`). Running closed-loop **Gumbel-PUCT (`N = 16–32`)** + **Depth-`>= 2` Cross-Morphism Causal-Cone HER** directly inside the persistent CoW `revm` state tree turns every deep guard unlock on unlabeled mainnet clusters into an exact binary learning signal (`z in {0, 1}`) on a single RTX 4090.
+
+### Legacy `v0.3` Purge Summary (Historical Audit Only)
+
+| Eliminated `v0.3` Component | Failure Mode | `v0.4` Replacement |
+|---|---|---|
+| **Machine B (2,583-CU Colab A100 4-Phase 7B Qwen + LoRA + Soft-Token SFT/GRPO)** | Lexical priors fail on unverified bytecode; 12h Colab disconnects; 350–900 ms/step HTTP `/propose` bottleneck | **Machine C single local RTX 4090 (24 GB, 0 Colab CU)** training the in-process `~1.5M` `.lep` Quotiented Hypergraph MPNN |
+| **Open-Loop Stateless GRPO/MRPO & Magic Reward Weights** | Discards intermediate states (`TSTORE`, flash-loan frames); scalar shaping constants invite reward farming | **Closed-loop Gumbel-PUCT (`N=16–32`) + Depth-`>= 2` Causal-Cone HER** trained purely with `BCE + KL` (`z in {0, 1}`, zero magic weights) |
+| **`synth_data.py` Toy Synthetic Scaffolding** | Synthetic grammar templates distort real mainnet proxy/storage/callback distributions | **100% real Ethereum mainnet bytecode & `B - 1` states** across Pillar 1 (verified trajectories) + Pillar 2 (unlabeled high-TVL protocol clusters) |
+| **`1.1 MB/row` Inline `ExportedGraph` Text-IR JSONL Bloat** | Embeds redundant 200+ KB JSON graph dumps in every JSONL line (`977 MB` for 893 bundles; `22+ GB` at 20k scale) | **Compact `~1.5 KB/row` representation-independent JSONL** referencing shared `manifests/`, `code_cache/`, `lep_cache/` (`v0.21.0`), and `fork_cache/` (`~30 MB` for 20k tasks) |
+
+---
+
+## 1. Current Harvested Asset Audit (`phase0_1k` Already Collected & Reusable)
+
+Read-only audit of `/home/stl/loom/harvest/` confirms that a multi-era Ethereum mainnet seed corpus (`phase0_1k`, schema `loom-harvest-checkpoint-merged@1`) has already been harvested, quarantine-verified, and replay-tested on Machine A:
+
+### Verified `phase0_1k` Inventory (`/home/stl/loom/harvest/`)
+
+| Audit Dimension | Verified Metric on Disk |
 |---|---|
-| Real ETH Mainnet Upper Bound (`eval-cegis --fork`) | **`18 / 21` (`85.7%`) `sat_confirmed`** across **8 vulnerability families** (`access_control`, `arbitrary_call`, `reentrancy`, `spot_price`, `nominal_accounting`, `reward_checkpoint_transfer`, `credential_not_bound`, `token_hook_pair_sync`) |
-| Spurious SAT Rate (`sat_spurious`) | **`0 / 21` (`0.0%`)** — eliminated by construction via live `revm 42` shadow execution |
-| Median Z3 Solve Time (`smt_ms`) | **`14.8 ms`** across Z3-solved cases (`0.0 ms` overall median; max `139.4 ms`) |
-| 1-Command Deterministic `replay` (auto-inheriting `poc.fork`) | **`16 / 16` (`100.0%`) PASS** |
-| Live Foundry `forge test` (`exploit --fork` / L2) | **`11 / 13` PASS** (`GFOX`, `NOON`, `Bancor`, `MEV_0ad8`, `SpankChain`, `vvisr-rewards`, `Yearn_ydai`, `Popsicle`, `PLN`, `anyswap-v4router`, `socket-route`) |
-| Workspace Test & Lint Gate | **`58 / 58` Rust release tests PASS**, **`0` `clippy -D warnings`**, **`18 / 18` Python unit tests PASS** |
+| **Scanned Mainnet Footprint** | `297,098` blocks scanned across 4 eras (`5,757` candidate value-extraction txs; `893` unique `B - 1` fork blocks; `698` unique runtime codehashes in `phase0_1k`) |
+| **Verified Multi-Contract Value-Extraction Bundles** | **`893` verified bundles** (`13M`: **737**, `16M`: **47**, `19M`: **54**, `21M`: **55**) |
+| **Callback & Protocol Complexity** | **`401 / 893` (`44.9%` ~ `45%`) callback `splice` bundles** (`13M`: 288, `16M`: 20, `19M`: 45, `21M`: 48); **`266 / 893` (`29.8%` ~ `30%`) Uniswap V3 callback/pool bundles** (`13M`: 206, `16M`: 12, `19M`: 27, `21M`: 21) |
+| **Quarantine Zero-Leakage Audit** | **`0` quarantine leaks** (`295` pre-filtered + `248` post-filtered candidates rejected) against `defihacklabs_quarantine_2024_2026.json` (**149** addresses, **129** victim/logic runtime codehashes; full `defihacklabs_quarantine.json` tracks **605** addresses, **578** codehashes) |
+| **Air-Gapped Offline Replay Gate** | **`8 / 8` (`100%`)** stratified multi-era bundles deterministically replayed completely offline from `fork_cache/` with zero RPC calls |
+| **Packed Archive Artifact** | `/home/stl/loom/harvest/dataset_bundle.tar.gz` (**215 MB** compressed) |
 
-Every skeleton $\sigma \in \lambda_{\text{EVM}}$ proposed by Core 2 is graded by a **sound, sub-20ms, 0%-spurious exact Verifier** (`loom-fuzz eval-cegis`), giving Pure Binary GRPO (`R = 1.0` iff `sat_confirmed`, `0.0` otherwise) a noise-free RLVR signal.
+### Exact Asset Classification: Reusable Physical Caches vs. Discarded `v0.3` Bloat
+
+The physical blockchain artifacts inside `/home/stl/loom/harvest/` are **100% representation-independent** and immediately reusable as the **Stage C.0 Day-0 validation & seed corpus**, while legacy text-IR JSONL files are discarded:
+
+1. **100% Reusable Physical Assets (Retained)**:
+   - `phase0_1k/manifests/*.json` (`1,065` multi-contract manifests, `4.4 MB`): Pure `{address, shard: "../code_cache/<sha256>.hex", role}` topology descriptors.
+   - `phase0_1k/code_cache/*.hex` (`3,901` content-addressed runtime bytecodes, `107 MB`): Raw EVM hex bytecodes ready to be compiled directly into `loom-evm v0.21.0` `.lep` shards offline (`0` RPC queries required).
+   - `fork_cache/block_<B-1>.json` (`11,862` pinned pre-transaction block header, account balance/nonce, and storage slot snapshots, `270 MB`): Exact `revm 42` initial worlds $W_0$ at block `B - 1`.
+   - Structured archive call-tree metadata (`tx_hash`, `fork_block`, target contract addresses, selectors, calldata words, ETH values, and callback cut-points): Maps deterministically onto typed `v0.4` `.lep` morphisms (`Step`, `Splice`, `CommitTx`).
+2. **Obsolete `v0.3` Artifacts (Discarded)**:
+   - Inline `ExportedGraph` JSON dumps and text-IR columns inside `phase0_1k/grpo_tasks.jsonl` (`313 MB`, 893 rows) and `phase0_1k/sft_train.jsonl` (`664 MB`, 1,878 rows) — **`977 MB` uncompressed (`~1.1 MB/bundle`)** of obsolete `v0.3` text-serialization bloat.
+   - Existing `lep_cache/*.lep` shards compiled under `loom-evm v0.20.2` (`ffb3562d`) — purged and deterministically recompiled from `code_cache/*.hex` after upgrading sibling `loom-evm` to **`v0.21.0` (`5fa1e964`+)** (Step A.1).
 
 ---
 
-## 1. Machine A — Archive Node Server (Offline Data Harvesting, 0 Colab CU)
+## 2. Two-Pillar Mainnet Dataset Architecture & Quarantine Law
 
-**Executing Agent Objective**: Build a portable `loom-fuzz` binary, verify archive-node tracer support, harvest verified multi-contract block `B-1` bundles + `MinimalUnsatCore` repair pairs with zero DeFiHackLabs leakage, populate an offline `fork_cache/`, and pack a self-contained transfer bundle for Machine B (Colab).
+`loom-fuzz v0.4` trains exclusively on **real Ethereum mainnet multi-contract topologies and `B - 1` states** organized into two complementary pillars, guarded by a strict zero-overlap held-out benchmark quarantine.
 
-### Preconditions (Machine A)
-- Linux x86_64 server with Rust toolchain (`cargo`, `rustc`), Python 3.10+ (zero pip dependencies required for `harvest_archive.py`), and `z3` (`sudo apt-get update && sudo apt-get install -y z3`).
-- Local or internal-network Ethereum Archive Node RPC URL (`ARCHIVE_RPC_URL`) supporting either `debug_traceBlockByNumber` (`callTracer`, Geth/Reth) or `trace_block` (Erigon/Nethermind/OpenEthereum).
-- DeFiHackLabs quarantine JSON / address blocklist (`QUARANTINE_MANIFEST`) covering **all** 2024–2026 ETH mainnet blind test contracts (and any held-out evaluation addresses).
+| Dataset Tier | Target Scale & Block Eras | Harvest-Time Solver Cost | Primary Role in `loom-fuzz v0.4` |
+|---|---|---|---|
+| **Pillar 1 — Verified Mainnet Multi-Contract Value-Extraction Trajectories** | **15,000 – 25,000** `(codehash_set, selector_multiset)`-deduplicated bundles balanced across `13M–22M` | Concrete `revm` conservation replay ($\Delta\mathcal{V}_{\text{net}} - C_{\text{gas}} > 0$) | **(a)** Fast behavior-cloning warm-start of $f_\theta$ over typed `.lep` arena morphisms (`Step`/`Splice`/`CommitTx`); **(b)** Verified solvable RL environments ($W_0$ guaranteed solvable) |
+| **Pillar 2 — Unlabeled Multi-Contract Protocol Cluster Gym** | **2,000 – 5,000** high-TVL protocol clusters (`>= 3` contracts via `topology.rs`) across `13M–22M` | **Zero Z3 / SMT solve at harvest time** (ultra-fast archive state + bytecode extraction) | Powers closed-loop **Gumbel-PUCT (`N=16–32`)** + **Depth-`>= 2` Cross-Morphism Causal-Cone HER** (`BCE + KL`, `z in {0, 1}`, zero magic weights) |
+| **Held-Out Quarantined Benchmark (`DeFiHackLabs`)** | Blind mainnet exploit cohort (`defihacklabs_quarantine*.json`; **`0%` address & victim `codehash` overlap**) | Never touched during harvesting or training | Blind out-of-distribution exploit discovery & ablation: Day-0 parameter-free structural prior ($-d_{\mathcal{H}_{\text{lep}}}(a, g)$) vs. trained $f_\theta$ |
 
-### Step A.0 — Clone Sibling Repos, Install Z3 & Build Portable `x86-64-v3` Binary
+### Pillar 1 — Verified Mainnet Multi-Contract Value-Extraction Trajectories (`15,000–25,000` Bundles)
 
-`loom-fuzz` depends on sibling `../loom-evm` (`Cargo.toml` path `../../../loom-evm` from `crates/*/`). Building with `RUSTFLAGS="-C target-cpu=x86-64-v3"` (AVX2 + BMI2, zero AVX-512) produces a fast release binary that runs cleanly on **both** AMD EPYC 7713 (Zen 3) and Google Colab Intel Xeon / AMD EPYC hosts:
+- **Source & Oracle Gate**: Historical Ethereum mainnet transactions snapped strictly to pre-state $W_0$ at `fork_block = B - 1`, involving `>= 2` interacting non-EOA contracts, replayed concretely in `revm 42` under the universal liquidation-anchored conservation oracle $\varphi_{\text{econ}}$:
+  $$\Delta\mathcal{V}_{\text{net}}(W_0 \to W_T) - C_{\text{gas}} > 0$$
+  with strict zero-unaccounted-altcoin-spend filtering (`net_delta[token] >= 0` across every touched ERC-20 `Transfer`).
+- **Topology + Selector-Multiset Deduplication Law**: As demonstrated by `phase0_1k` (`737 / 893 = 82.5%` samples landing in era `13M`), uncapped block scanning lets 2021 high-frequency AMM arbitrage bots flood the corpus with identical 2-pool swap templates. Pillar 1 enforces a canonical deduplication key:
+  $$\text{topo\_sig}(\tau) = \big(\text{sort}(\{\text{codehash}(c) : c \in \mathcal{C}_\tau\}),\; \text{multiset}(\{\text{selector}(e) : e \in \tau\})\big)$$
+  capping any identical `(contract_codehash_set, selector_multiset)` tuple at **`<= 3` distinct `B - 1` reserve snapshots** and enforcing balanced era quotas across `13M–15M`, `15M–17.5M`, `17.5M–20M`, and `20M–22M`.
+- **Dual Training Utility**:
+  1. **Behavior-Cloning Warm-Start (Stage C.1)**: Maps each verified historical call tree onto typed `.lep` arena actions (`Step(ContractId, RegionId, ChainId)`, `Splice(ContractId, CallInstanceId, \tau_{cb})`, `CommitTx`) to warm-start $\ell_\theta(a \mid s, g)$ and $V_\theta(s, g)$ in minutes on a single RTX 4090.
+  2. **Solvable RL Curriculum (Stage C.2)**: Provides pinned `B - 1` environments known to admit $\varphi_{\text{econ}}$-positive trajectories when searched from scratch under Gumbel-PUCT without trace hints.
+
+### Pillar 2 — Unlabeled Multi-Contract Protocol Cluster Gym (`2,000–5,000` High-TVL Clusters)
+
+- **Source & Topology Closure**: Pinned `B - 1` snapshots of multi-contract protocol clusters (`>= 3` contracts closed automatically via `topology.rs` across `EIP-1167` minimal proxies, `EIP-1967` transparent/UUPS proxies, `Beacon` proxies, `EIP-2535` Diamonds, storage-slot address pointers, and bounded call-target discovery) holding non-trivial ETH or blue-chip ERC-20 reserves (`WETH`, `USDC`, `USDT`, `DAI`, `WBTC`, vault/lending pools). Deduplicated by `contract_codehash_set` (`<= 2` block snapshots per unique cluster topology).
+- **Zero Harvest-Time Solver Overhead**: Extracting a Pillar-2 cluster requires **zero Z3/SMT solving and zero historical profit trace** — only `eth_getCode`, `topology.rs` closure, reserve slot/balance hydration into `fork_cache/block_<B-1>.json`, and offline `loom-evm v0.21.0` `.lep` compilation.
+- **Why Unlabeled Clusters Drive Online RL**: During Stage C.2 online self-play, Gumbel-PUCT (`N = 16–32`) explores the 3-level CoW `revm` state tree $\mathcal{T}$ over Pillar-2 clusters:
+  - Whenever search discovers an actual economic extraction ($\Delta\mathcal{V}_{\text{net}}(W_0 \to W_T) - C_{\text{gas}} > 0$), it emits $(g = \varphi_{\text{econ}}, z = 1) \in \mathcal{D}_{\text{econ}}$.
+  - Even on 100% secure clusters where $\Delta\mathcal{V}_{\text{net}} \le 0$, any multi-step prefix $\tau_{1..k}$ that flips a **Depth-`>= 2` Cross-Morphism Frontier Guard** $g^*$ — defined strictly as a `.lep` guard provably `UNSAT` at depth 1 from $W_0$ whose $\theta_{\text{call}}$-lifted minimal UNSAT read-cone $U(g^*)$ has at least one `(ContractId, SlotFamily)` written by $\tau_{1..k-1}$ — is relabeled in hindsight as $(g = g^*, z = 1) \in \mathcal{D}_{\text{HER}(d \ge 2)}$. This filters out 1-step `deposit -> withdraw` boilerplate while teaching long-horizon cross-contract state-unlocking credit assignment with **zero magic reward-shaping weights**.
+
+### Held-Out Quarantined Benchmark (`DeFiHackLabs`, Strict `0%` Overlap Law)
+
+- Every contract address **and** every victim/implementation runtime `codehash` in `defihacklabs_quarantine.json` (`605` addresses, `578` codehashes) and `defihacklabs_quarantine_2024_2026.json` (`149` addresses, `129` victim codehashes), together with any 1-hop proxy/implementation peer discovered during `topology.rs` closure, is **strictly excluded** from both Pillar 1 and Pillar 2.
+- If **any** contract in a candidate Pillar-1 call tree or Pillar-2 cluster matches a quarantined address or quarantined runtime `codehash`, the **entire bundle is dropped**.
+- Reserved exclusively for Stage C.0 and Stage C.3 blind out-of-distribution evaluation on Machine C.
+
+---
+
+## 3. Machine A (Archive Node Server) — Pre-Harvest Gate & Execution Runbook
+
+**Executing Agent Objective**: Upgrade sibling `loom-evm` to **`v0.21.0` (`5fa1e964`+)**, recompile `phase0_1k` bytecodes into `v0.21.0` `.lep` shards, harvest balanced multi-era Pillar-1 trajectories (`15k–25k`) and Pillar-2 protocol clusters (`2k–5k`) using the compact `~1.5 KB/row` JSONL schema with proxy-bypassed local RPC, enforce `0` quarantine overlap and `100%` offline replay, and package `dataset_bundle_v04.tar.gz` for Machine C.
+
+### Mandatory Pre-Harvest Step A.1 — Upgrade Sibling `loom-evm` to `v0.21.0` (`5fa1e964`+) & Rebuild `loom-fuzz`
+
+> **HARD PRE-HARVEST BLOCKER**: Do **not** harvest or reuse old `lep_cache/*.lep` binaries compiled with `loom-evm v0.20.2` (`ffb3562d`). Every `.lep` shard shipped to Machine C must be compiled by **`loom-evm v0.21.0` (`5fa1e964`+)** in the Forward Region-MemorySSA binary format (`Region`, `MemoryChain`/`StorageChain`, `ApplyProjection`, `ReducedProduct`, 5-element `RoundingDir`, WPDS `ROBDD`, `lq::world`, `lq::cross`).
 
 ```bash
-# 1. Install Z3 SMT solver
-sudo apt-get update -qq && sudo apt-get install -y -qq z3
-which z3
+# 1. Verify Z3 is installed on Machine A
+which z3 && z3 --version
 
-# 2. Clone sibling repositories side by side
-mkdir -p ~/LoomSec && cd ~/LoomSec
-git clone git@github.com:LoomSec/loom-evm.git loom-evm
-git clone git@github.com:LoomSec/loom-fuzz.git loom-fuzz
-cd ~/LoomSec/loom-fuzz
+# 2. Upgrade sibling loom-evm to v0.21.0 (5fa1e964+)
+cd /home/stl/loom/loom-evm
+git fetch --tags origin
+git checkout v0.21.0   # or origin/main >= 5fa1e964
+git log -n 1 --oneline # MUST show >= 5fa1e964 (v0.21.0 Forward Region-MemorySSA)
 
-# 3. Build portable x86-64-v3 release binary (fast on EPYC 7713 AND portable to Colab)
+# 3. Build portable x86-64-v3 release binaries (loom-evm CLI + loom-fuzz v0.4)
+RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release --locked
+cd /home/stl/loom/loom-fuzz
 RUSTFLAGS="-C target-cpu=x86-64-v3" CFLAGS="-march=x86-64-v3" CXXFLAGS="-march=x86-64-v3" \
   cargo build --release --locked --bin loom-fuzz
 
-# Optional: build all 3 objdump-audited ISA variants (x86-64, x86-64-v3, x86-64-v4)
-# ./scripts/build_release.sh v0.3.0
-
-./target/release/loom-fuzz --help
+# 4. Purge stale v0.20.2 .lep cache and recompile existing phase0_1k code_cache/*.hex into v0.21.0 .lep shards
+export HARVEST_ROOT="/home/stl/loom/harvest"
+export LEP_CACHE_V021="$HARVEST_ROOT/lep_cache_v021"
+mkdir -p "$LEP_CACHE_V021"
 ```
 
-**Gate A.0**: `which z3` exits `0` and `./target/release/loom-fuzz --help` lists `run`, `export-graph`, `eval-cegis`, `replay`, `exploit`.
+**Gate A.1 (STOP if failed)**:
+- `git -C /home/stl/loom/loom-evm merge-base --is-ancestor 5fa1e964 HEAD` exits `0`.
+- `cargo test --release` in `/home/stl/loom/loom-fuzz` passes with `0` warnings and loads `v0.21.0` `.lep` shards cleanly.
 
-### Step A.1 — 5-Second Archive RPC Capability Probe (`--probe`)
+### Mandatory Pre-Harvest Step A.2 — Compact `~1.5 KB/row` Schema, Topology Dedup Cap, Proxy-Bypass & Pillar-2 Sampler
 
-Run the zero-dependency standalone harvester in `--probe` mode first:
+Before launching full-scale archive scans, enforce four mandatory harvesting invariants:
+
+#### 1. Compact Representation-Independent JSONL Schema (`~1.5 KB/row`, Zero Inline `ExportedGraph`)
+
+Never serialize `ExportedGraph` or text IR into JSONL rows. At `~1.5 KB/row`, **20,000 Pillar-1 trajectories fit in `~30 MB` JSONL** (compared to `22+ GB` at `v0.3`'s `1.1 MB/row`):
+
+```json
+{
+  "schema": "loom-dataset-v0.4",
+  "pillar": "pillar1_trajectory",
+  "id": "p1_b19087269_9f3c1a2e4b10",
+  "era": "19M",
+  "chain_id": 1,
+  "fork_block": 19087268,
+  "tx_hash": "0x...",
+  "manifest_path": "manifests/archive_b19087269_9f3c1a2e4b10.json",
+  "fork_cache_path": "fork_cache/block_19087268.json",
+  "topo_sig": {
+    "codehash_set_sha256": "0x...",
+    "selector_multiset_sha256": "0x...",
+    "num_contracts": 5,
+    "has_splice": true
+  },
+  "contracts": [
+    {"address": "0x...", "codehash": "0x...", "lep_shard": "lep_cache/20266e62...lep", "role": "target"},
+    {"address": "0x...", "codehash": "0x...", "lep_shard": "lep_cache/8b5db55f...lep", "role": "peer"}
+  ],
+  "oracle": {"goal": "econ", "net_gain_wei": "148291044291820000", "gas_used": 342190},
+  "trajectory": [
+    {"op": "step", "caller": "attacker", "target": "0x...", "selector": "0x128acb08", "value_wei": "0", "calldata_hex": "0x..."},
+    {"op": "splice", "call_instance": 0, "target": "0x...", "selector": "0xa9059cbb", "value_wei": "0", "calldata_hex": "0x..."},
+    {"op": "commit_tx"}
+  ]
+}
+```
+
+*(For `pillar2_clusters.jsonl`, `"pillar": "pillar2_cluster"` omits `"tx_hash"`, `"oracle.net_gain_wei"`, and `"trajectory"`, recording `"reserve_summary_eth_equiv"` and the `>= 3` closed `"contracts"` entries in `~0.9 KB/row`.)*
+
+#### 2. Canonical `(codehash_set, selector_multiset)` Deduplication Cap
+
+- **Pillar 1**: Cap identical `(codehash_set_sha256, selector_multiset_sha256)` tuples at **`<= 3`** bundles globally, and cap identical `codehash_set_sha256` tuples (ignoring selector permutations) at **`<= 8`** bundles globally so UniswapV2/V3 MEV router loops cannot monopolize any era.
+- **Pillar 2**: Cap identical `codehash_set_sha256` clusters at **`<= 2`** distinct block/reserve snapshots (`>= 500,000` blocks apart).
+
+#### 3. Mandatory Local Archive RPC Proxy-Bypass Wrapper
+
+Host HTTP proxy environment variables frequently intercept local `127.0.0.1` / internal LAN archive RPC requests and trigger silent `502`/`504` timeouts. Prefix **every** archive RPC command with an explicit proxy-stripped environment:
+
+```bash
+alias rpc_clean='env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy NO_PROXY=127.0.0.1,localhost'
+```
+
+Verify archive tracer latency (`< 50 ms`, `"recommended_tracer"` in `{"geth", "parity"}`):
 
 ```bash
 export ARCHIVE_RPC_URL="http://127.0.0.1:8545"
-# Optional if your archive node uses Bearer auth:
-# export BLOCKMACHINE_API_KEY="<token>"
-
-python3 python/loom_synth/harvest_archive.py \
-  --rpc-url "$ARCHIVE_RPC_URL" \
-  --probe
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+  NO_PROXY=127.0.0.1,localhost \
+  ./target/release/loom-fuzz harvest-probe --rpc-url "$ARCHIVE_RPC_URL"
 ```
 
-**Gate A.1 (STOP if failed)**: Inspect the JSON output and confirm:
-- `"recommended_tracer"` is **`"geth"`** (`debug_traceBlockByNumber` with `callTracer`) or **`"parity"`** (`trace_block`), **NOT `"none"`**.
-- `chain_id == 1` (ETH mainnet) and `eth_getStorageAt` / `eth_getLogs` latencies are healthy (`< 50ms` local).
+#### 4. Pillar-2 Protocol Cluster Sampler Configuration
 
-### Step A.2 — 3-Tier Sample Progression (50 → 1,000 → 15,000–25,000 Deduplicated Topologies)
+- Seed candidate root addresses from multi-contract DeFi events/calls in each era window (`Swap`, `Mint`, `Deposit`, `Borrow`, `FlashLoan`, vault share hooks), run `topology.rs` proxy + storage-pointer + call-target closure, keep clusters with **`>= 3` sharded non-token/peer contracts** and **`>= 10 ETH`-equivalent** pinned reserves in `{ETH, WETH, USDC, USDT, DAI, WBTC}`, hydrate `fork_cache/block_<B-1>.json`, compile `v0.21.0` `.lep` shards, and emit `pillar2_clusters.jsonl` with **zero SMT solver invocation**.
 
-Always scale through three explicit tiers, passing **`--fork-cache-dir`** on every run so every fetched bytecode, storage slot, and block header is persisted to disk for **air-gapped offline replay on Colab**.
+### Step A.3 — Re-Index `phase0_1k` & Harvest Balanced Multi-Era Pillar-1 + Pillar-2 Corpora (`13M–22M`)
 
-> **Codehash Topology Deduplication Rule**: Mainnet MEV bots and UniswapV2/V3 routers repeat identical multi-contract codehash tuples across thousands of blocks. Enforce **unique multi-contract topology deduplication** (canonical sorted `codehash` set per bundle, capping identical topologies to `<= 3` distinct state/block snapshots) before counting toward the 15k–25k target so MEV pools never flood the dataset!
-
-#### Tier 1 — 50-Sample Smoke Gate (10–15 min)
+1. **Migrate `phase0_1k` Physical Assets to `v0.4` Compact Index (`~1.3 MB` JSONL vs. `977 MB` Legacy)**:
+   Convert the 893 verified `phase0_1k` manifests + call-tree trajectories into `$HARVEST_ROOT/v04/phase0_1k_v04.jsonl` referencing shared `manifests/`, `code_cache/`, `fork_cache/`, and newly compiled `lep_cache_v021/*.lep`.
+2. **Balanced 4-Era Pillar-1 Harvest (`15,000–25,000` Topology-Deduplicated Trajectories)**:
+   Sweep four balanced block eras (`5,000` deduplicated cap per window = `20,000` target):
+   - **Era W1 (`13,000,000 – 15,000,000`)**: Classic DeFi v2/v3, early lending/yield vaults (`target: 5,000`, `max_per_topo_sig: 3`).
+   - **Era W2 (`15,000,001 – 17,500,000`)**: Post-Merge staking derivatives, concentrated liquidity hooks, algorithmic vaults (`target: 5,000`, `max_per_topo_sig: 3`).
+   - **Era W3 (`17,500,001 – 20,000,000`)**: Restaking, meta-routers, Diamond/Beacon modular protocols, EIP-1153 `TSTORE` adoption (`target: 5,000`, `max_per_topo_sig: 3`).
+   - **Era W4 (`20,000,001 – 22,200,000`)**: Modern hook/singleton architectures, intent/solver routers, latest Solidity `0.8.2x` / Vyper externals (`target: 5,000`, `max_per_topo_sig: 3`).
 
 ```bash
-export HARVEST_ROOT="/data/loom-harvest"
+export OUT_V04="$HARVEST_ROOT/v04"
 export FORK_CACHE="$HARVEST_ROOT/fork_cache"
-export LEP_CACHE="$HARVEST_ROOT/lep_cache"
-export QUARANTINE_MANIFEST="/path/to/defihacklabs_quarantine.json"
-mkdir -p "$HARVEST_ROOT/smoke50" "$FORK_CACHE" "$LEP_CACHE"
+export CODE_CACHE="$HARVEST_ROOT/code_cache_v04"
+export QUARANTINE_FULL="$HARVEST_ROOT/defihacklabs_quarantine.json"
+mkdir -p "$OUT_V04/manifests" "$FORK_CACHE" "$CODE_CACHE" "$LEP_CACHE_V021"
 
-NO_PROXY=127.0.0.1,localhost python3 python/loom_synth/harvest_archive.py \
-  --rpc-url "$ARCHIVE_RPC_URL" \
-  --start-block 18500000 \
-  --end-block 18520000 \
-  --out-dir "$HARVEST_ROOT/smoke50" \
-  --loom-fuzz-bin ./target/release/loom-fuzz \
-  --quarantine-manifest "$QUARANTINE_MANIFEST" \
-  --fork-cache-dir "$FORK_CACHE" \
-  --lep-cache-dir "$LEP_CACHE" \
-  --workers 4 \
-  --max-samples 50 \
-  --resume
-```
-
-**Gate A.2.1**: Confirm `smoke50/checkpoint.json` shows `sat_confirmed >= 30`, `smoke50/sft_train.jsonl` contains both base skeletons and paired `MinimalUnsatCore` repair records, `smoke50/grpo_tasks.jsonl` has multi-contract (`>= 2`) bundles pinned to `fork_block = B - 1`, `fork_cache/block_*.json`, `lep_cache/*.lep`, `manifests/`, and `code_cache/` are all populated, and `0` quarantined addresses/codehashes appear.
-
-#### Tier 2 — 1,000-Sample Multi-Year Phase 0 L4 Smoke Corpus
-
-Sweep four distinct protocol eras (`250` samples per window = `1,000` diverse samples total) so Phase 0 on Colab L4 validates all Solidity 0.4–0.8 eras, proxies, hooks, and callbacks before touching A100 CUs:
-
-```bash
-mkdir -p "$HARVEST_ROOT/phase0_1k"
-
-for RANGE in "13000000:13200000" "16000000:16200000" "19000000:19200000" "21000000:21200000"; do
-  START="${RANGE%:*}"
-  END="${RANGE#*:}"
+for WINDOW in \
+  "13000000:15000000:5000:1000" \
+  "15000001:17500000:5000:1000" \
+  "17500001:20000000:5000:1000" \
+  "20000001:22200000:5000:1000"; do
+  IFS=":" read -r START END P1_MAX P2_MAX <<< "$WINDOW"
   TAG="${START}_${END}"
-  NO_PROXY=127.0.0.1,localhost python3 python/loom_synth/harvest_archive.py \
-    --rpc-url "$ARCHIVE_RPC_URL" \
-    --start-block "$START" \
-    --end-block "$END" \
-    --out-dir "$HARVEST_ROOT/phase0_1k/$TAG" \
-    --loom-fuzz-bin ./target/release/loom-fuzz \
-    --quarantine-manifest "$QUARANTINE_MANIFEST" \
-    --fork-cache-dir "$FORK_CACHE" \
-    --lep-cache-dir "$LEP_CACHE" \
-    --workers 4 \
-    --max-samples 250 \
-    --resume
+
+  # Pillar 1: Verified multi-contract value-extraction trajectories (~1.5 KB/row)
+  env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+    NO_PROXY=127.0.0.1,localhost \
+    ./target/release/loom-fuzz harvest-pillar1 \
+      --rpc-url "$ARCHIVE_RPC_URL" \
+      --start-block "$START" --end-block "$END" \
+      --out "$OUT_V04/p1_${TAG}.jsonl" \
+      --manifests-dir "$OUT_V04/manifests" \
+      --code-cache-dir "$CODE_CACHE" \
+      --lep-cache-dir "$LEP_CACHE_V021" \
+      --fork-cache-dir "$FORK_CACHE" \
+      --quarantine-manifest "$QUARANTINE_FULL" \
+      --max-per-topo-sig 3 --max-per-codehash-set 8 \
+      --max-samples "$P1_MAX" --workers 8 --resume
+
+  # Pillar 2: Unlabeled high-TVL multi-contract protocol clusters (>= 3 contracts, 0 Z3 solve)
+  env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+    NO_PROXY=127.0.0.1,localhost \
+    ./target/release/loom-fuzz harvest-pillar2 \
+      --rpc-url "$ARCHIVE_RPC_URL" \
+      --start-block "$START" --end-block "$END" \
+      --out "$OUT_V04/p2_${TAG}.jsonl" \
+      --manifests-dir "$OUT_V04/manifests" \
+      --code-cache-dir "$CODE_CACHE" \
+      --lep-cache-dir "$LEP_CACHE_V021" \
+      --fork-cache-dir "$FORK_CACHE" \
+      --quarantine-manifest "$QUARANTINE_FULL" \
+      --min-contracts 3 --min-reserve-eth 10.0 \
+      --max-per-codehash-set 2 \
+      --max-clusters "$P2_MAX" --workers 8 --resume
 done
 
-# Merge the 4 multi-year windows into phase0_1k/{sft_train,grpo_tasks}.jsonl + manifests/ + code_cache/
-mkdir -p "$HARVEST_ROOT/phase0_1k/manifests" "$HARVEST_ROOT/phase0_1k/code_cache"
-cp -n "$HARVEST_ROOT"/phase0_1k/*/manifests/*.json "$HARVEST_ROOT/phase0_1k/manifests/" 2>/dev/null || true
-cp -n "$HARVEST_ROOT"/phase0_1k/*/code_cache/*.hex "$HARVEST_ROOT/phase0_1k/code_cache/" 2>/dev/null || true
-cat "$HARVEST_ROOT"/phase0_1k/*/sft_train.jsonl > "$HARVEST_ROOT/phase0_1k/sft_train.jsonl"
-cat "$HARVEST_ROOT"/phase0_1k/*/grpo_tasks.jsonl > "$HARVEST_ROOT/phase0_1k/grpo_tasks.jsonl"
-wc -l "$HARVEST_ROOT/phase0_1k/sft_train.jsonl" "$HARVEST_ROOT/phase0_1k/grpo_tasks.jsonl"
+cat "$OUT_V04"/p1_*.jsonl > "$OUT_V04/pillar1_trajectories.jsonl"
+cat "$OUT_V04"/p2_*.jsonl > "$OUT_V04/pillar2_clusters.jsonl"
+ls -lh "$OUT_V04/pillar1_trajectories.jsonl" "$OUT_V04/pillar2_clusters.jsonl"
 ```
 
-**Gate A.2.2**: `>= 800` verified `grpo_tasks.jsonl` records and `>= 1,200` `sft_train.jsonl` records across all four eras, `0` quarantine leaks.
+### Step A.4 — Strict Zero-Leakage Quarantine Audit & Air-Gapped Offline Replay Gate
 
-#### Tier 3 — Formal 7B A100-80GB Corpus (15,000–25,000 Unique Multi-Contract Topologies)
-
-Build the **3-pillar zero-leakage dataset**:
-
-| Pillar | Source & Tool | Target Volume | Role in Training |
-|---|---|---:|---|
-| **Pillar 1 (Primary Real Multi-Contract Corpus)** | Internal Archive Node via `harvest_archive.py` (blocks strictly snapped to `B - 1`, strict zero-altcoin-spend conservation filter `net_delta[T] >= 0` across every ERC-20 `Transfer` token, call-tree `manifests/*.json` without slow `--auto-topology`, single batched `eval-cegis` verification + paired `MinimalUnsatCore` repairs, **codehash-topology deduplicated** so MEV pools cannot dominate) | **15,000 – 25,000** unique multi-contract topologies (`>= 2` contracts, positive net ETH/WETH/USDC/USDT/DAI/WBTC gain) | Primary SFT distribution (65–70%) & primary GRPO RLVR pool |
-| **Pillar 2 (Strict Temporal-Split Historical Exploits)** | **Train split**: 2018–2023 historical exploits + non-ETH chains (BSC/Arbitrum/Polygon/Optimism). **Blind test split (STRICTLY QUARANTINED)**: 2024–2026 Ethereum mainnet exploits. | **200 – 500** multi-step/callback exploit trajectories | High-signal multi-step & flash-loan/reentrancy `splice` grounding |
-| **Pillar 3 (Cold-Start Grammar Scaffolding)** | `python3 -m loom_synth.synth_data` (grammar-driven multi-contract state machines + `.lep` algebraic perturbations + HER) | **5,000 – 10,000** records (**strictly capped at 15–20%** of total SFT mix) | EBNF syntax & UNSAT-repair bootstrapping without diluting real mainnet bytecode distributions |
+Run the mandatory two-part release gate before packaging:
 
 ```bash
-mkdir -p "$HARVEST_ROOT/full"
+# 1. Zero-overlap audit across BOTH quarantine manifests (addresses + victim/peer runtime codehashes)
+python3 - "$OUT_V04" "$HARVEST_ROOT/defihacklabs_quarantine.json" "$HARVEST_ROOT/defihacklabs_quarantine_2024_2026.json" <<'PY'
+import glob, json, os, sys
 
-# Pillar 1: Resumable full archive harvest (pre-2024 window + quarantined post-2024 windows)
-NO_PROXY=127.0.0.1,localhost python3 python/loom_synth/harvest_archive.py \
-  --rpc-url "$ARCHIVE_RPC_URL" \
-  --start-block 13000000 \
-  --end-block 18900000 \
-  --out-dir "$HARVEST_ROOT/full" \
-  --loom-fuzz-bin ./target/release/loom-fuzz \
-  --quarantine-manifest "$QUARANTINE_MANIFEST" \
+out_dir, q_full_path, q_blind_path = sys.argv[1], sys.argv[2], sys.argv[3]
+q_addrs, q_hashes = set(), set()
+for p in (q_full_path, q_blind_path):
+    q = json.load(open(p, encoding="utf-8"))
+    q_addrs.update(a.lower() for a in q.get("addresses", []))
+    q_hashes.update(h.lower().removeprefix("0x") for h in q.get("codehashes", []))
+
+leaks = 0
+rows = 0
+for jf in ("phase0_1k_v04.jsonl", "pillar1_trajectories.jsonl", "pillar2_clusters.jsonl"):
+    path = os.path.join(out_dir, jf)
+    if not os.path.exists(path):
+        continue
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            rows += 1
+            rec = json.loads(line)
+            assert "graph" not in rec, f"Inline ExportedGraph bloat forbidden in {jf}!"
+            for c in rec.get("contracts", []):
+                addr = c["address"].lower()
+                ch = c["codehash"].lower().removeprefix("0x")
+                if addr in q_addrs or ch in q_hashes:
+                    leaks += 1
+print(f"Audited {rows} compact v0.4 rows: quarantine_leaks={leaks}")
+assert leaks == 0, f"FATAL: {leaks} quarantine leaks detected!"
+PY
+
+# 2. Stratified 100% air-gapped offline replay gate (NO --rpc-url / --fork-url allowed!)
+./target/release/loom-fuzz verify-corpus \
+  --pillar1 "$OUT_V04/pillar1_trajectories.jsonl" \
+  --pillar2 "$OUT_V04/pillar2_clusters.jsonl" \
   --fork-cache-dir "$FORK_CACHE" \
-  --lep-cache-dir "$LEP_CACHE" \
-  --workers 4 \
-  --max-samples 20000 \
-  --resume
-
-# Deduplicate by sorted multi-contract codehash topology (cap <= 3 snapshots per unique topology)
-python3 - "$HARVEST_ROOT/full/grpo_tasks.jsonl" "$HARVEST_ROOT/full/grpo_tasks_dedup.jsonl" <<'PY'
-import json, sys
-from collections import Counter
-src, dst = sys.argv[1], sys.argv[2]
-counts = Counter()
-kept = total = 0
-with open(src, encoding="utf-8") as fin, open(dst, "w", encoding="utf-8") as fout:
-    for line in fin:
-        if not line.strip():
-            continue
-        total += 1
-        rec = json.loads(line)
-        contracts = rec.get("graph", {}).get("contracts", [])
-        topo_key = tuple(sorted(str(c.get("codehash", c.get("address", ""))) for c in contracts))
-        if counts[topo_key] >= 3:
-            continue
-        counts[topo_key] += 1
-        fout.write(line)
-        kept += 1
-print(f"Topology dedup: kept {kept}/{total} records across {len(counts)} unique multi-contract topologies")
-PY
-
-# Pillar 3: 15-20% synthetic grammar + real .lep perturbation cold-start scaffolding
-PYTHONPATH=python python3 -m loom_synth.synth_data \
-  --out "$HARVEST_ROOT/full/sft_synth_pillar3.jsonl" \
-  --count 4000 \
-  --min-contracts 2 --max-contracts 6 \
-  --mainnet-graphs "$HARVEST_ROOT/full/grpo_tasks_dedup.jsonl" \
-  --seed 42
-
-# Merge SFT pillars (keep Pillar 3 <= 20% of total lines)
-cat \
-  "$HARVEST_ROOT/full/sft_train.jsonl" \
-  "$HARVEST_ROOT/full/sft_synth_pillar3.jsonl" \
-  > "$HARVEST_ROOT/full/sft_merged.jsonl"
-# Append Pillar 2 (2018-2023 + non-ETH) if prepared separately:
-# cat "$HARVEST_ROOT/pillar2_train_2018_2023.jsonl" >> "$HARVEST_ROOT/full/sft_merged.jsonl"
-wc -l "$HARVEST_ROOT/full/sft_merged.jsonl" "$HARVEST_ROOT/full/grpo_tasks_dedup.jsonl"
+  --lep-cache-dir "$LEP_CACHE_V021" \
+  --code-cache-dir "$CODE_CACHE" \
+  --sample-stratified 64 \
+  --offline-only
 ```
 
-### Step A.3 — Pack Air-Gapped Transfer Bundle (`fork_cache/`, `lep_cache/`, `manifests/`, `code_cache/`, `bin/loom-fuzz`)
+**Gate A.4 (STOP if failed)**:
+1. `quarantine_leaks == 0` across `phase0_1k_v04.jsonl`, `pillar1_trajectories.jsonl`, and `pillar2_clusters.jsonl`.
+2. Average JSONL row size is `<= 2.5 KB/row` (`"graph"` key absent from 100% of rows).
+3. `verify-corpus --offline-only` achieves **`64 / 64` (`100%`)** exact `revm 42` state hydration + Pillar-1 $\varphi_{\text{econ}}$ reproduction (`0%` `sat_spurious`, `0` network sockets opened).
 
-> **CRITICAL AIR-GAP RULE**: Always include `fork_cache/` (block-keyed `block_<N>.json` snapshots), `lep_cache/` (codehash-keyed `<sha>.lep` shards), `manifests/`, `code_cache/`, and the portable `x86-64-v3` `bin/loom-fuzz` binary inside the transfer bundle! Colab (Machine B) **cannot** reach your internal archive node IP during Phase 2 GRPO; `loom-fuzz eval-cegis --fork --fork-block <N> --fork-cache-dir <dir> --lep-cache-dir <dir>` runs **100% offline with NO `--fork-url`**.
+### Step A.5 — Package `dataset_bundle_v04.tar.gz` for Machine C
 
 ```bash
-export TRANSFER_DIR="$HARVEST_ROOT/transfer"
-rm -rf "$TRANSFER_DIR" && mkdir -p "$TRANSFER_DIR/bin"
+export BUNDLE_STAGE="$HARVEST_ROOT/transfer_v04"
+rm -rf "$BUNDLE_STAGE" && mkdir -p "$BUNDLE_STAGE/bin"
 
-# Swap phase0_1k/ for full/ depending on which tier you are shipping
-cp "$HARVEST_ROOT/full/sft_merged.jsonl"            "$TRANSFER_DIR/sft_train.jsonl"
-cp "$HARVEST_ROOT/full/grpo_tasks_dedup.jsonl"      "$TRANSFER_DIR/grpo_tasks.jsonl"
-cp "$HARVEST_ROOT/full/grpo_tasks_dedup.jsonl"      "$TRANSFER_DIR/quarantined_mainnet_tasks.jsonl"
-cp "$HARVEST_ROOT/full/checkpoint.json"             "$TRANSFER_DIR/checkpoint.json"
-cp ./target/release/loom-fuzz                       "$TRANSFER_DIR/bin/loom-fuzz"
-cp -a "$FORK_CACHE"                                 "$TRANSFER_DIR/fork_cache"
-cp -a "$LEP_CACHE"                                  "$TRANSFER_DIR/lep_cache"
-cp -a "$HARVEST_ROOT/full/manifests"                "$TRANSFER_DIR/manifests"
-cp -a "$HARVEST_ROOT/full/code_cache"               "$TRANSFER_DIR/code_cache"
+cp "$OUT_V04/phase0_1k_v04.jsonl"        "$BUNDLE_STAGE/"
+cp "$OUT_V04/pillar1_trajectories.jsonl" "$BUNDLE_STAGE/"
+cp "$OUT_V04/pillar2_clusters.jsonl"     "$BUNDLE_STAGE/"
+cp ./target/release/loom-fuzz            "$BUNDLE_STAGE/bin/loom-fuzz"
+cp -a "$OUT_V04/manifests"               "$BUNDLE_STAGE/manifests"
+cp -a "$CODE_CACHE"                      "$BUNDLE_STAGE/code_cache"
+cp -a "$LEP_CACHE_V021"                  "$BUNDLE_STAGE/lep_cache"
+cp -a "$FORK_CACHE"                      "$BUNDLE_STAGE/fork_cache"
 
-# Pack self-contained bundle (single-dir runs can also use `harvest_archive.py --pack-tarball ... --include-bin ...`)
-tar -czvf "$HARVEST_ROOT/dataset_bundle.tar.gz" -C "$TRANSFER_DIR" .
-ls -lh "$HARVEST_ROOT/dataset_bundle.tar.gz"
-sha256sum "$HARVEST_ROOT/dataset_bundle.tar.gz"
+(cd "$BUNDLE_STAGE" && sha256sum *.jsonl bin/loom-fuzz > SHA256SUMS)
+tar -I 'zstd -T0 -3' -cf "$HARVEST_ROOT/dataset_bundle_v04.tar.zst" -C "$BUNDLE_STAGE" . \
+  || tar -czf "$HARVEST_ROOT/dataset_bundle_v04.tar.gz" -C "$BUNDLE_STAGE" .
+ls -lh "$HARVEST_ROOT"/dataset_bundle_v04.tar.*
 ```
 
-### Step A.4 — Upload Target (Choose Based on Bundle Size)
-
-- **Bundle `<= 5 GB` (Recommended for Phase 0 `phase0_1k` & typical compressed Pillar 1)**:
-  Upload `dataset_bundle.tar.gz` to **Google Drive** at exact path:
-  ```
-  MyDrive/loom-synth-v0.3/dataset_bundle.tar.gz
-  ```
-  *(Unpacked contents in Drive will be `sft_train.jsonl`, `quarantined_mainnet_tasks.jsonl`, `bin/loom-fuzz`, `fork_cache/`, `checkpoint.json`.)*
-- **Bundle `> 5 GB` (Large 25k corpus + full `fork_cache/`)**:
-  Upload to a **HuggingFace Private Dataset** (e.g. `LoomSec/loom-synth-v03-private`) using `huggingface-cli upload --repo-type dataset --private` so Colab downloads directly onto fast local NVMe SSD (`/content/data/`) without saturating Google Drive quota.
+Transfer `dataset_bundle_v04.tar.zst` (or `.tar.gz`) directly to Machine C over LAN/SSH (`scp` / `rsync`) or offline media — **zero Google Drive / cloud staging required**.
 
 ---
 
-## 2. Machine B — Google Colab (2,583.08 CU 4-Phase Training Plan)
+## 4. Machine C (Single RTX 4090 24 GB Server) — Training & Evaluation Runbook
 
-**Executing Agent Objective**: Unpack the air-gapped bundle, install `z3`, wire offline `fork_cache/` into `loom-fuzz eval-cegis`, execute **Phase 0 → Phase 1 → Phase 2 → Phase 3** in strict order (passing every gate before advancing), flush checkpoints to Google Drive, and call `runtime.unassign()` immediately after every run.
+**Executing Agent Objective**: Unpack `dataset_bundle_v04` onto fast local NVMe storage on Machine C, establish the **Day-0 parameter-free structural baseline (`\ell_{\theta_0} \equiv 0`)**, warm-start the **~1.5M Quotiented `.lep` Hypergraph MPNN** on Pillar 1, run **closed-loop online Gumbel-PUCT + Depth-`>= 2` Causal-Cone HER** self-play across Pillar 1 + Pillar 2 on the single RTX 4090, and run blind quarantined evaluation + mechanical Foundry PoC verification.
 
-### Compute Unit Budget Allocation (Total ~1,640 CU Spent / ~943 CU Reserve)
+### Machine C Resource Profile (Single NVIDIA RTX 4090, 24 GB VRAM, 0 Colab CU)
 
-| Phase | `PHASE` Value | Colab Runtime | Preset & Architecture | Workload | Est. Time | Est. CU |
-|---|---|---|---|---|---:|---:|
-| **Phase 0** *(Smoke Gate)* | `phase0_smoke_3b` | **L4 (24 GB)** | `smoke-3b-l4` (`Qwen2.5-Coder-3B-Instruct` BF16, LoRA `r=32`, 4-layer Graphormer `d=256`, `32` soft tokens) | `phase0_1k` SFT (`100` steps) + `50`-step GRPO (`G=8`) + Drive auto-resume + `eval-cegis` offline verification | ~4 h | **~20 CU** |
-| **Phase 1** *(SFT)* | `phase1_sft_7b` | **A100-80GB** | `prod-7b-a100` (`Qwen2.5-Coder-7B-Instruct` BF16, LoRA `r=64, alpha=128`, 6-layer Graphormer `d=512`, `64` soft tokens) | Full 3-pillar `sft_train.jsonl` (15k–25k archive + Pillar 2 + `<=20%` Pillar 3 + `MinimalUnsatCore` repairs), 2 epochs, `grad_accum=16` | ~20 h *(2×12h)* | **~320 CU** |
-| **Phase 2** *(GRPO RLVR)* | `phase2_grpo_7b` | **A100-80GB** | `prod-7b-a100` (7B BF16 policy + frozen SFT ref, `G=8`, `kl_beta=0.04`, `lr_lora=5e-6`, `lr_graph=2e-5`) | 100% verified `quarantined_mainnet_tasks.jsonl`, graded locally by `loom-fuzz eval-cegis` (`R ∈ {0, 1}`, `0% sat_spurious`) | ~65 h *(5–6×12h)* | **~1,100 CU** |
-| **Phase 3** *(Ablation & Export)* | `phase3_export_4090` | **A100-80GB** | `rtx4090-7b-fp8` (`export_merged_checkpoint(..., target_dtype="fp8")`) | Checkpoint selection, LoRA merge + FP8/BF16 export to `MyDrive/loom-synth-v0.3/loom-synth-7b-rtx4090/` | ~10 h | **~200 CU** |
-| **Reserve Buffer** | — | — | Hyperparameter retries, extra GRPO epoch, or error analysis | — | — | **~943 CU** |
-| **Total** | | | | | **~99 h** | **~1,640 / 2,583.08 CU** |
+| Subsystem | Runtime Location | Memory / Latency Footprint |
+|---|---|---|
+| **3-Level CoW `revm 42` State Tree + `.lep` `ReducedProduct`/`ROBDD`** | Host CPU threads (Rust in-process) | `< 20 µs` Tier-0 transition; `O(1)` `JournaledState` checkpoints preserving EIP-1153 `TSTORE` & flash-loan frames |
+| **Tier-1 Spine-Lazy $\theta_{\text{call}}$ `QF_BV` + Bilevel Prefix Optimizer** | Host CPU threads (Rust in-process) | Triggered on `~5%` frontier edges; `~1.2 ms` raw-`revm` dyadic/coordinate optimization over $\gamma(\Pi_{1..k})$ |
+| **`~1.5M` Quotiented `.lep` Hypergraph Pointer-Value MPNN ($f_\theta$)** | RTX 4090 GPU (in-process Rust FFI, zero HTTP IPC) | `< 6 MB` weights; `< 50 µs – 0.15 ms` incremental dirty-slot forward pass; `< 2.0 GB` total VRAM during batched `BCE + KL` updates |
 
-### Step B.0 — Colab Runtime Bootstrap (Run at Start of Every Session)
+### Stage C.0 — Day-0 Parameter-Free Structural Baseline (`\ell_{\theta_0} \equiv 0`)
 
-Open [`python/loom_synth/colab_train.ipynb`](../python/loom_synth/colab_train.ipynb) (or execute directly in Colab cells / terminal):
+Before training any neural parameters, `loom-fuzz v0.4` initializes $\ell_{\theta_0}(a \mid s, g) \equiv 0$, running closed-loop Gumbel-PUCT (`N = 16–32`) guided purely by the **exact parameter-free shortest causal hop-distance prior** on the live `.lep` read/write hypergraph $\mathcal{H}_{\text{lep}}(s)$:
+
+$$\log P_0(a \mid s, g) = -d_{\mathcal{H}_{\text{lep}}(s)}(a, g), \qquad \ell_{\theta_0} \equiv 0$$
+
+combined with the 2-tier symbolic-concrete execution cascade, sound cross-contract UNSAT sibling masking, and the bilevel joint prefix continuous optimizer:
 
 ```bash
-# 1. Verify GPU and install Z3 SMT solver (REQUIRED for local `loom-fuzz eval-cegis`)
+export DATA_DIR="/data/loom-v04"
+mkdir -p "$DATA_DIR" /data/runs/stage_c0
+tar -xf /path/to/dataset_bundle_v04.tar.zst -C "$DATA_DIR"
+(cd "$DATA_DIR" && sha256sum -c SHA256SUMS)
+
+# 1. Air-gapped sanity benchmark on reusable phase0_1k_v04 (893 verified 4-era bundles, 0 RPC)
+"$DATA_DIR/bin/loom-fuzz" bench \
+  --corpus "$DATA_DIR/phase0_1k_v04.jsonl" \
+  --fork-cache-dir "$DATA_DIR/fork_cache" \
+  --lep-cache-dir "$DATA_DIR/lep_cache" \
+  --policy prior-only \
+  --puct-sims 16 \
+  --offline-only \
+  --out /data/runs/stage_c0/phase0_1k_day0.json
+
+# 2. Day-0 parameter-free baseline on the held-out quarantined DeFiHackLabs blind suite
+"$DATA_DIR/bin/loom-fuzz" bench \
+  --corpus /data/benchmarks/defihacklabs_blind_2024_2026.jsonl \
+  --fork-cache-dir /data/benchmarks/blind_fork_cache \
+  --lep-cache-dir /data/benchmarks/blind_lep_cache_v021 \
+  --policy prior-only \
+  --puct-sims 32 \
+  --out /data/runs/stage_c0/blind_day0.json
+```
+
+**Gate C.0**:
+- `sat_spurious == 0` (`0.0%`) across all evaluated bundles.
+- Tier-0 handles `>= 90%` of tree transitions in `< 50 µs` median latency, and `blind_day0.json` records the exact parameter-free solve count and median expansions-to-conviction so every neural gain in Stages C.1–C.2 is strictly measured against $\ell_{\theta_0} \equiv 0$.
+
+### Stage C.1 — Pillar-1 Trajectory Warm-Start of the `~1.5M` `.lep` Hypergraph MPNN (Minutes on RTX 4090)
+
+Warm-start the residual logits $\ell_\theta(a \mid s, g)$ and value head $V_\theta(s, g) \in (0, 1)$ over `pillar1_trajectories.jsonl` (`15k–25k` topology-deduplicated mainnet trajectories):
+- Precompiles static hypergraph embeddings $E_{\text{static}}$ once per unique `.lep` bundle (`RegionMorphism`, `SlotFamily`, `CallSite`, `FrontierGuard` nodes; `RoundingDir` polarities; `reentrant_feasible`/`torn_return` edges; `ReducedProduct` invariants).
+- Trains $f_\theta$ on `(state s, goal g = \varphi_econ, target morphism a*, z in {0, 1})` transitions replayed directly through `revm 42` on `fork_cache/`.
+
+```bash
 nvidia-smi
-apt-get -qq update && apt-get -qq install -y z3
-which z3
+mkdir -p /data/runs/stage_c1
 
-# 2. Clone repo & install Python GPU dependencies
-git clone --depth 1 https://github.com/LoomSec/loom-fuzz.git /content/loom-fuzz \
-  || (cd /content/loom-fuzz && git pull)
-pip install -q -r /content/loom-fuzz/python/loom_synth/requirements.txt
-cd /content/loom-fuzz
-
-# 3. Unpack air-gapped dataset bundle from Google Drive (or HF Private Dataset)
-export DRIVE_OUT="/content/drive/MyDrive/loom-synth-v0.3"
-mkdir -p "$DRIVE_OUT" /content/work
-if [ -f "$DRIVE_OUT/dataset_bundle.tar.gz" ] && [ ! -f "$DRIVE_OUT/sft_train.jsonl" ]; then
-  tar -xzvf "$DRIVE_OUT/dataset_bundle.tar.gz" -C "$DRIVE_OUT/"
-fi
-# If grpo_tasks.jsonl was uploaded directly without alias, ensure canonical filename exists:
-if [ -f "$DRIVE_OUT/grpo_tasks.jsonl" ] && [ ! -f "$DRIVE_OUT/quarantined_mainnet_tasks.jsonl" ]; then
-  cp "$DRIVE_OUT/grpo_tasks.jsonl" "$DRIVE_OUT/quarantined_mainnet_tasks.jsonl"
-fi
-
-# 4. Stage loom-fuzz binary + caches onto fast local NVMe SSD
-cp "$DRIVE_OUT/bin/loom-fuzz" /content/work/loom-fuzz
-chmod +x /content/work/loom-fuzz
-if [ -d "$DRIVE_OUT/fork_cache" ] && [ ! -d /content/work/fork_cache ]; then
-  cp -a "$DRIVE_OUT/fork_cache" /content/work/fork_cache
-fi
-if [ -d "$DRIVE_OUT/lep_cache" ] && [ ! -d /content/work/lep_cache ]; then
-  cp -a "$DRIVE_OUT/lep_cache" /content/work/lep_cache
-fi
-/content/work/loom-fuzz --help
+"$DATA_DIR/bin/loom-fuzz" train-warmstart \
+  --pillar1 "$DATA_DIR/pillar1_trajectories.jsonl" \
+  --fork-cache-dir "$DATA_DIR/fork_cache" \
+  --lep-cache-dir "$DATA_DIR/lep_cache" \
+  --device cuda:0 \
+  --val-split-by-codehash-set 0.10 \
+  --epochs 10 \
+  --batch-size 128 \
+  --lr 3e-4 \
+  --out /data/runs/stage_c1/mpnn_warmstart.safetensors
 ```
 
-**Gate B.0**: `z3 --version` succeeds, `/content/work/loom-fuzz --help` succeeds, and `$DRIVE_OUT/sft_train.jsonl`, `$DRIVE_OUT/quarantined_mainnet_tasks.jsonl`, `/content/work/fork_cache`, and `/content/work/lep_cache` are all present.
+**Gate C.1 (Completes in `< 15 min` on a single RTX 4090)**:
+- Held-out topology validation (`10%` disjoint `codehash_set` split) shows strictly lower policy cross-entropy and higher top-1 / top-4 target-morphism recall than the Day-0 structural prior $-d_{\mathcal{H}_{\text{lep}}(s)}(a, g)$ alone, with calibrated $V_\theta \in (0, 1)$ Brier score decreasing monotonically.
 
-### Step B.1 — Phase 0 (`phase0_smoke_3b`, L4 24 GB, ~20 CU)
+### Stage C.2 — Closed-Loop Online Gumbel-PUCT + Depth-`>= 2` Causal-Cone HER Self-Play
+
+Launch closed-loop stateful RL across the combined **Pillar-1 (`15k–25k`) + Pillar-2 (`2k–5k`)** air-gapped `fork_cache` environments on Machine C:
+
+1. **Parallel Rust CoW Actors**: Expand the 3-level CoW state tree $\mathcal{T}$ ($W_t$, intra-tx `JournaledState` $J_{t,i}$, callback splice $(J_p, \Phi^{\text{post}})$) quotiented by $\Sigma_{\text{lep}}(J) = (\text{ROBDD\_cofactor\_mask}(J), \text{div\_sign\_regime}(J))$ with 2-slot Pareto-extremal `Div` archives $(\arg\min r_m, \arg\max r_m)$.
+2. **Gumbel-PUCT (`N = 16–32`) & Sound Cross-Contract UNSAT Masking**: Selects actions using Gumbel-Top-$k$ sequential halving over $\log P_\theta(a \mid s, g) = -d_{\mathcal{H}_{\text{lep}}(s)}(a, g) + \ell_\theta(a \mid s, g)$ and $V_\theta(s, g)$. When $(s, a)$ returns `UNSAT` whose $\theta_{\text{call}}$-lifted minimal core read-cone $U$ consists **100% of closed sharded `(ContractId, SlotFamily)` leaves** (zero existential unsharded `ReturnData`), sibling morphisms $a'$ with $\text{Writes}(a') \cap U = \emptyset$ are soundly masked at $s$ until $U$ is modified.
+3. **Unsharded External Callee Input-Taint Split**: For unsharded external contracts (Vyper / custom assembly), $x$-free calls ground concretely on $J$, while $x$-tainted calls introduce existential bitvector $r_{\text{call}}$ in Tier-1 `QF_BV` and close $|C_{\text{ext}}(J, f(x)) - r^*_{\text{call}}| \to 0$ via raw-`revm` secant/zero-order refinement — ensuring zero false-UNSAT and zero spurious-SAT.
+4. **Zero-Magic-Weight Loss with Depth-`>= 2` Causal-Cone HER**:
+   - $\mathcal{D}_{\text{econ}}$: Trajectories achieving $\Delta\mathcal{V}_{\text{net}}(W_0 \to W_T) - C_{\text{gas}} > 0$ yield $(g = \varphi_{\text{econ}}, z = 1)$.
+   - $\mathcal{D}_{\text{HER}(d \ge 2)}$: Trajectories flipping a Depth-`>= 2` frontier guard $g^*$ (provably `UNSAT` at depth 1 from $W_0$, with $\text{Writes}(\tau_{1..k-1}) \cap U(g^*) \ne \emptyset$) are relabeled as $(g = g^*, z = 1)$, paired with failed root searches $(z = 0)$.
+   - Updated continuously on `cuda:0` with **zero scalar reward-mixing constants**:
+     $$\mathcal{L}(\theta) = \mathbb{E}_{(s, g, \pi_{\text{Gumbel}}, z) \sim \mathcal{D}_{\text{econ}} \cup \mathcal{D}_{\text{HER}(d \ge 2)}} \Big[ \text{BCE}\big(V_\theta(s, g), z\big) + D_{\text{KL}}\big(\pi_{\text{Gumbel}}(\cdot \mid s, g) \,\|\, \pi_\theta(\cdot \mid s, g)\big) \Big], \quad z \in \{0, 1\}.$$
 
 ```bash
-PYTHONPATH=python python3 -m loom_synth.train_sft \
-  --dataset "$DRIVE_OUT/sft_train.jsonl" \
-  --out "$DRIVE_OUT/sft-3b-smoke" \
-  --preset smoke-3b-l4 --auto-resume \
-  --epochs 1 --grad-accum 8 --save-every 50 --max-steps 100
+mkdir -p /data/runs/stage_c2
 
-PYTHONPATH=python python3 -m loom_synth.train_grpo \
-  --corpus "$DRIVE_OUT/quarantined_mainnet_tasks.jsonl" \
-  --sft-ckpt "$DRIVE_OUT/sft-3b-smoke" \
-  --out "$DRIVE_OUT/loom-synth-3b-smoke" \
-  --loom-fuzz-bin /content/work/loom-fuzz \
-  --fork-cache-dir /content/work/fork_cache \
-  --lep-cache-dir /content/work/lep_cache \
-  --preset smoke-3b-l4 --auto-resume \
-  --group-size 8 --epochs 1 --save-every 25 --max-steps 50
+"$DATA_DIR/bin/loom-fuzz" train-rl \
+  --pillar1 "$DATA_DIR/pillar1_trajectories.jsonl" \
+  --pillar2 "$DATA_DIR/pillar2_clusters.jsonl" \
+  --fork-cache-dir "$DATA_DIR/fork_cache" \
+  --lep-cache-dir "$DATA_DIR/lep_cache" \
+  --init-weights /data/runs/stage_c1/mpnn_warmstart.safetensors \
+  --device cuda:0 \
+  --env-workers 16 \
+  --puct-sims 32 \
+  --her-min-depth 2 \
+  --replay-capacity 250000 \
+  --batch-size 256 \
+  --lr 1e-4 \
+  --save-every 1000 \
+  --out /data/runs/stage_c2
 ```
 
-**Pass/Fail Gate before Phase 1 (DO NOT advance to A100 unless ALL pass)**:
-1. `sft-3b-smoke/config.json`, `graph_encoder.safetensors`, and `lora_adapter/` saved to Drive; SFT loss decreases monotonically.
-2. `train_grpo` invokes `/content/work/loom-fuzz eval-cegis --fork --fork-block <N> --fork-cache-dir ... --lep-cache-dir ...` with `0` RPC network crashes and logs non-zero `sat_confirmed` rewards (`sat_spurious == 0`).
-3. Re-running with `--auto-resume` resumes cleanly from the latest `ckpt-<N>`.
+**Gate C.2**:
+- Unhinted $\varphi_{\text{econ}}$ solve rate on held-out Pillar-1 validation topologies and Depth-`>= 2` frontier guard unlock rate on held-out Pillar-2 clusters climb monotonically over Stage C.0 and Stage C.1.
+- `sat_spurious == 0` throughout training (every positive $z = 1$ transition is backed by a concrete non-reverting `revm 42` checkpoint).
 
-### Step B.2 — Phase 1 (`phase1_sft_7b`, A100-80GB, ~320 CU)
+### Stage C.3 — Blind Quarantined Evaluation & Mechanical Foundry PoC Verification (`0%` `sat_spurious`)
+
+Evaluate the trained checkpoint `/data/runs/stage_c2/mpnn_best.safetensors` against the held-out quarantined `DeFiHackLabs` benchmark under identical search budgets as Stage C.0, then mechanically serialize and verify every discovered exploit:
 
 ```bash
-PYTHONPATH=python python3 -m loom_synth.train_sft \
-  --dataset "$DRIVE_OUT/sft_train.jsonl" \
-  --out "$DRIVE_OUT/sft-7b" \
-  --preset prod-7b-a100 --auto-resume \
-  --epochs 2 --grad-accum 16 --lr-lora 2e-5 --lr-graph 1e-4 \
-  --save-every 250
+mkdir -p /data/runs/stage_c3/pocs
+
+# 1. Blind quarantined evaluation (identical --puct-sims & budget as Stage C.0 blind_day0.json)
+"$DATA_DIR/bin/loom-fuzz" bench \
+  --corpus /data/benchmarks/defihacklabs_blind_2024_2026.jsonl \
+  --fork-cache-dir /data/benchmarks/blind_fork_cache \
+  --lep-cache-dir /data/benchmarks/blind_lep_cache_v021 \
+  --weights /data/runs/stage_c2/mpnn_best.safetensors \
+  --puct-sims 32 \
+  --emit-pocs /data/runs/stage_c3/pocs \
+  --out /data/runs/stage_c3/blind_v04_rl.json
+
+# 2. 1-command deterministic offline replay + mechanical Foundry `forge test` verification
+for POC in /data/runs/stage_c3/pocs/*/poc.json; do
+  CASE_DIR="$(dirname "$POC")"
+  "$DATA_DIR/bin/loom-fuzz" replay "$POC" --fork-cache-dir /data/benchmarks/blind_fork_cache
+  "$DATA_DIR/bin/loom-fuzz" exploit "$POC" --out "$CASE_DIR/foundry" && (cd "$CASE_DIR/foundry" && forge test -vv)
+done
 ```
 
-**Pass/Fail Gate before Phase 2**: Final `$DRIVE_OUT/sft-7b/` checkpoint saved (`graph_encoder.safetensors` + `lora_adapter/` + `config.json`), held-out validation loss converged without overfitting, and generated $\lambda_{\text{EVM}}$ skeletons pass `grammar.py` validation at `>= 99%`.
+### Final Promotion & Ablation Acceptance Criteria
 
-### Step B.3 — Phase 2 (`phase2_grpo_7b`, A100-80GB, ~1,100 CU across auto-resuming 12h sessions)
-
-```bash
-PYTHONPATH=python python3 -m loom_synth.train_grpo \
-  --corpus "$DRIVE_OUT/quarantined_mainnet_tasks.jsonl" \
-  --sft-ckpt "$DRIVE_OUT/sft-7b" \
-  --out "$DRIVE_OUT/loom-synth-7b" \
-  --loom-fuzz-bin /content/work/loom-fuzz \
-  --fork-cache-dir /content/work/fork_cache \
-  --lep-cache-dir /content/work/lep_cache \
-  --preset prod-7b-a100 --auto-resume \
-  --group-size 8 --epochs 1 --lr-lora 5e-6 --lr-graph 2e-5 \
-  --kl-beta 0.04 --save-every 50
-```
-
-**Pass/Fail Gate before Phase 3**: Mean group `sat_confirmed` pass@8 climbs steadily above the SFT checkpoint while KL divergence remains bounded (`kl_beta=0.04`) and `sat_spurious == 0`.
-
-### Step B.4 — Phase 3 (`phase3_export_4090`, A100-80GB, ~200 CU) & Auto-Unassign
-
-```bash
-PYTHONPATH=python python3 - <<'PY'
-from pathlib import Path
-from loom_synth.model import LoomSynthConfig, LoomSynthModel
-
-src = Path("/content/drive/MyDrive/loom-synth-v0.3/loom-synth-7b")
-out = Path("/content/drive/MyDrive/loom-synth-v0.3/loom-synth-7b-rtx4090")
-cfg = LoomSynthConfig.load(src / "config.json")
-model = LoomSynthModel(
-    cfg,
-    checkpoint_dir=src,
-    allow_cpu_for_tests=False,
-    dtype_mode="bf16",
-    for_inference=True,
-)
-model.export_merged_checkpoint(out, target_dtype="fp8")
-print("Exported merged RTX 4090 FP8 checkpoint to:", out)
-PY
-
-# Flush Google Drive and immediately release Colab GPU to prevent idle CU burn
-sync
-python3 -c "from google.colab import runtime; runtime.unassign()"
-```
-
-Download `MyDrive/loom-synth-v0.3/loom-synth-7b-rtx4090/` (or tar it as `loom-synth-7b-rtx4090.tar.gz`) to Machine C.
-
----
-
-## 3. Machine C — RTX 4090 (24 GB) Server (Step 0 Zero-Shot Baseline & Production Inference)
-
-**Executing Agent Objective**:
-1. **Before Phase 1**: Measure the untrained `Qwen/Qwen2.5-Coder-7B-Instruct` zero-shot baseline end-to-end on the 21-case real mainnet benchmark to establish the exact pre-training score and error taxonomy.
-2. **After Phase 3**: Deploy the trained `loom-synth-7b-rtx4090/` FP8 checkpoint (~8 GB VRAM, leaving ~16 GB VRAM for the 6-layer `d=512` Graphormer, KV-prefix cache, and `G=8..16` batched decoding) and verify end-to-end Neural CEGIS + Foundry PoC synthesis.
-
-### Preconditions (Machine C)
-- NVIDIA RTX 4090 (24 GB VRAM) with CUDA drivers, PyTorch CUDA, `pip install -r python/loom_synth/requirements.txt`.
-- Built `target/release/loom-fuzz` binary, `z3` on `PATH`, and optional Foundry (`forge`, `anvil`) for PoC verification.
-- Ethereum fork RPC env vars (`BLOCKMACHINE_RPC_URL`, optional `BLOCKMACHINE_API_KEY`, or internal archive RPC).
-
-### Step C.0 — Zero-Shot Baseline *Before* Spending Colab A100 CUs
-
-Terminal 1 — start the GPU policy server with the **untrained** 7B backbone:
-
-```bash
-# BF16 (~15 GB VRAM) or FP8 (~8 GB VRAM) on RTX 4090 24 GB:
-PYTHONPATH=python python3 -m loom_synth.server \
-  --preset prod-7b-a100 \
-  --backbone Qwen/Qwen2.5-Coder-7B-Instruct \
-  --dtype fp8 \
-  --batch-g 8 \
-  --max-batch-g 16 \
-  --host 127.0.0.1 \
-  --port 8787
-
-# Health check (verify status=="ok", device=="cuda:0", dtype=="fp8")
-curl -s http://127.0.0.1:8787/health | python3 -m json.tool
-```
-
-Terminal 2 — run `loom-fuzz run` against the live mainnet benchmark (example: `vvisr-rewards` @ block `13849006`):
-
-```bash
-export BLOCKMACHINE_RPC_URL="https://rpc-eth.blockmachine.io"   # or internal archive RPC
-export BLOCKMACHINE_API_KEY="<optional-bearer-token>"
-
-NO_PROXY=127.0.0.1,localhost ./target/release/loom-fuzz run \
-  --contract-addr 0xc9f27a50f82571c1c8423a42970613b8dbda14ef \
-  --fork --fork-block 13849006 --auto-topology \
-  --goal econ \
-  --model-url http://127.0.0.1:8787 \
-  --batch-g 8 --max-rounds 6 \
-  --smt-timeout-ms 5000 \
-  --out /tmp/zeroshot-vvisr
-```
-
-**Gate C.0**: Log exact Step 0 zero-shot pass rate (`solved / 21`), mean CEGIS rounds, and failure modes (missing `splice`, wrong selector, missing `warp`/`roll`) so post-SFT and post-GRPO gains are quantitatively auditable.
-
-### Step C.1 — Production Inference with Trained `loom-synth-7b-rtx4090`
-
-Terminal 1 — launch the trained FP8 checkpoint on RTX 4090:
-
-```bash
-PYTHONPATH=python python3 -m loom_synth.server \
-  --checkpoint /data/models/loom-synth-7b-rtx4090 \
-  --dtype fp8 \
-  --batch-g 8 \
-  --max-batch-g 16 \
-  --host 127.0.0.1 \
-  --port 8787
-```
-
-Terminal 2 — run end-to-end Neural CEGIS → 1-command deterministic `replay` → live Foundry `forge test`:
-
-```bash
-# 1. Neural CEGIS synthesis + PoC generation
-NO_PROXY=127.0.0.1,localhost ./target/release/loom-fuzz run \
-  --contract-addr 0x... \
-  --fork --fork-block <B-1> --auto-topology \
-  --goal econ \
-  --model-url http://127.0.0.1:8787 \
-  --batch-g 8 --max-rounds 6 \
-  --emit-poc \
-  --out /tmp/out-case
-
-# 2. 1-command deterministic replay (auto-inherits poc.fork metadata without repeating --fork flags)
-NO_PROXY=127.0.0.1,localhost ./target/release/loom-fuzz replay \
-  /tmp/out-case/poc.json --shard /tmp/out-case/target.lep
-
-# 3. Live Foundry fork PoC verification (`forge test`)
-NO_PROXY=127.0.0.1,localhost ./target/release/loom-fuzz exploit \
-  /tmp/out-case/poc.json --shard /tmp/out-case/target.lep --fork --out /tmp/exploit-case
-```
-
----
-
-## 4. Strict Evaluation & Zero-Leakage Discipline
-
-1. **Temporal & Structural Quarantine**: Every contract in the 2024–2026 Ethereum mainnet blind test suite (address, deployer, runtime `codehash`, and 1-hop storage/call peers) MUST remain in `--quarantine-manifest` throughout Pillar 1 harvesting and Phase 1–2 training.
-2. **Exact Verifier Parity**: Only `sat_confirmed` (concolic Z3 model verified concretely in `revm 42` + fail-closed `loom-fuzz-oracle` + deterministic `loom-fuzz replay` + Foundry `forge test`) counts as a solve; `sat_spurious` is strictly `0` reward.
-3. **Progression Gate**: Compare **Step C.0 (0-shot 7B)** → **Post-Phase 1 (SFT 7B)** → **Post-Phase 2 (GRPO 7B)** on the identical blind benchmark with identical `--batch-g`, `--max-rounds`, and `--smt-timeout-ms` before promoting any checkpoint to production.
+A `v0.4` checkpoint is promoted to production iff **all four** gates hold simultaneously:
+1. **Strict Zero Leakage**: `0` address and `0` runtime `codehash` overlap between `pillar1_trajectories.jsonl` $\cup$ `pillar2_clusters.jsonl` and `defihacklabs_quarantine*.json`.
+2. **Zero Spurious Convictions**: **`0%` `sat_spurious`** — every reported conviction satisfies $\Delta\mathcal{V}_{\text{net}}(W_0 \to W_T) - C_{\text{gas}} > 0$ in concrete non-reverting `revm 42` execution from $W_0$ to committed $W_T$.
+3. **Monotonic Ablation Progression**: On the identical blind quarantined benchmark and simulation budget (`N = 32`), **Stage C.2 (Online Gumbel-PUCT + Depth-`>= 2` HER)** strictly outperforms **Stage C.1 (Pillar-1 Warm-Start)** and **Stage C.0 (Day-0 Parameter-Free Prior $\ell_{\theta_0} \equiv 0$)** in solved cases and/or median tree simulations-to-conviction.
+4. **100% Mechanical PoC Reproducibility**: Every discovered blind exploit serializes directly from its committed transaction & router call trace $(W_0 \to W_T)$ — with **zero vulnerability-family templates** — and passes both deterministic `loom-fuzz replay` and standalone Foundry `forge test`.

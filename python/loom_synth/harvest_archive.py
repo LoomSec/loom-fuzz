@@ -58,6 +58,8 @@ from typing import Any, Sequence
 # =========================================================================
 
 TRANSFER_TOPIC0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+ERC1155_SINGLE_TOPIC0 = "0xc3d58168c5ae7397731d063d5bbf3d657854427343f4c083240f7aacaa2d0f62"
+ERC1155_BATCH_TOPIC0 = "0x4a39dc06d4c0dbc64b70af90fd698a233a518aa5d07e595d983b8c0526c8f7fb"
 WETH_MAINNET = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
 USDC_MAINNET = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
 USDT_MAINNET = "0xdac17f958d2ee523a2206206994597c13d831ec7"
@@ -75,6 +77,14 @@ TRACKED_ERC20_TOKENS: dict[str, tuple[str, int]] = {
 _ADDR_RE = re.compile(r"^0x[0-9a-f]{40}$")
 _HASH32_RE = re.compile(r"^(?:0x)?([0-9a-f]{64})$")
 _PRECOMPILES = {f"0x{i:040x}" for i in range(0, 11)}
+ECRECOVER_PRECOMPILE = "0x0000000000000000000000000000000000000001"
+
+SEL_APPROVE = "0x095ea7b3"
+SEL_TRANSFER = "0xa9059cbb"
+SEL_TRANSFER_FROM = "0x23b872dd"
+SEL_WETH_DEPOSIT = "0xd0e30db0"
+SEL_WETH_WITHDRAW = "0x2e1a7d4d"
+MAX_APPROVE_UINT = str((1 << 255) - 1)
 
 
 def _norm_addr(addr: str | None) -> str | None:
@@ -592,6 +602,85 @@ def collect_all_touched_addresses(tx: TxTrace) -> set[str]:
     return out
 
 
+def trace_uses_ecrecover(frame: CallFrame) -> bool:
+    """Returns True if any non-reverted call in `frame`'s subtree invokes precompile `0x01` (ecrecover).
+
+    Protocol-agnostic filter rejecting off-chain ECDSA-signed intents/RFQs/Permit2 orders
+    that cannot be replayed from on-chain state at `fork_block = B - 1`.
+    """
+    if frame.reverted:
+        return False
+    if frame.callee == ECRECOVER_PRECOMPILE:
+        return True
+    return any(trace_uses_ecrecover(ch) for ch in frame.children)
+
+
+def _receives_reentrant_callback(frame: CallFrame, target_addr: str) -> bool:
+    """Returns True if a non-reverted descendant calls back into `target_addr` which then makes an effectful call."""
+
+    def scan(f: CallFrame) -> bool:
+        if f.reverted or f.call_type == "STATICCALL":
+            return False
+        if f.callee == target_addr and f.caller != target_addr:
+            if any(not ch.reverted and ch.call_type != "STATICCALL" for ch in f.children):
+                return True
+        return any(scan(ch) for ch in f.children)
+
+    return any(scan(ch) for ch in frame.children)
+
+
+def detect_attacker_coalition(tx: TxTrace) -> set[str]:
+    """Computes the attacker coalition via transitive closure over linear `CALL` forwarding chains.
+
+    Follows single-child `CALL` wrappers (`EOA -> BotProxy -> BotExec`, never crossing
+    `DELEGATECALL`s to external implementations) until reaching a multi-call orchestrator or
+    flash-swap callback receiver (`EOA -> Bot -> Pool -> Bot.callback -> [...]`).
+    For multi-hop chains (`depth >= 1`), requires the terminal orchestrator to receive a
+    re-entrant callback, return ETH to `tx.tx_sender`, or invoke >= 2 distinct non-transfer
+    callees so public `Router -> Pool` chains are never misclassified as attacker contracts.
+    """
+    coalition: set[str] = {tx.tx_sender}
+    cur = tx.root
+    chain: list[str] = []
+    visited: set[str] = {tx.tx_sender}
+
+    for depth in range(5):
+        callee = cur.callee
+        if not callee or callee in _PRECOMPILES or callee in visited:
+            break
+        eff = [ch for ch in cur.children if not ch.reverted and ch.call_type != "STATICCALL"]
+        has_cb = _receives_reentrant_callback(cur, callee)
+        is_multi_call = len(eff) >= 2 and not all(ch.call_type == "DELEGATECALL" for ch in eff)
+        if is_multi_call or has_cb:
+            if depth == 0:
+                coalition.add(callee)
+            else:
+                returns_to_sender = any(ch.callee == tx.tx_sender for ch in eff)
+                non_transfer_callees = {
+                    ch.callee
+                    for ch in eff
+                    if ch.callee and ch.callee not in _PRECOMPILES and ch.selector != SEL_TRANSFER
+                }
+                if has_cb or returns_to_sender or len(non_transfer_callees) >= 2:
+                    coalition.update(chain)
+                    coalition.add(callee)
+            break
+        if (
+            len(eff) == 1
+            and eff[0].call_type == "CALL"
+            and eff[0].callee
+            and eff[0].callee not in _PRECOMPILES
+            and eff[0].callee != callee
+        ):
+            visited.add(callee)
+            chain.append(callee)
+            cur = eff[0]
+            continue
+        break
+
+    return coalition
+
+
 # =========================================================================
 # 3. Strict Zero-Altcoin-Spend Value-Extraction Filter
 # =========================================================================
@@ -638,10 +727,8 @@ def analyze_tx_value_extraction(
     if tx.root.reverted:
         return ValueExtractionResult(contracts, (tx.tx_sender,), 0, {}, {}, False)
 
-    # Coalition = EOA sender (+ top-level attacker contract bot if orchestrating internal calls).
-    coalition_set: set[str] = {tx.tx_sender}
-    if tx.root.callee and tx.root.callee not in _PRECOMPILES and len(tx.root.children) >= 2:
-        coalition_set.add(tx.root.callee)
+    # Coalition = EOA sender + transitive attacker wrapper/orchestrator contracts.
+    coalition_set = detect_attacker_coalition(tx)
 
     eth_call_value_delta = 0
 
@@ -664,6 +751,7 @@ def analyze_tx_value_extraction(
     gas_cost_wei = 0
     all_token_deltas: dict[str, int] = {}
     bluechip_deltas: dict[str, int] = {}
+    spent_nft = False
 
     if receipt:
         gas_used = _hex_to_int(receipt.get("gasUsed"))
@@ -676,19 +764,32 @@ def analyze_tx_value_extraction(
             if not token_addr:
                 continue
             topics = lg.get("topics") or []
-            if len(topics) < 3 or str(topics[0]).lower() != TRANSFER_TOPIC0:
+            if len(topics) < 3:
                 continue
-            src = _topic_to_addr(topics[1])
-            dst = _topic_to_addr(topics[2])
-            amt = _hex_to_int(lg.get("data"))
-            if amt <= 0:
-                continue
-            in_c = dst in coalition_set
-            out_c = src in coalition_set
-            if in_c and not out_c:
-                all_token_deltas[token_addr] = all_token_deltas.get(token_addr, 0) + amt
-            elif out_c and not in_c:
-                all_token_deltas[token_addr] = all_token_deltas.get(token_addr, 0) - amt
+            t0 = str(topics[0]).lower()
+            if t0 == TRANSFER_TOPIC0:
+                src = _topic_to_addr(topics[1])
+                dst = _topic_to_addr(topics[2])
+                in_c = dst in coalition_set
+                out_c = src in coalition_set
+                if len(topics) >= 4:
+                    # ERC-721 Transfer(indexed from, indexed to, indexed tokenId)
+                    if out_c and not in_c:
+                        spent_nft = True
+                    continue
+                amt = _hex_to_int(lg.get("data"))
+                if amt <= 0:
+                    continue
+                if in_c and not out_c:
+                    all_token_deltas[token_addr] = all_token_deltas.get(token_addr, 0) + amt
+                elif out_c and not in_c:
+                    all_token_deltas[token_addr] = all_token_deltas.get(token_addr, 0) - amt
+            elif t0 in (ERC1155_SINGLE_TOPIC0, ERC1155_BATCH_TOPIC0) and len(topics) >= 4:
+                # ERC-1155 TransferSingle/TransferBatch(indexed operator, indexed from, indexed to, ...)
+                src = _topic_to_addr(topics[2])
+                dst = _topic_to_addr(topics[3])
+                if (src in coalition_set) and (dst not in coalition_set):
+                    spent_nft = True
 
     for t_addr, delta in all_token_deltas.items():
         if t_addr in tracked_tokens and delta != 0:
@@ -698,8 +799,8 @@ def analyze_tx_value_extraction(
     eth_delta_wei = eth_call_value_delta - gas_cost_wei
     weth_delta = bluechip_deltas.get("WETH", 0)
 
-    # (a) Zero pre-owned ERC-20 inventory spent across EVERY touched token!
-    zero_erc20_spent = all(delta >= 0 for delta in all_token_deltas.values())
+    # (a) Zero pre-owned ERC-20 / ERC-721 / ERC-1155 inventory spent across EVERY touched asset!
+    zero_erc20_spent = (not spent_nft) and all(delta >= 0 for delta in all_token_deltas.values())
     # (b) Zero net ETH+WETH principal spent (prevents ETH -> USDC normal buys from passing).
     zero_eth_principal_spent = (eth_call_value_delta + weth_delta) >= 0
 
@@ -780,10 +881,92 @@ class BytecodeDiskCache:
         return filename
 
 
+def _has_callback_reentry(frame: CallFrame, coal_set: set[str]) -> bool:
+    """Returns True if `frame` calls back into `coal_set`, which then re-enters a protocol contract."""
+
+    def scan(f: CallFrame, via_cb: bool) -> bool:
+        if f.reverted or f.call_type == "STATICCALL":
+            return False
+        if f.call_type == "DELEGATECALL" and f.caller in coal_set:
+            return any(scan(ch, via_cb) for ch in f.children)
+        is_cb_hop = f.callee in coal_set
+        if via_cb:
+            if f.caller in coal_set and f.callee and f.callee not in coal_set and f.callee not in _PRECOMPILES:
+                if f.selector is not None or bool(f.children):
+                    return True
+            if is_cb_hop:
+                return any(scan(ch, True) for ch in f.children)
+            return False
+        return any(scan(ch, is_cb_hop) for ch in f.children)
+
+    return any(scan(ch, False) for ch in frame.children)
+
+
+def decompose_independent_cycles(
+    tx: TxTrace,
+    coalition: Sequence[str],
+) -> list[TxTrace]:
+    """Splits a batched multi-cycle bot tx into independent self-contained callback cycles.
+
+    When an attacker orchestrator invokes >= 2 independent top-level callback-reentrant
+    cycles (e.g. batched multi-pool arbs or RFQ Cycle 0 + pure AMM Cycle 1), emits one
+    minimal `TxTrace` per cycle so each cycle gets its own compact manifest without
+    contract-cap eviction or cross-cycle `ecrecover` shadowing. Single-cycle or flat
+    transactions are returned unchanged as `[tx]`.
+    """
+    coal_set = set(coalition)
+    top_calls: list[CallFrame] = []
+
+    def gather(f: CallFrame) -> None:
+        if f.reverted or f.call_type == "STATICCALL":
+            return
+        if f.call_type == "DELEGATECALL" and f.caller in coal_set:
+            for ch in f.children:
+                gather(ch)
+            return
+        if f.caller in coal_set and f.callee and f.callee not in coal_set and f.callee not in _PRECOMPILES:
+            if f.selector is not None or bool(f.children):
+                top_calls.append(f)
+            return
+        if f.callee in coal_set:
+            for ch in f.children:
+                gather(ch)
+
+    gather(tx.root)
+    cb_cycles = [f for f in top_calls if _has_callback_reentry(f, coal_set)]
+    if len(cb_cycles) < 2:
+        return [tx]
+
+    decomposed: list[TxTrace] = []
+    for cf in cb_cycles:
+        if cf.caller == tx.tx_sender:
+            cycle_root = cf
+        else:
+            cycle_root = CallFrame(
+                call_type="CALL",
+                caller=tx.tx_sender,
+                callee=cf.caller,
+                selector="0x00000000",
+                calldata_hex="0x00000000",
+                value_wei=cf.value_wei,
+                reverted=False,
+                children=[cf],
+            )
+        decomposed.append(
+            TxTrace(
+                tx_hash=tx.tx_hash,
+                block_number=tx.block_number,
+                tx_sender=tx.tx_sender,
+                root=cycle_root,
+            )
+        )
+    return decomposed
+
+
 def extract_call_tree_topology(
     tx: TxTrace,
     coalition: Sequence[str],
-    max_bundle_contracts: int = 8,
+    max_bundle_contracts: int = 12,
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     """Extracts `(contracts_with_roles, directed_links)` directly from a transaction call tree.
 
@@ -806,6 +989,28 @@ def extract_call_tree_topology(
             seen.add(addr)
             ordered_addrs.append(addr)
 
+    # Pass 1: Prioritize all direct non-STATICCALL protocol contracts invoked by the
+    # attacker coalition (and their immediate DELEGATECALL implementations) so pool/router
+    # targets are never evicted by internal ERC-20 `balanceOf`/`transfer` noise.
+    def walk_direct(f: CallFrame) -> None:
+        if f.reverted or f.call_type == "STATICCALL":
+            return
+        if f.call_type == "DELEGATECALL" and f.caller in coal_set:
+            for ch in f.children:
+                walk_direct(ch)
+            return
+        if f.caller in coal_set and f.callee and f.callee not in coal_set and f.callee not in _PRECOMPILES:
+            if f.selector is not None or bool(f.children):
+                consider(f.callee)
+                for ch in f.children:
+                    if not ch.reverted and ch.call_type == "DELEGATECALL" and ch.caller == f.callee and ch.callee:
+                        consider(ch.callee)
+        for ch in f.children:
+            walk_direct(ch)
+
+    walk_direct(tx.root)
+
+    # Pass 2: Collect remaining internal callees, proxies/impls, and directed call links.
     def walk(f: CallFrame) -> None:
         if f.reverted:
             return
@@ -818,6 +1023,12 @@ def extract_call_tree_topology(
                 or f.call_type in ("DELEGATECALL", "STATICCALL", "CALLCODE")
             )
         )
+        if f.call_type == "DELEGATECALL" and f.caller in coal_set:
+            # Attacker bot delegating to its own private library executes in attacker storage context;
+            # treat transparently so its child calls to public protocols are captured directly.
+            for ch in f.children:
+                walk(ch)
+            return
         if is_contract_call:
             consider(f.callee)
             if f.call_type == "DELEGATECALL" and f.caller and f.callee and f.caller != f.callee:
@@ -835,7 +1046,9 @@ def extract_call_tree_topology(
     included = set(ordered_addrs)
     contracts_with_roles: list[tuple[str, str]] = []
     for idx, addr in enumerate(ordered_addrs):
-        if addr in proxies:
+        if addr in TRACKED_ERC20_TOKENS:
+            role = "token"
+        elif addr in proxies:
             role = "proxy"
         elif addr in impls:
             role = "impl"
@@ -864,7 +1077,7 @@ def build_tx_deployment_manifest(
     manifests_dir: Path,
     bytecode_cache: BytecodeDiskCache,
     sample_id: str,
-    max_bundle_contracts: int = 8,
+    max_bundle_contracts: int = 12,
 ) -> tuple[Path, list[str]] | None:
     """Builds a portable `loom-evm` `DeploymentManifest` JSON directly from the call tree."""
     contracts_with_roles, raw_links = extract_call_tree_topology(
@@ -961,17 +1174,22 @@ def abstract_call_tree_to_lambda_evm(
     exported_graph: dict[str, Any],
     attacker_addrs: set[str] | None = None,
     goal: dict[str, Any] | None = None,
-    max_steps: int = 8,
+    max_steps: int = 12,
 ) -> tuple[str, dict[str, Any]]:
     """Mechanically lifts a real multi-contract call tree into a symbolic-hole λ_EVM skeleton.
 
-    Detects callback / re-entrant subcalls (e.g. victim/pool invokes attacker callback which
-    re-enters victim or another protocol contract) and lifts them cleanly into `splice(...)`.
+    - Inherits `DELEGATECALL` implementation ABIs onto proxy contracts.
+    - Uses a single canonical execution principal (`callback` when any splice is present,
+      else `attacker`) directly during lifting.
+    - Derives `ERC20.approve` preconditions from trace-observed `transferFrom(from in coalition)`
+      and causal `WETH.deposit` preconditions when lifted steps spend WETH before receiving WETH.
     """
     addr_to_cid: dict[str, int] = {}
     entry_arity: dict[tuple[int, str], int] = {}
-    entry_payable: dict[tuple[int, str], bool] = {}
+    entry_param_types: dict[tuple[int, str], list[str]] = {}
     call_sites: dict[tuple[int, str], list[int]] = {}
+    effectful_entries: set[tuple[int, str]] = set()
+    entry_node_to_key: dict[int, tuple[int, str]] = {}
 
     for c in exported_graph.get("contracts", []):
         cid = int(c["id"])
@@ -980,16 +1198,60 @@ def abstract_call_tree_to_lambda_evm(
             addr_to_cid[addr] = cid
         for ent in c.get("entries", []):
             sel = str(ent["selector"]).lower()
-            entry_arity[(cid, sel)] = len(ent.get("params") or [])
-            entry_payable[(cid, sel)] = bool(ent.get("payable", False))
+            params = ent.get("params") or []
+            entry_arity[(cid, sel)] = len(params)
+            entry_param_types[(cid, sel)] = [str(p.get("ty", "")).lower() for p in params]
 
     for node in exported_graph.get("nodes", []):
-        if node.get("kind") == "CallSite":
+        kind = node.get("kind")
+        if kind == "Entry":
+            cid = int(node["contract"])
+            sel = str(node.get("selector") or "").lower()
+            entry_node_to_key[int(node["id"])] = (cid, sel)
+        elif kind == "CallSite":
             cid = int(node["contract"])
             sel = str(node.get("selector") or "").lower()
             cs = node.get("call_site")
             cs_id = int(cs) if cs is not None else int(node.get("pc") or 0)
             call_sites.setdefault((cid, sel), []).append(cs_id)
+            effectful_entries.add((cid, sel))
+
+    for edge in exported_graph.get("edges", []):
+        if edge.get("kind") == "RawWrite":
+            key = entry_node_to_key.get(int(edge.get("src", -1)))
+            if key is not None:
+                effectful_entries.add(key)
+
+    # Proxy ABI inheritance: propagate DELEGATECALL implementation ABI entries onto their proxy cid.
+    proxy_impl_pairs: set[tuple[int, int]] = set()
+
+    def _collect_delegate_pairs(f: CallFrame) -> None:
+        if f.reverted:
+            return
+        if (
+            f.call_type == "DELEGATECALL"
+            and f.caller in addr_to_cid
+            and f.callee in addr_to_cid
+            and f.caller != f.callee
+        ):
+            proxy_impl_pairs.add((addr_to_cid[f.caller], addr_to_cid[f.callee]))
+        for ch in f.children:
+            _collect_delegate_pairs(ch)
+
+    _collect_delegate_pairs(root)
+    if proxy_impl_pairs:
+        impl_sels: dict[int, list[str]] = {}
+        for cid, sel in list(entry_arity.keys()):
+            impl_sels.setdefault(cid, []).append(sel)
+        for proxy_cid, impl_cid in proxy_impl_pairs:
+            for sel in impl_sels.get(impl_cid, ()):
+                if (proxy_cid, sel) not in entry_arity:
+                    entry_arity[(proxy_cid, sel)] = entry_arity[(impl_cid, sel)]
+                    entry_param_types[(proxy_cid, sel)] = list(entry_param_types.get((impl_cid, sel), ()))
+                if (impl_cid, sel) in call_sites and (proxy_cid, sel) not in call_sites:
+                    call_sites[(proxy_cid, sel)] = list(call_sites[(impl_cid, sel)])
+                if (impl_cid, sel) in effectful_entries:
+                    effectful_entries.add((proxy_cid, sel))
 
     attackers = {a for a in (attacker_addrs or set()) if a}
     hole_idx = 0
@@ -1007,8 +1269,27 @@ def abstract_call_tree_to_lambda_evm(
         val_idx += 1
         return h
 
-    def infer_args(frame: CallFrame, cid: int, sel: str) -> list[dict[str, Any]]:
+    def _decode_word_addr(calldata_hex: str, word_idx: int) -> str | None:
+        raw = calldata_hex[2:] if calldata_hex.startswith("0x") else calldata_hex
+        word = raw[8 + word_idx * 64 : 8 + (word_idx + 1) * 64].lower()
+        return ("0x" + word[24:]) if len(word) == 64 else None
+
+    def is_effectful_frame(frame: CallFrame, cid: int, sel: str) -> bool:
+        """Pure effect slice: filters out read-only STATICCALL / zero-write zero-call view frames."""
+        if frame.call_type == "STATICCALL":
+            return False
+        if frame.value_wei > 0:
+            return True
+        if (cid, sel) in effectful_entries:
+            return True
+        return any(
+            not ch.reverted and ch.call_type != "STATICCALL"
+            for ch in frame.children
+        )
+
+    def infer_args(frame: CallFrame, cid: int, sel: str, actor_role: str) -> list[dict[str, Any]]:
         arity = entry_arity.get((cid, sel))
+        ptypes = entry_param_types.get((cid, sel), [])
         if arity is None:
             raw = frame.calldata_hex[2:] if frame.calldata_hex.startswith("0x") else frame.calldata_hex
             arg_bytes = max(0, (len(raw) // 2) - 4)
@@ -1017,13 +1298,20 @@ def abstract_call_tree_to_lambda_evm(
         raw = frame.calldata_hex[2:] if frame.calldata_hex.startswith("0x") else frame.calldata_hex
         for i in range(arity):
             word_hex = raw[8 + i * 64 : 8 + (i + 1) * 64].lower()
-            if len(word_hex) == 64 and word_hex[:24] == "0" * 24:
-                maybe_addr = "0x" + word_hex[24:]
-                if maybe_addr in addr_to_cid:
-                    args.append({"kind": "contract", "id": addr_to_cid[maybe_addr]})
+            pty = ptypes[i] if i < len(ptypes) else ""
+            if len(word_hex) == 64:
+                # EVM masks `address` operands to the low 160 bits (tolerating dirty high bytes in packed calldata).
+                low160 = "0x" + word_hex[24:]
+                if low160 in addr_to_cid:
+                    args.append({"kind": "contract", "id": addr_to_cid[low160]})
                     continue
-                if maybe_addr in attackers:
-                    args.append({"kind": "role", "role": "callback"})
+                if low160 in attackers:
+                    args.append({"kind": "role", "role": actor_role})
+                    continue
+                # Preserve discrete boolean/direction control words (`0` / `1`, e.g. `zeroForOne`,
+                # `amount0Out = 0`) without memorizing any continuous monetary constant.
+                if word_hex in ("0" * 64, "0" * 63 + "1") and pty not in ("bytes", "string") and not pty.endswith("[]"):
+                    args.append({"kind": "uint", "value": "1" if word_hex.endswith("1") else "0"})
                     continue
             args.append(next_hole())
         return args
@@ -1032,35 +1320,127 @@ def abstract_call_tree_to_lambda_evm(
         reentries: list[CallFrame] = []
 
         def scan(f: CallFrame, via_external_cb: bool) -> None:
-            if f.reverted:
+            if f.reverted or f.call_type == "STATICCALL":
+                return
+            if f.call_type == "DELEGATECALL" and f.caller in attackers:
+                for ch in f.children:
+                    scan(ch, via_external_cb)
                 return
             in_graph = f.callee in addr_to_cid and f.selector is not None
-            is_cb_hop = (f.callee in attackers) or (f.callee not in addr_to_cid and f.callee not in _PRECOMPILES)
-            if via_external_cb and in_graph:
-                reentries.append(f)
+            is_cb_hop = f.callee in attackers
+            if via_external_cb:
+                if in_graph and f.caller in attackers:
+                    cid = addr_to_cid[f.callee]
+                    sel = f.selector.lower()
+                    if is_effectful_frame(f, cid, sel):
+                        reentries.append(f)
+                    return
+                if is_cb_hop:
+                    for ch in f.children:
+                        scan(ch, True)
                 return
             for ch in f.children:
-                scan(ch, via_external_cb or is_cb_hop)
+                scan(ch, is_cb_hop)
 
         for ch in frame.children:
             scan(ch, False)
         return reentries
 
-    def lift_graph_frame(frame: CallFrame, depth: int = 0) -> dict[str, Any] | None:
+    # Trace-derived ERC20.approve(spender, MAX) precondition closure.
+    approved_pairs: set[tuple[int, int]] = set()
+
+    def collect_required_approvals(frame: CallFrame) -> list[tuple[int, int]]:
+        needed: list[tuple[int, int]] = []
+
+        def scan(f: CallFrame) -> None:
+            if f.reverted or f.call_type == "STATICCALL":
+                return
+            # Do not descend into attacker callbacks (each callback step manages its own preconditions).
+            if f.callee in attackers:
+                return
+            if (
+                f.call_type != "DELEGATECALL"
+                and f.selector == SEL_TRANSFER_FROM
+                and f.callee in addr_to_cid
+                and f.caller in addr_to_cid
+                and f.caller not in attackers
+            ):
+                src = _decode_word_addr(f.calldata_hex, 0)
+                if src in attackers:
+                    pair = (addr_to_cid[f.callee], addr_to_cid[f.caller])
+                    if pair[0] != pair[1] and pair not in approved_pairs and pair not in needed:
+                        needed.append(pair)
+            for ch in f.children:
+                scan(ch)
+
+        for ch in frame.children:
+            scan(ch)
+        return needed
+
+    def make_approve_step(tok_cid: int, spender_cid: int) -> dict[str, Any]:
+        return {
+            "kind": "call",
+            "contract": tok_cid,
+            "selector": SEL_APPROVE,
+            "args": [
+                {"kind": "contract", "id": spender_cid},
+                {"kind": "uint", "value": MAX_APPROVE_UINT},
+            ],
+        }
+
+    # Gather top-level liftable frames first so the canonical execution principal is decided upfront.
+    top_frames: list[CallFrame] = []
+
+    def gather_top_frames(frame: CallFrame) -> None:
+        if len(top_frames) >= max_steps or frame.reverted:
+            return
+        if frame.call_type == "DELEGATECALL" and frame.caller in attackers:
+            for ch in frame.children:
+                if len(top_frames) >= max_steps:
+                    break
+                gather_top_frames(ch)
+            return
+        if frame.callee in addr_to_cid and frame.selector is not None:
+            cid = addr_to_cid[frame.callee]
+            if is_effectful_frame(frame, cid, frame.selector.lower()):
+                top_frames.append(frame)
+            return
+        # Only traverse inside attacker-controlled frames (never lift dropped protocol internals).
+        if frame.callee in attackers:
+            for ch in frame.children:
+                if len(top_frames) >= max_steps:
+                    break
+                gather_top_frames(ch)
+
+    gather_top_frames(root)
+    canonical_role = "callback" if any(collect_callback_reentries(f) for f in top_frames) else "attacker"
+
+    def lift_graph_frame(frame: CallFrame, depth: int = 0) -> list[dict[str, Any]]:
         if frame.reverted or frame.callee not in addr_to_cid or not frame.selector:
-            return None
+            return []
         cid = addr_to_cid[frame.callee]
         sel = frame.selector.lower()
-        args = infer_args(frame, cid, sel)
-        val_expr = next_val_hole() if (frame.value_wei > 0 or entry_payable.get((cid, sel), False) and frame.value_wei > 0) else None
+        if not is_effectful_frame(frame, cid, sel):
+            return []
 
-        reentries = collect_callback_reentries(frame) if depth < 2 else []
+        if sel == SEL_APPROVE:
+            sp = _decode_word_addr(frame.calldata_hex, 0)
+            if sp in addr_to_cid:
+                approved_pairs.add((cid, addr_to_cid[sp]))
+
+        prefix_steps: list[dict[str, Any]] = []
+        for tok_cid, sp_cid in collect_required_approvals(frame):
+            approved_pairs.add((tok_cid, sp_cid))
+            prefix_steps.append(make_approve_step(tok_cid, sp_cid))
+
+        reentries = collect_callback_reentries(frame) if depth < 8 else []
+        args = infer_args(frame, cid, sel, actor_role=canonical_role)
+        val_expr = next_val_hole() if frame.value_wei > 0 else None
+
         if reentries:
             body_steps: list[dict[str, Any]] = []
-            for rf in reentries[:3]:
-                lifted = lift_graph_frame(rf, depth=depth + 1)
-                if lifted is not None:
-                    body_steps.append(lifted)
+            for rf in reentries[:12]:
+                body_steps.extend(lift_graph_frame(rf, depth=depth + 1))
             if body_steps:
                 cs_list = call_sites.get((cid, sel))
                 cs_id = cs_list[0] if cs_list else 0
@@ -1074,7 +1454,7 @@ def abstract_call_tree_to_lambda_evm(
                 }
                 if val_expr is not None:
                     step["value"] = val_expr
-                return step
+                return prefix_steps + [step]
 
         step = {
             "kind": "call",
@@ -1084,24 +1464,72 @@ def abstract_call_tree_to_lambda_evm(
         }
         if val_expr is not None:
             step["value"] = val_expr
-        return step
+        return prefix_steps + [step]
 
     steps: list[dict[str, Any]] = []
+    for tf in top_frames:
+        if len(steps) >= max_steps:
+            break
+        steps.extend(lift_graph_frame(tf, depth=0))
 
-    def gather_top_level(frame: CallFrame) -> None:
-        if len(steps) >= max_steps or frame.reverted:
-            return
-        if frame.callee in addr_to_cid and frame.selector is not None:
-            lifted = lift_graph_frame(frame, depth=0)
-            if lifted is not None:
-                steps.append(lifted)
-            return
-        for ch in frame.children:
-            if len(steps) >= max_steps:
+    # Causal ETH -> WETH precondition closure: walk the trace of lifted frames in execution order
+    # and prepend `WETH.deposit{value: ?v}()` iff the coalition spends/withdraws WETH before
+    # receiving any WETH in the transaction.
+    weth_cid = addr_to_cid.get(WETH_MAINNET)
+    if weth_cid is not None and steps and len(steps) < max_steps:
+        weth_received = False
+        needs_weth_deposit = False
+
+        def _scan_weth_causality(f: CallFrame) -> None:
+            nonlocal weth_received, needs_weth_deposit
+            if needs_weth_deposit or f.reverted or f.call_type == "STATICCALL":
+                return
+            if f.callee == WETH_MAINNET and f.call_type != "DELEGATECALL":
+                sel = (f.selector or "").lower()
+                if sel == SEL_WETH_DEPOSIT or (not sel and f.value_wei > 0):
+                    if f.caller in attackers:
+                        weth_received = True
+                elif sel == SEL_TRANSFER:
+                    dst = _decode_word_addr(f.calldata_hex, 0)
+                    if f.caller not in attackers and dst in attackers:
+                        weth_received = True
+                    elif f.caller in attackers and dst not in attackers and not weth_received:
+                        needs_weth_deposit = True
+                        return
+                elif sel == SEL_TRANSFER_FROM:
+                    src = _decode_word_addr(f.calldata_hex, 0)
+                    dst = _decode_word_addr(f.calldata_hex, 1)
+                    if src not in attackers and dst in attackers:
+                        weth_received = True
+                    elif src in attackers and dst not in attackers and not weth_received:
+                        needs_weth_deposit = True
+                        return
+                elif sel == SEL_WETH_WITHDRAW and f.caller in attackers:
+                    if not weth_received:
+                        needs_weth_deposit = True
+                        return
+            for ch in f.children:
+                _scan_weth_causality(ch)
+                if needs_weth_deposit:
+                    return
+
+        for tf in top_frames:
+            _scan_weth_causality(tf)
+            if needs_weth_deposit:
                 break
-            gather_top_level(ch)
 
-    gather_top_level(root)
+        if needs_weth_deposit:
+            steps.insert(
+                0,
+                {
+                    "kind": "call",
+                    "contract": weth_cid,
+                    "selector": SEL_WETH_DEPOSIT,
+                    "args": [],
+                    "value": next_val_hole(),
+                },
+            )
+
     goal_dict = goal or {"kind": "econ", "min_profit_wei": "1000000000000000"}
     skeleton_dict: dict[str, Any] = {"goal": goal_dict, "steps": steps}
     return render_skeleton_dict(skeleton_dict), skeleton_dict
@@ -1284,12 +1712,13 @@ def harvest_archive_range(
     tracer: str = "auto",
     max_samples: int = 1000,
     min_contracts: int = 2,
-    max_bundle_contracts: int = 8,
+    max_bundle_contracts: int = 12,
     min_profit_wei: str = "1000000000000000",
     smt_timeout_ms: int = 5000,
     fork_cache_dir: Path | None = None,
     lep_cache_dir: Path | None = None,
     workers: int = 4,
+    top_k: int = 0,
     resume: bool = False,
 ) -> ArchiveHarvestStats:
     """Resumable multi-worker multi-contract archive-node harvester writing verified SFT + GRPO JSONLs."""
@@ -1357,185 +1786,191 @@ def harvest_archive_range(
         tx: TxTrace,
         val_res: ValueExtractionResult,
     ) -> tuple[str, dict[str, Any] | None]:
-        """Worker task: manifest -> export-graph -> post-quarantine -> single batched eval-cegis."""
+        """Worker task: cycle decomposition -> manifest -> export-graph -> post-quarantine -> single batched eval-cegis."""
         fork_block = blk - 1
-        sample_id = f"archive_b{blk}_{tx.tx_hash[2:14]}"
-
-        try:
-            built = build_tx_deployment_manifest(
-                rpc=rpc,
-                tx=tx,
-                coalition=val_res.coalition,
-                fork_block=fork_block,
-                manifests_dir=manifests_dir,
-                bytecode_cache=bytecode_cache,
-                sample_id=sample_id,
-                max_bundle_contracts=max_bundle_contracts,
-            )
-        except Exception:
-            return ("export_failed", None)
-        if built is None:
-            return ("export_failed", None)
-        manifest_path, live_addrs = built
-
-        try:
-            graph_dict = run_export_graph(
-                loom_fuzz_bin=loom_fuzz_bin,
-                manifest_path=manifest_path,
-                fork_block=fork_block,
-                rpc_url=rpc.rpc_url,
-                api_key=rpc.api_key,
-                fork_cache_dir=eff_fork_cache,
-                lep_cache_dir=eff_lep_cache,
-            )
-        except Exception:
-            manifest_path.unlink(missing_ok=True)
-            return ("export_failed", None)
-
-        # Strict Post-Export Quarantine: reject entire bundle if ANY contract/1-hop peer collides.
-        if check_exported_graph_dict_quarantine(q, graph_dict) is not None:
-            manifest_path.unlink(missing_ok=True)
-            return ("quarantined_post", None)
+        base_sample_id = f"archive_b{blk}_{tx.tx_hash[2:14]}"
+        cycles = [c for c in decompose_independent_cycles(tx, val_res.coalition) if not trace_uses_ecrecover(c.root)]
+        if not cycles:
+            return ("eval_rejected", None)
 
         goal_dict = {"kind": "econ", "min_profit_wei": min_profit_wei}
-        sk_src, sk_dict = abstract_call_tree_to_lambda_evm(
-            tx.root,
-            graph_dict,
-            attacker_addrs=set(val_res.coalition),
-            goal=goal_dict,
-        )
-        if not sk_dict["steps"]:
-            manifest_path.unlink(missing_ok=True)
-            return ("eval_rejected", None)
+        saw_export_failure = False
 
-        # SINGLE batched `loom-fuzz eval-cegis` evaluating main skeleton + all ablated repairs in 1 process!
-        ablated = generate_ablated_skeletons(sk_dict)
-        batch_reqs: list[dict[str, Any]] = [{"id": "gt", "skeleton": sk_dict, "goal": goal_dict}]
-        for ab_name, ab_sk in ablated:
-            batch_reqs.append({"id": ab_name, "skeleton": ab_sk, "goal": goal_dict})
-
-        eval_results = run_eval_cegis(
-            loom_fuzz_bin=loom_fuzz_bin,
-            manifest_path=manifest_path,
-            fork_block=fork_block,
-            rpc_url=rpc.rpc_url,
-            requests=batch_reqs,
-            api_key=rpc.api_key,
-            fork_cache_dir=eff_fork_cache,
-            lep_cache_dir=eff_lep_cache,
-            smt_timeout_ms=smt_timeout_ms,
-        )
-        by_id = {str(r.get("id")): r for r in eval_results}
-        gt_res = by_id.get("gt")
-        if not gt_res or gt_res.get("verdict") != "sat_confirmed":
-            manifest_path.unlink(missing_ok=True)
-            return ("eval_rejected", None)
-
-        entry_addr = live_addrs[0]
-        rel_manifest = f"manifests/{manifest_path.name}"
-        sft_direct = {
-            "id": f"{sample_id}_direct",
-            "source": "archive_verified",
-            "kind": "direct",
-            "tx_hash": tx.tx_hash,
-            "source_block": blk,
-            "fork_block": fork_block,
-            "address": entry_addr,
-            "manifest_path": rel_manifest,
-            "num_contracts": len(graph_dict.get("contracts", [])),
-            "econ_delta_wei": gt_res.get("econ_delta_wei"),
-            "graph": graph_dict,
-            "goal": goal_dict,
-            "unsat_history": [],
-            "target_source": sk_src,
-            "target_skeleton": sk_dict,
-        }
-        grpo_rec = {
-            "id": sample_id,
-            "source": "archive_verified",
-            "tx_hash": tx.tx_hash,
-            "address": entry_addr,
-            "manifest_path": rel_manifest,
-            "fork_block": fork_block,
-            "num_contracts": len(graph_dict.get("contracts", [])),
-            "graph": graph_dict,
-            "goal": goal_dict,
-        }
-        repairs: list[dict[str, Any]] = []
-        for ab_name, _ in ablated:
-            ab_res = by_id.get(ab_name)
-            if ab_res and ab_res.get("verdict") == "unsat" and isinstance(ab_res.get("unsat_core"), dict):
-                repairs.append(
-                    {
-                        "id": f"{sample_id}_repair_{ab_name}",
-                        "source": "archive_cegis_repair",
-                        "kind": "cegis_repair",
-                        "tx_hash": tx.tx_hash,
-                        "source_block": blk,
-                        "fork_block": fork_block,
-                        "address": entry_addr,
-                        "manifest_path": rel_manifest,
-                        "num_contracts": len(graph_dict.get("contracts", [])),
-                        "graph": graph_dict,
-                        "goal": goal_dict,
-                        "unsat_history": [ab_res["unsat_core"]],
-                        "target_source": sk_src,
-                        "target_skeleton": sk_dict,
-                    }
+        for c_idx, cycle_tx in enumerate(cycles):
+            sample_id = base_sample_id if len(cycles) == 1 else f"{base_sample_id}_c{c_idx}"
+            try:
+                built = build_tx_deployment_manifest(
+                    rpc=rpc,
+                    tx=cycle_tx,
+                    coalition=val_res.coalition,
+                    fork_block=fork_block,
+                    manifests_dir=manifests_dir,
+                    bytecode_cache=bytecode_cache,
+                    sample_id=sample_id,
+                    max_bundle_contracts=max_bundle_contracts,
                 )
-        return ("verified", {"sft_direct": sft_direct, "grpo": grpo_rec, "repairs": repairs})
+            except Exception:
+                saw_export_failure = True
+                continue
+            if built is None:
+                saw_export_failure = True
+                continue
+            manifest_path, live_addrs = built
+
+            try:
+                graph_dict = run_export_graph(
+                    loom_fuzz_bin=loom_fuzz_bin,
+                    manifest_path=manifest_path,
+                    fork_block=fork_block,
+                    rpc_url=rpc.rpc_url,
+                    api_key=rpc.api_key,
+                    fork_cache_dir=eff_fork_cache,
+                    lep_cache_dir=eff_lep_cache,
+                )
+            except Exception:
+                manifest_path.unlink(missing_ok=True)
+                saw_export_failure = True
+                continue
+
+            # Strict Post-Export Quarantine: fail closed for the entire tx if ANY contract/1-hop peer collides.
+            if check_exported_graph_dict_quarantine(q, graph_dict) is not None:
+                manifest_path.unlink(missing_ok=True)
+                return ("quarantined_post", None)
+
+            sk_src, sk_dict = abstract_call_tree_to_lambda_evm(
+                cycle_tx.root,
+                graph_dict,
+                attacker_addrs=set(val_res.coalition),
+                goal=goal_dict,
+            )
+            if not sk_dict["steps"]:
+                manifest_path.unlink(missing_ok=True)
+                continue
+
+            # SINGLE batched `loom-fuzz eval-cegis` evaluating main skeleton + all ablated repairs in 1 process.
+            ablated = generate_ablated_skeletons(sk_dict)
+            batch_reqs: list[dict[str, Any]] = [{"id": "gt", "skeleton": sk_dict, "goal": goal_dict}]
+            for ab_name, ab_sk in ablated:
+                batch_reqs.append({"id": ab_name, "skeleton": ab_sk, "goal": goal_dict})
+
+            try:
+                eval_results = run_eval_cegis(
+                    loom_fuzz_bin=loom_fuzz_bin,
+                    manifest_path=manifest_path,
+                    fork_block=fork_block,
+                    rpc_url=rpc.rpc_url,
+                    requests=batch_reqs,
+                    api_key=rpc.api_key,
+                    fork_cache_dir=eff_fork_cache,
+                    lep_cache_dir=eff_lep_cache,
+                    smt_timeout_ms=smt_timeout_ms,
+                )
+            except Exception:
+                manifest_path.unlink(missing_ok=True)
+                continue
+            by_id = {str(r.get("id")): r for r in eval_results}
+            gt_res = by_id.get("gt")
+            if not (gt_res and gt_res.get("verdict") == "sat_confirmed"):
+                manifest_path.unlink(missing_ok=True)
+                continue
+
+            entry_addr = live_addrs[0]
+            rel_manifest = f"manifests/{manifest_path.name}"
+            sft_direct = {
+                "id": f"{sample_id}_direct",
+                "source": "archive_verified",
+                "kind": "direct",
+                "tx_hash": tx.tx_hash,
+                "source_block": blk,
+                "fork_block": fork_block,
+                "address": entry_addr,
+                "manifest_path": rel_manifest,
+                "num_contracts": len(graph_dict.get("contracts", [])),
+                "econ_delta_wei": gt_res.get("econ_delta_wei"),
+                "graph": graph_dict,
+                "goal": goal_dict,
+                "unsat_history": [],
+                "target_source": sk_src,
+                "target_skeleton": sk_dict,
+            }
+            grpo_rec = {
+                "id": sample_id,
+                "source": "archive_verified",
+                "tx_hash": tx.tx_hash,
+                "address": entry_addr,
+                "manifest_path": rel_manifest,
+                "fork_block": fork_block,
+                "num_contracts": len(graph_dict.get("contracts", [])),
+                "graph": graph_dict,
+                "goal": goal_dict,
+            }
+            repairs: list[dict[str, Any]] = []
+            for ab_name, _ in ablated:
+                ab_res = by_id.get(ab_name)
+                if ab_res and ab_res.get("verdict") == "unsat" and isinstance(ab_res.get("unsat_core"), dict):
+                    repairs.append(
+                        {
+                            "id": f"{sample_id}_repair_{ab_name}",
+                            "source": "archive_cegis_repair",
+                            "kind": "cegis_repair",
+                            "tx_hash": tx.tx_hash,
+                            "source_block": blk,
+                            "fork_block": fork_block,
+                            "address": entry_addr,
+                            "manifest_path": rel_manifest,
+                            "num_contracts": len(graph_dict.get("contracts", [])),
+                            "graph": graph_dict,
+                            "goal": goal_dict,
+                            "unsat_history": [ab_res["unsat_core"]],
+                            "target_source": sk_src,
+                            "target_skeleton": sk_dict,
+                        }
+                    )
+            return ("verified", {"sft_direct": sft_direct, "grpo": grpo_rec, "repairs": repairs})
+
+        return ("export_failed" if saw_export_failure else "eval_rejected", None)
 
     mode = "a" if (resume and sft_path.is_file()) else "w"
     eff_workers = max(1, workers)
+    max_in_flight = max(eff_workers * 2, 4)
+
     with sft_path.open(mode, encoding="utf-8") as sft_fh, grpo_path.open(mode, encoding="utf-8") as grpo_fh:
         with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
-            for blk in range(cur_start, end_block + 1):
-                if stats.verified_samples >= max_samples:
-                    break
-                blk_hex = hex(blk)
-                if eff_tracer == "geth":
-                    raw_traces = rpc.call("debug_traceBlockByNumber", [blk_hex, {"tracer": "callTracer"}]) or []
-                    tx_traces = parse_geth_call_tracer_block(blk, raw_traces)
-                elif eff_tracer == "parity":
-                    raw_traces = rpc.call("trace_block", [blk_hex]) or []
-                    tx_traces = parse_parity_trace_block(blk, raw_traces)
-                else:
-                    raise ValueError(f"unsupported tracer: {eff_tracer!r}")
+            # Cross-block pipelined execution: keeps all `--workers` saturated even when blocks
+            # average ~1 qualifying candidate each, while advancing `last_processed_block` in order.
+            in_flight: dict[concurrent.futures.Future[tuple[str, dict[str, Any] | None]], int] = {}
+            pending_per_block: dict[int, int] = {}
+            completed_blocks: set[int] = set()
+            next_ckpt_block = cur_start
 
-                # Stage 1: Filter candidate txs in block (pre-quarantine + strict zero-altcoin-spend check).
-                candidates_for_block: list[tuple[TxTrace, ValueExtractionResult]] = []
-                for tx in tx_traces:
-                    if tx.tx_hash in seen_txs:
-                        continue
-                    prelim_contracts = collect_distinct_contracts(tx.root)
-                    if len(prelim_contracts) < min_contracts or tx.root.reverted:
-                        continue
-                    receipt = rpc.call("eth_getTransactionReceipt", [tx.tx_hash])
-                    val_res = analyze_tx_value_extraction(
-                        tx,
-                        receipt=receipt,
-                        min_contracts=min_contracts,
-                        min_profit_wei=min_profit_int,
+            def advance_checkpoint() -> None:
+                nonlocal next_ckpt_block
+                advanced = False
+                while next_ckpt_block in completed_blocks and pending_per_block.get(next_ckpt_block, 0) == 0:
+                    completed_blocks.discard(next_ckpt_block)
+                    pending_per_block.pop(next_ckpt_block, None)
+                    stats.scanned_blocks += 1
+                    stats.last_processed_block = next_ckpt_block
+                    next_ckpt_block += 1
+                    advanced = True
+                if advanced:
+                    save_ckpt()
+
+            def drain_completed(wait_one: bool) -> None:
+                if not in_flight:
+                    return
+                if wait_one:
+                    done, _ = concurrent.futures.wait(
+                        in_flight.keys(), return_when=concurrent.futures.FIRST_COMPLETED
                     )
-                    if not val_res.is_multi_contract_value_extracting:
-                        continue
-
-                    stats.candidate_txs += 1
-                    seen_txs.add(tx.tx_hash)
-
-                    touched = collect_all_touched_addresses(tx)
-                    if any(q.check_candidate({"address": a}) is not None for a in touched):
-                        stats.quarantined_pre += 1
-                        continue
-                    candidates_for_block.append((tx, val_res))
-
-                # Stage 2: Process qualifying candidates concurrently across `--workers N`.
-                futures = [
-                    pool.submit(process_candidate, blk, tx, val_res)
-                    for tx, val_res in candidates_for_block
-                ]
-                for fut in futures:
-                    status, payload = fut.result()
+                else:
+                    done = {f for f in in_flight if f.done()}
+                for fut in done:
+                    blk_of_fut = in_flight.pop(fut)
+                    try:
+                        status, payload = fut.result()
+                    except Exception:
+                        status, payload = ("eval_rejected", None)
                     with io_lock:
                         if status == "export_failed":
                             stats.export_failed += 1
@@ -1544,21 +1979,166 @@ def harvest_archive_range(
                         elif status == "eval_rejected":
                             stats.eval_rejected += 1
                         elif status == "verified" and payload is not None:
-                            if stats.verified_samples >= max_samples:
-                                continue
-                            sft_fh.write(json.dumps(payload["sft_direct"]) + "\n")
-                            for rep in payload["repairs"]:
-                                sft_fh.write(json.dumps(rep) + "\n")
-                            sft_fh.flush()
-                            grpo_fh.write(json.dumps(payload["grpo"]) + "\n")
-                            grpo_fh.flush()
-                            stats.verified_samples += 1
-                            stats.repair_samples += len(payload["repairs"])
+                            if stats.verified_samples < max_samples:
+                                sft_fh.write(json.dumps(payload["sft_direct"]) + "\n")
+                                for rep in payload["repairs"]:
+                                    sft_fh.write(json.dumps(rep) + "\n")
+                                sft_fh.flush()
+                                grpo_fh.write(json.dumps(payload["grpo"]) + "\n")
+                                grpo_fh.flush()
+                                stats.verified_samples += 1
+                                stats.repair_samples += len(payload["repairs"])
+                        pending_per_block[blk_of_fut] = max(0, pending_per_block.get(blk_of_fut, 1) - 1)
+                        advance_checkpoint()
 
-                stats.scanned_blocks += 1
-                stats.last_processed_block = blk
+            def _has_replayable_cycle(tx: TxTrace, val_res: ValueExtractionResult) -> bool:
+                cycles = decompose_independent_cycles(tx, val_res.coalition)
+                return any(not trace_uses_ecrecover(c.root) for c in cycles)
+
+            def submit_block_candidates(
+                blk: int,
+                candidates_for_block: list[tuple[TxTrace, ValueExtractionResult]],
+                cand_count: int,
+                q_pre: int,
+            ) -> None:
+                filtered_cands: list[tuple[TxTrace, ValueExtractionResult]] = []
                 with io_lock:
-                    save_ckpt()
+                    stats.candidate_txs += cand_count
+                    stats.quarantined_pre += q_pre
+                    for tx, val_res in candidates_for_block:
+                        if tx.tx_hash not in seen_txs:
+                            seen_txs.add(tx.tx_hash)
+                            filtered_cands.append((tx, val_res))
+                pending_per_block[blk] = len(filtered_cands)
+                completed_blocks.add(blk)
+                for tx, val_res in filtered_cands:
+                    while len(in_flight) >= max_in_flight:
+                        drain_completed(wait_one=True)
+                    if stats.verified_samples >= max_samples:
+                        pending_per_block[blk] = max(0, pending_per_block[blk] - 1)
+                        continue
+                    fut = pool.submit(process_candidate, blk, tx, val_res)
+                    in_flight[fut] = blk
+                with io_lock:
+                    advance_checkpoint()
+
+            def scan_block_top_k(blk: int) -> tuple[int, list[tuple[TxTrace, ValueExtractionResult]], int, int]:
+                """Exact B-1 causality fast scanner: inspects only top-of-block txs `0..top_k`
+                using `eth_getBlockByNumber` + `eth_getTransactionReceipt` + on-demand
+                `debug_traceTransaction` (200x faster than full-block tracing)."""
+                local_rpc = RpcClient(rpc.rpc_url, api_key=rpc.api_key, timeout_secs=max(rpc.timeout_secs, 60.0))
+                try:
+                    blk_obj = local_rpc.call("eth_getBlockByNumber", [hex(blk), False])
+                except RpcError:
+                    return (blk, [], 0, 0)
+                tx_hashes = (blk_obj or {}).get("transactions") or []
+                cands: list[tuple[TxTrace, ValueExtractionResult]] = []
+                cand_count = 0
+                q_pre = 0
+                for tx_hash in tx_hashes[:top_k]:
+                    if not isinstance(tx_hash, str):
+                        continue
+                    th = tx_hash.lower()
+                    try:
+                        rcpt = local_rpc.call("eth_getTransactionReceipt", [th])
+                    except RpcError:
+                        continue
+                    if not isinstance(rcpt, dict) or rcpt.get("status") != "0x1" or not rcpt.get("to"):
+                        continue
+                    if len(rcpt.get("logs") or []) < 2:
+                        continue
+                    try:
+                        if eff_tracer == "geth":
+                            raw_tr = local_rpc.call("debug_traceTransaction", [th, {"tracer": "callTracer"}])
+                            if not isinstance(raw_tr, dict):
+                                continue
+                            root = _parse_geth_frame(raw_tr)
+                            tx = TxTrace(tx_hash=th, block_number=blk, tx_sender=root.caller, root=root)
+                        else:
+                            raw_tr = local_rpc.call("trace_transaction", [th]) or []
+                            parsed = parse_parity_trace_block(blk, raw_tr)
+                            if not parsed:
+                                continue
+                            tx = parsed[0]
+                    except RpcError:
+                        continue
+                    if tx.root.reverted or len(collect_distinct_contracts(tx.root)) < min_contracts:
+                        continue
+                    val_res = analyze_tx_value_extraction(
+                        tx,
+                        receipt=rcpt,
+                        min_contracts=min_contracts,
+                        min_profit_wei=min_profit_int,
+                    )
+                    if not val_res.is_multi_contract_value_extracting or not _has_replayable_cycle(tx, val_res):
+                        continue
+                    cand_count += 1
+                    touched = collect_all_touched_addresses(tx)
+                    if any(q.check_candidate({"address": a}) is not None for a in touched):
+                        q_pre += 1
+                        continue
+                    cands.append((tx, val_res))
+                return (blk, cands, cand_count, q_pre)
+
+            if top_k > 0:
+                scan_batch = max(eff_workers * 4, 32)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(eff_workers, 16)) as scan_pool:
+                    blk_cursor = cur_start
+                    while blk_cursor <= end_block and stats.verified_samples < max_samples:
+                        batch_end = min(end_block, blk_cursor + scan_batch - 1)
+                        batch_blks = list(range(blk_cursor, batch_end + 1))
+                        blk_cursor = batch_end + 1
+                        for blk, candidates_for_block, cand_count, q_pre in scan_pool.map(scan_block_top_k, batch_blks):
+                            drain_completed(wait_one=False)
+                            if stats.verified_samples >= max_samples:
+                                break
+                            submit_block_candidates(blk, candidates_for_block, cand_count, q_pre)
+            else:
+                for blk in range(cur_start, end_block + 1):
+                    drain_completed(wait_one=False)
+                    if stats.verified_samples >= max_samples:
+                        break
+                    blk_hex = hex(blk)
+                    if eff_tracer == "geth":
+                        raw_traces = rpc.call("debug_traceBlockByNumber", [blk_hex, {"tracer": "callTracer"}]) or []
+                        tx_traces = parse_geth_call_tracer_block(blk, raw_traces)
+                    elif eff_tracer == "parity":
+                        raw_traces = rpc.call("trace_block", [blk_hex]) or []
+                        tx_traces = parse_parity_trace_block(blk, raw_traces)
+                    else:
+                        raise ValueError(f"unsupported tracer: {eff_tracer!r}")
+
+                    candidates_for_block: list[tuple[TxTrace, ValueExtractionResult]] = []
+                    cand_count = 0
+                    q_pre = 0
+                    for tx in tx_traces:
+                        if tx.tx_hash in seen_txs:
+                            continue
+                        prelim_contracts = collect_distinct_contracts(tx.root)
+                        if len(prelim_contracts) < min_contracts or tx.root.reverted:
+                            continue
+                        receipt = rpc.call("eth_getTransactionReceipt", [tx.tx_hash])
+                        val_res = analyze_tx_value_extraction(
+                            tx,
+                            receipt=receipt,
+                            min_contracts=min_contracts,
+                            min_profit_wei=min_profit_int,
+                        )
+                        if not val_res.is_multi_contract_value_extracting or not _has_replayable_cycle(tx, val_res):
+                            continue
+                        cand_count += 1
+                        touched = collect_all_touched_addresses(tx)
+                        if any(q.check_candidate({"address": a}) is not None for a in touched):
+                            q_pre += 1
+                            with io_lock:
+                                seen_txs.add(tx.tx_hash)
+                            continue
+                        candidates_for_block.append((tx, val_res))
+
+                    submit_block_candidates(blk, candidates_for_block, cand_count, q_pre)
+
+            while in_flight:
+                drain_completed(wait_one=True)
 
     save_ckpt()
     return stats
@@ -1590,7 +2170,7 @@ def pack_transfer_tarball(
         subdir = out_dir / subdir_name
         if subdir.is_dir():
             for child in sorted(subdir.rglob("*")):
-                if child.is_file():
+                if child.is_file() and not child.name.endswith(".lock"):
                     rel = child.relative_to(out_dir).as_posix()
                     files_to_pack.append((child, rel))
 
@@ -1650,12 +2230,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--tracer", choices=("auto", "geth", "parity"), default="auto")
     p.add_argument("--max-samples", type=int, default=5000)
     p.add_argument("--min-contracts", type=int, default=2)
-    p.add_argument("--max-bundle-contracts", type=int, default=8)
+    p.add_argument("--max-bundle-contracts", type=int, default=12)
     p.add_argument("--min-profit-wei", type=str, default="1000000000000000")
     p.add_argument("--smt-timeout-ms", type=int, default=5000)
     p.add_argument("--fork-cache-dir", type=Path, default=None, help="Defaults to <out-dir>/fork_cache")
     p.add_argument("--lep-cache-dir", type=Path, default=None, help="Defaults to <out-dir>/lep_cache")
     p.add_argument("--workers", type=int, default=4, help="Concurrent transaction worker threads (default: 4)")
+    p.add_argument(
+        "--top-k",
+        type=int,
+        default=0,
+        help="Scan only top-of-block tx indices [0..top_k) via fast receipt+trace_tx (1 = exact W_{B-1} causality; 0 = full block)",
+    )
     p.add_argument("--resume", action="store_true", help="Resume from checkpoint.json inside --out-dir")
     p.add_argument("--pack-tarball", type=Path, default=None, help="Pack offline transfer .tar.gz bundle")
     p.add_argument("--include-bin", type=Path, default=None, help="Optional loom-fuzz binary to include in tarball")
@@ -1702,6 +2288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fork_cache_dir=args.fork_cache_dir,
         lep_cache_dir=args.lep_cache_dir,
         workers=args.workers,
+        top_k=args.top_k,
         resume=args.resume,
     )
     print(json.dumps(asdict(stats), indent=2))

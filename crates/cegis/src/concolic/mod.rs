@@ -10,16 +10,17 @@
 //!   with grounded on-chain mapping `ite` chains and canonical `loom-graph@1` `UnsatCore` mapping.
 //! - [`search`]: `.lep`-ICFG-guided generational concolic search (`solve_skeleton_concolic`).
 
+pub mod econ_opt;
 pub mod inspector;
 pub mod search;
 pub mod solver;
 pub mod sym;
 
 pub use inspector::{
-    CallbackInvocation, ConcolicInspector, ConcolicSession, MappingQuery, PathBranch,
-    RootStepSymSpec, SymCallObs, SymSstoreObs,
+    CallbackInvocation, ConcolicInspector, ConcolicSession, InnerCallSymSpec, MappingQuery,
+    PathBranch, RootStepSymSpec, SymCallObs, SymSstoreObs,
 };
-pub use search::{solve_skeleton_concolic, IcfgDistances, MAX_CONCOLIC_FLIPS};
+pub use search::{seed_icfg_cache, solve_skeleton_concolic, IcfgDistances, MAX_CONCOLIC_FLIPS};
 pub use solver::{
     keccak_mapping_slot, map_pc_to_canonical_guard, solve_path_query, ConcolicModel,
     ExtraConstraint, GroundingContext, PathSolveOutcome,

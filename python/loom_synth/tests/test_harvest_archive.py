@@ -9,12 +9,25 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
+import unittest
 from pathlib import Path
 from typing import Any, Callable
 
+_PY_ROOT = str(Path(__file__).resolve().parents[2])
+if _PY_ROOT not in sys.path:
+    sys.path.insert(0, _PY_ROOT)
+
 from loom_synth.grammar import parse_skeleton, validate_against_graph
 from loom_synth.harvest_archive import (
+    ECRECOVER_PRECOMPILE,
+    MAX_APPROVE_UINT,
+    SEL_APPROVE,
+    SEL_TRANSFER,
+    SEL_TRANSFER_FROM,
+    SEL_WETH_DEPOSIT,
+    SEL_WETH_WITHDRAW,
     TRANSFER_TOPIC0,
     USDC_MAINNET,
     WETH_MAINNET,
@@ -23,6 +36,8 @@ from loom_synth.harvest_archive import (
     TxTrace,
     abstract_call_tree_to_lambda_evm,
     analyze_tx_value_extraction,
+    decompose_independent_cycles,
+    detect_attacker_coalition,
     extract_call_tree_topology,
     generate_ablated_skeletons,
     harvest_archive_range,
@@ -30,6 +45,7 @@ from loom_synth.harvest_archive import (
     parse_geth_call_tracer_block,
     parse_parity_trace_block,
     probe_archive_node,
+    trace_uses_ecrecover,
 )
 from loom_synth.sample_mainnet_rl import QuarantineIndex
 from loom_synth.schema import ExportedGraph
@@ -631,3 +647,288 @@ elif sub == "eval-cegis":
         assert any(n.startswith("manifests/") and n.endswith(".json") for n in names)
         assert any(n.startswith("code_cache/") and n.endswith(".hex") for n in names)
         assert f"bin/{mock_bin.name}" in names
+
+
+# =========================================================================
+# 5. Systemic Lifter Abstractions: Transitive Coalition, ecrecover Filter,
+#    Cycle Decomposition, Proxy ABI Inheritance, Trace-Derived Preconditions
+# =========================================================================
+
+
+def test_transitive_coalition_closure_handles_multihop_wrappers_without_false_positives() -> None:
+    eoa = "0x1111111111111111111111111111111111111111"
+    bot_proxy = "0x2222222222222222222222222222222222222222"
+    bot_exec = "0x3333333333333333333333333333333333333333"
+    victim = "0x4444444444444444444444444444444444444444"
+    pool = "0x5555555555555555555555555555555555555555"
+    tok_a = "0x6666666666666666666666666666666666666666"
+    tok_b = "0x7777777777777777777777777777777777777777"
+
+    # 2-hop attacker wrapper (EOA -> BotProxy -> BotExec -> [victim.init, victim.withdraw, EOA])
+    tx_2hop = TxTrace(
+        tx_hash="0x" + "21" * 32,
+        block_number=19_018_015,
+        tx_sender=eoa,
+        root=CallFrame(
+            "CALL", eoa, bot_proxy, "0xac9650d8", "0xac9650d8", 0, False,
+            children=[
+                CallFrame(
+                    "CALL", bot_proxy, bot_exec, "0x00000001", "0x00000001", 0, False,
+                    children=[
+                        CallFrame("CALL", bot_exec, victim, "0x399ae724", "0x399ae724", 0, False),
+                        CallFrame("CALL", bot_exec, victim, "0x9db5dbe4", "0x9db5dbe4", 0, False),
+                        CallFrame("CALL", bot_exec, eoa, None, "0x", 10**17, False),
+                    ],
+                )
+            ],
+        ),
+    )
+    assert detect_attacker_coalition(tx_2hop) == {eoa, bot_proxy, bot_exec}
+
+    # Single-child flash-swap bot (EOA -> Bot -> Pool -> Bot.callback -> [swap, repay]) with 0 STATICCALLs
+    tx_single_flash = TxTrace(
+        tx_hash="0x" + "24" * 32,
+        block_number=19_009_524,
+        tx_sender=eoa,
+        root=CallFrame(
+            "CALL", eoa, bot_exec, "0x9f4d2cc9", "0x9f4d2cc9", 0, False,
+            children=[
+                CallFrame(
+                    "CALL", bot_exec, pool, "0x128acb08", "0x128acb08", 0, False,
+                    children=[
+                        CallFrame(
+                            "CALL", pool, bot_exec, "0xfa461e33", "0xfa461e33", 0, False,
+                            children=[
+                                CallFrame("CALL", bot_exec, victim, "0xa515366a", "0xa515366a", 0, False),
+                            ],
+                        )
+                    ],
+                )
+            ],
+        ),
+    )
+    assert detect_attacker_coalition(tx_single_flash) == {eoa, bot_exec}
+
+    # Negative control 1: public Router -> Pair -> [TokenA.transfer, TokenB.transfer]
+    tx_router_pair = TxTrace(
+        tx_hash="0x" + "22" * 32,
+        block_number=19_018_015,
+        tx_sender=eoa,
+        root=CallFrame(
+            "CALL", eoa, bot_proxy, "0x38ed1739", "0x38ed1739", 0, False,
+            children=[
+                CallFrame(
+                    "CALL", bot_proxy, pool, "0x022c0d9f", "0x022c0d9f", 0, False,
+                    children=[
+                        CallFrame("CALL", pool, tok_a, SEL_TRANSFER, SEL_TRANSFER, 0, False),
+                        CallFrame("CALL", pool, tok_b, SEL_TRANSFER, SEL_TRANSFER, 0, False),
+                    ],
+                )
+            ],
+        ),
+    )
+    assert detect_attacker_coalition(tx_router_pair) == {eoa}
+
+    # Negative control 2: public Proxy -> DELEGATECALL Impl -> [burn, sendETH] (must NOT cross DELEGATECALL)
+    tx_pub_proxy = TxTrace(
+        tx_hash="0x" + "23" * 32,
+        block_number=21_008_883,
+        tx_sender=eoa,
+        root=CallFrame(
+            "CALL", eoa, victim, "0xddd5e1b2", "0xddd5e1b2", 0, False,
+            children=[
+                CallFrame(
+                    "DELEGATECALL", victim, bot_exec, "0xddd5e1b2", "0xddd5e1b2", 0, False,
+                    children=[
+                        CallFrame("CALL", victim, tok_a, "0x9dc29fac", "0x9dc29fac", 0, False),
+                        CallFrame("CALL", victim, eoa, None, "0x", 10**18, False),
+                    ],
+                )
+            ],
+        ),
+    )
+    assert detect_attacker_coalition(tx_pub_proxy) == {eoa}
+
+
+def test_ecrecover_prefilter_and_independent_cycle_decomposition() -> None:
+    eoa = "0x1111111111111111111111111111111111111111"
+    bot = "0x2222222222222222222222222222222222222222"
+    pool0 = "0x3333333333333333333333333333333333333333"
+    rfq = "0x4444444444444444444444444444444444444444"
+    pool1 = "0x5555555555555555555555555555555555555555"
+    pool2 = "0x6666666666666666666666666666666666666666"
+
+    cycle0_rfq = CallFrame(
+        "CALL", bot, pool0, "0x022c0d9f", "0x022c0d9f", 0, False,
+        children=[
+            CallFrame(
+                "CALL", pool0, bot, "0x10d1e85c", "0x10d1e85c", 0, False,
+                children=[
+                    CallFrame(
+                        "CALL", bot, rfq, "0xf497df75", "0xf497df75", 0, False,
+                        children=[
+                            CallFrame("STATICCALL", rfq, ECRECOVER_PRECOMPILE, None, "0x", 0, False),
+                        ],
+                    )
+                ],
+            )
+        ],
+    )
+    cycle1_pure = CallFrame(
+        "CALL", bot, pool1, "0x022c0d9f", "0x022c0d9f", 0, False,
+        children=[
+            CallFrame(
+                "CALL", pool1, bot, "0x10d1e85c", "0x10d1e85c", 0, False,
+                children=[
+                    CallFrame("CALL", bot, pool2, "0x128acb08", "0x128acb08", 0, False),
+                ],
+            )
+        ],
+    )
+    batched_tx = TxTrace(
+        tx_hash="0x" + "31" * 32,
+        block_number=21_001_584,
+        tx_sender=eoa,
+        root=CallFrame("CALL", eoa, bot, "0x01000302", "0x01000302", 0, False, children=[cycle0_rfq, cycle1_pure]),
+    )
+    coal = detect_attacker_coalition(batched_tx)
+    assert coal == {eoa, bot}
+    cycles = decompose_independent_cycles(batched_tx, sorted(coal))
+    assert len(cycles) == 2
+    assert trace_uses_ecrecover(cycles[0].root) is True
+    assert trace_uses_ecrecover(cycles[1].root) is False
+    # Minimal per-cycle topology of Cycle 1 excludes Cycle 0's pool0 & rfq!
+    c1_addrs = {a for a, _ in extract_call_tree_topology(cycles[1], sorted(coal))[0]}
+    assert pool1 in c1_addrs and pool2 in c1_addrs
+    assert pool0 not in c1_addrs and rfq not in c1_addrs
+
+
+def test_proxy_abi_inheritance_and_trace_derived_approve_and_weth_closure() -> None:
+    eoa = "0x1111111111111111111111111111111111111111"
+    bot = "0x2222222222222222222222222222222222222222"
+    pool = "0x3333333333333333333333333333333333333333"
+    router = "0x4444444444444444444444444444444444444444"
+    tok_proxy = "0x5555555555555555555555555555555555555555"
+    tok_impl = "0x6666666666666666666666666666666666666666"
+
+    # Graph where `tok_proxy` (c2) has NO entries of its own; its `tok_impl` (c3) has ERC20 ABI entries.
+    graph_dict: dict[str, Any] = {
+        "contracts": [
+            {"id": 0, "address": pool, "entries": [{"selector": "0x128acb08", "params": [{"ty": "address"}, {"ty": "bool"}, {"ty": "int256"}, {"ty": "uint160"}, {"ty": "bytes"}]}]},
+            {"id": 1, "address": router, "entries": [{"selector": "0xa515366a", "params": [{"ty": "address"}, {"ty": "uint256"}]}]},
+            {"id": 2, "address": tok_proxy, "entries": []},
+            {"id": 3, "address": tok_impl, "entries": [
+                {"selector": SEL_APPROVE, "params": [{"ty": "address"}, {"ty": "uint256"}]},
+                {"selector": SEL_TRANSFER, "params": [{"ty": "address"}, {"ty": "uint256"}]},
+                {"selector": SEL_TRANSFER_FROM, "params": [{"ty": "address"}, {"ty": "address"}, {"ty": "uint256"}]},
+            ]},
+            {"id": 4, "address": WETH_MAINNET, "entries": [
+                {"selector": SEL_WETH_DEPOSIT, "params": []},
+                {"selector": SEL_TRANSFER, "params": [{"ty": "address"}, {"ty": "uint256"}]},
+                {"selector": SEL_WETH_WITHDRAW, "params": [{"ty": "uint256"}]},
+            ]},
+        ],
+        "nodes": [
+            {"id": 1, "kind": "CallSite", "contract": 0, "selector": "0x128acb08", "call_site": 0},
+            {"id": 2, "kind": "CallSite", "contract": 1, "selector": "0xa515366a", "call_site": 0},
+            {"id": 3, "kind": "CallSite", "contract": 3, "selector": SEL_TRANSFER, "call_site": 0},
+            {"id": 4, "kind": "CallSite", "contract": 4, "selector": SEL_TRANSFER, "call_site": 0},
+            {"id": 5, "kind": "CallSite", "contract": 4, "selector": SEL_WETH_WITHDRAW, "call_site": 0},
+        ],
+        "edges": [],
+    }
+
+    # Case A: Flash-swap receives WETH first (no WETH.deposit needed!), and inside callback `router`
+    # calls `tok_proxy.transferFrom(bot, router, amt)` via DELEGATECALL to `tok_impl` -> auto-inserts `c2.approve(c1, MAX)`!
+    cd_swap = "0x128acb08" + _pad_word_addr(bot) + _pad_word_u256(1) + _pad_word_u256(1000) + _pad_word_u256(9999) + _pad_word_u256(0xa0)
+    cd_weth_in = SEL_TRANSFER + _pad_word_addr(bot) + _pad_word_u256(5000)
+    cd_router = "0xa515366a" + _pad_word_addr(tok_proxy) + _pad_word_u256(1000)
+    cd_tf = SEL_TRANSFER_FROM + _pad_word_addr(bot) + _pad_word_addr(router) + _pad_word_u256(1000)
+    cd_weth_wd = SEL_WETH_WITHDRAW + _pad_word_u256(500)
+
+    root_flash = CallFrame(
+        "CALL", eoa, bot, "0xdeadbeef", "0xdeadbeef", 0, False,
+        children=[
+            CallFrame(
+                "CALL", bot, pool, "0x128acb08", cd_swap, 0, False,
+                children=[
+                    CallFrame("CALL", pool, WETH_MAINNET, SEL_TRANSFER, cd_weth_in, 0, False),
+                    CallFrame(
+                        "CALL", pool, bot, "0xfa461e33", "0xfa461e33", 0, False,
+                        children=[
+                            CallFrame(
+                                "CALL", bot, router, "0xa515366a", cd_router, 0, False,
+                                children=[
+                                    CallFrame(
+                                        "CALL", router, tok_proxy, SEL_TRANSFER_FROM, cd_tf, 0, False,
+                                        children=[
+                                            CallFrame("DELEGATECALL", tok_proxy, tok_impl, SEL_TRANSFER_FROM, cd_tf, 0, False),
+                                        ],
+                                    )
+                                ],
+                            ),
+                            CallFrame("CALL", bot, WETH_MAINNET, SEL_WETH_WITHDRAW, cd_weth_wd, 0, False),
+                        ],
+                    ),
+                ],
+            )
+        ],
+    )
+    sk_src, sk_dict = abstract_call_tree_to_lambda_evm(root_flash, graph_dict, attacker_addrs={eoa, bot})
+    # No spurious WETH.deposit because pool transferred WETH to bot BEFORE WETH.withdraw!
+    assert SEL_WETH_DEPOSIT not in sk_src
+    # Trace-derived ERC20.approve(c1, MAX) automatically inserted inside splice body right before router call!
+    body = sk_dict["steps"][0]["body"]
+    assert body[0]["contract"] == 2 and body[0]["selector"] == SEL_APPROVE
+    assert body[0]["args"] == [{"kind": "contract", "id": 1}, {"kind": "uint", "value": MAX_APPROVE_UINT}]
+    assert body[1]["contract"] == 1 and body[1]["selector"] == "0xa515366a"
+    # Single canonical principal (`callback`) used consistently.
+    assert "attacker" not in sk_src and "callback" in sk_src
+
+    # Case B: Capital-funded sequence spending WETH at step index 2 (past old `steps[:2]` cutoff!)
+    # MUST causally prepend `WETH.deposit{value=?v0}()`.
+    cd_tok_tr = SEL_TRANSFER + _pad_word_addr(pool) + _pad_word_u256(777)
+    cd_weth_out = SEL_TRANSFER + _pad_word_addr(pool) + _pad_word_u256(2000)
+    root_cap = CallFrame(
+        "CALL", eoa, bot, "0xdeadbeef", "0xdeadbeef", 0, False,
+        children=[
+            CallFrame("CALL", bot, tok_proxy, SEL_TRANSFER, cd_tok_tr, 0, False, children=[
+                CallFrame("DELEGATECALL", tok_proxy, tok_impl, SEL_TRANSFER, cd_tok_tr, 0, False),
+            ]),
+            CallFrame("CALL", bot, router, "0xa515366a", cd_router, 0, False),
+            CallFrame("CALL", bot, WETH_MAINNET, SEL_TRANSFER, cd_weth_out, 0, False),
+        ],
+    )
+    sk_cap_src, sk_cap_dict = abstract_call_tree_to_lambda_evm(root_cap, graph_dict, attacker_addrs={eoa, bot})
+    assert sk_cap_dict["steps"][0]["contract"] == 4
+    assert sk_cap_dict["steps"][0]["selector"] == SEL_WETH_DEPOSIT
+    assert sk_cap_dict["steps"][0]["value"]["kind"] == "hole"
+    # Proxy ABI inheritance gave `tok_proxy.transfer` exact 2-arg layout (c0, ?x0)!
+    assert sk_cap_dict["steps"][1]["contract"] == 2 and len(sk_cap_dict["steps"][1]["args"]) == 2
+    assert "callback" not in sk_cap_src
+
+
+class HarvestArchiveUnitSuite(unittest.TestCase):
+    """Exposes module-level `test_*` functions to `python3 -m unittest discover`."""
+
+
+def _bind_unittest_methods() -> None:
+    for name, fn in sorted(globals().items()):
+        if not (name.startswith("test_") and callable(fn)):
+            continue
+        sig = inspect.signature(fn)
+
+        def _make_method(func: object = fn, needs_tmp: bool = "tmp_path" in sig.parameters):  # type: ignore[misc]
+            def _method(self: unittest.TestCase) -> None:
+                if needs_tmp:
+                    with tempfile.TemporaryDirectory() as td:
+                        func(Path(td))  # type: ignore[operator]
+                else:
+                    func()  # type: ignore[operator]
+
+            return _method
+
+        setattr(HarvestArchiveUnitSuite, name, _make_method())
+
+
+_bind_unittest_methods()

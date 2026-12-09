@@ -18,6 +18,14 @@ use crate::vm::db::CegisDb;
 
 /// Canonical Ethereum Mainnet WETH9 address.
 pub const MAINNET_WETH: Address = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+/// Canonical Ethereum Mainnet blue-chip ERC-20 numeraire tokens (WETH, USDC, USDT, DAI, WBTC).
+pub const CANONICAL_BLUECHIP_TOKENS: &[Address] = &[
+    MAINNET_WETH,
+    address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"), // USDC
+    address!("dAC17F958D2ee523a2206206994597C13D831ec7"), // USDT
+    address!("6B175474E89094C44Da98b954EedeAC495271d0F"), // DAI
+    address!("2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"), // WBTC
+];
 /// Canonical Ethereum Mainnet Uniswap V2 Factory (read-only liquidation price anchor).
 pub const MAINNET_UNIV2_FACTORY: Address = address!("5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f");
 

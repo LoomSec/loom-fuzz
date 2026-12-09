@@ -98,6 +98,16 @@ pub struct SymSstoreObs {
     pub branch_prefix_len: usize,
 }
 
+/// Specification of symbolic vs concrete inputs for one inner call executed by `callback_addr`.
+#[derive(Clone, Debug)]
+pub struct InnerCallSymSpec {
+    pub sym_step_id: u32,
+    pub concrete_calldata: Vec<u8>,
+    pub mutable_mask: Vec<bool>,
+    pub sym_callvalue: bool,
+    pub concrete_callvalue: U256,
+}
+
 /// Specification of symbolic vs concrete inputs for one top-level transaction step.
 #[derive(Clone, Debug)]
 pub struct RootStepSymSpec {
@@ -113,6 +123,8 @@ pub struct RootStepSymSpec {
     pub concrete_timestamp: u64,
     pub sym_block_number: bool,
     pub concrete_block_number: u64,
+    /// Pre-order symbolic specs for inner calls executed by `callback_addr` during this step.
+    pub inner_calls: Vec<InnerCallSymSpec>,
 }
 
 /// Symbolic log record captured during a step `(step, contract, topics, data_bytes)`.
@@ -272,6 +284,7 @@ struct ConcolicFrame {
     storage_undo: Vec<((Address, U256), Option<SymId>)>,
     transient_undo: Vec<((Address, U256), Option<SymId>)>,
     sym_write_mark: usize,
+    inner_call_cursor_mark: usize,
 }
 
 fn selector_from_bytes(input: &[u8]) -> u32 {
@@ -287,6 +300,7 @@ fn selector_from_bytes(input: &[u8]) -> u32 {
 pub struct ConcolicInspector<'a> {
     pub session: &'a mut ConcolicSession,
     root_spec: RootStepSymSpec,
+    inner_call_cursor: usize,
     victim_code_addr: Address,
     victim_storage_addr: Address,
     callback_addr: Address,
@@ -354,6 +368,7 @@ impl<'a> ConcolicInspector<'a> {
         Self {
             session,
             root_spec,
+            inner_call_cursor: 0,
             victim_code_addr,
             victim_storage_addr,
             callback_addr,
@@ -551,6 +566,14 @@ impl<CTX: ContextTr> Inspector<CTX> for ConcolicInspector<'_> {
             || (inputs.target_address == self.victim_storage_addr
                 && self.victim_code_addr == self.victim_storage_addr);
 
+        let is_callback_inner_call = parent_depth > 0
+            && inputs.caller == self.callback_addr
+            && matches!(inputs.scheme, CallScheme::Call)
+            && self
+                .frames
+                .last()
+                .is_some_and(|f| f.code_addr == self.callback_addr);
+
         let (calldata, callvalue_sym, parent_ret_off, parent_ret_size) = if parent_depth == 0 {
             let val_sym = if self.root_spec.sym_callvalue {
                 self.session.arena.call_value(self.step_index)
@@ -569,6 +592,34 @@ impl<CTX: ContextTr> Inspector<CTX> for ConcolicInspector<'_> {
                 val_sym,
                 0,
                 0,
+            )
+        } else if is_callback_inner_call
+            && self.inner_call_cursor < self.root_spec.inner_calls.len()
+        {
+            let spec = self.root_spec.inner_calls[self.inner_call_cursor].clone();
+            self.inner_call_cursor += 1;
+            let val_sym = if spec.sym_callvalue {
+                self.session.arena.call_value(spec.sym_step_id)
+            } else {
+                self.session.arena.const_u256(spec.concrete_callvalue)
+            };
+            let (ret_off, ret_size) = match pending {
+                Some(p) => (p.ret_off, p.ret_size),
+                None => (
+                    inputs.return_memory_offset.start,
+                    inputs.return_memory_offset.len(),
+                ),
+            };
+            (
+                CalldataOverlay::Root {
+                    step: spec.sym_step_id,
+                    concrete: spec.concrete_calldata,
+                    mutable_mask: spec.mutable_mask,
+                    sym_overrides: BTreeMap::new(),
+                },
+                val_sym,
+                ret_off,
+                ret_size,
             )
         } else if let Some(p) = pending {
             let val_sym = if p.is_static {
@@ -640,6 +691,7 @@ impl<CTX: ContextTr> Inspector<CTX> for ConcolicInspector<'_> {
             storage_undo: Vec::new(),
             transient_undo: Vec::new(),
             sym_write_mark: self.session.sym_storage_writes.len(),
+            inner_call_cursor_mark: self.inner_call_cursor,
         });
         None
     }
@@ -674,6 +726,7 @@ impl<CTX: ContextTr> Inspector<CTX> for ConcolicInspector<'_> {
             self.session
                 .sym_storage_writes
                 .truncate(finished.sym_write_mark);
+            self.inner_call_cursor = finished.inner_call_cursor_mark;
         }
 
         let mut ret_sym = finished.pending_return_sym.unwrap_or_default();
@@ -776,6 +829,7 @@ impl<CTX: ContextTr> Inspector<CTX> for ConcolicInspector<'_> {
             storage_undo: Vec::new(),
             transient_undo: Vec::new(),
             sym_write_mark: self.session.sym_storage_writes.len(),
+            inner_call_cursor_mark: self.inner_call_cursor,
         });
         None
     }
@@ -816,6 +870,7 @@ impl<CTX: ContextTr> Inspector<CTX> for ConcolicInspector<'_> {
                 self.session
                     .sym_storage_writes
                     .truncate(finished.sym_write_mark);
+                self.inner_call_cursor = finished.inner_call_cursor_mark;
             }
         }
     }

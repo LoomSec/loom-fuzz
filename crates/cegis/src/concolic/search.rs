@@ -2,17 +2,19 @@
 //!
 //! Replaces static `.lep -> SMT` unrolling with exact byte-level concolic symbolic
 //! execution directly inside `revm 42`:
-//! 1. Precomputes bidirectional `.lep` `ExactIcfg` distances (`d_pre` to `target_pcs`,
-//!    `d_post` to normal halts `{STOP, RETURN, SELFDESTRUCT}` excluding `REVERT`/`INVALID`).
-//! 2. Seeds valid recursive Solidity ABI concrete inputs (`Bytes` / `Array` / `Tuple`).
-//! 3. Runs SAGE-style generational branch negation (up to `MAX_FLIPS = 24`) via `QF_ABV`
+//! 1. Precomputes/lazily caches bidirectional `.lep` `ExactIcfg` distances across all touched
+//!    contracts (`d_pre` to `target_pcs` for `LoomHit`, `d_post` to normal halts excluding
+//!    `REVERT`/`INVALID` for all contracts).
+//! 2. Seeds valid recursive Solidity ABI concrete inputs (`Bytes` / `Array` / `Tuple`),
+//!    preserving full symbolic visibility for BOTH top-level calls AND `Step::Splice` inner calls.
+//! 3. Runs SAGE-style generational branch negation (up to `MAX_CONCOLIC_FLIPS = 24`) via `QF_ABV`
 //!    Z3/Yices, confirming every witness live in `revm 42` (0% `sat_spurious` by construction).
-//! 4. Automatically adds exact non-degeneracy predicates (`target > 0x0a`, `sstore_new != old`)
-//!    when a non-reverting trace reaches the target with a degenerate witness.
+//! 4. Pairs SMT guard solving with the unified bilevel continuous optimizer (`econ_opt`)
+//!    strictly budgeted within `cfg.smt_timeout` for `GoalSpec::Econ`.
 
 use alloy_primitives::{keccak256, Address, Bytes, TxKind, B256, I256, U256};
 use dashmap::DashMap;
-use loom_fuzz_bridge::{build_exact_cfg, ExactIcfg, FunctionAbi};
+use loom_fuzz_bridge::{load_exact_icfg_cached, AbiType, ExactIcfg, FunctionAbi};
 use revm::bytecode::opcode;
 use revm::context::{BlockEnv, CfgEnv, Context, ContextTr, TxEnv};
 use revm::context_interface::result::{ExecutionResult, HaltReason, SuccessReason};
@@ -30,27 +32,27 @@ use crate::calculus::{
     SkeletonProgram, Step,
 };
 use crate::cegis_loop::{CegisConfig, EvalVerdict, SkeletonEvalResult};
+use crate::concolic::econ_opt::optimize_econ_bilevel;
 use crate::concolic::inspector::{
-    CallbackInvocation, ConcolicInspector, ConcolicSession, PathBranch, RootStepSymSpec,
+    CallbackInvocation, ConcolicInspector, ConcolicSession, InnerCallSymSpec, PathBranch,
+    RootStepSymSpec,
 };
 use crate::concolic::solver::{
     map_pc_to_canonical_guard, solve_path_query, ConcolicModel, ExtraConstraint, GroundingContext,
     PathSolveOutcome,
 };
-use crate::concolic::sym::SymId;
+use crate::concolic::sym::{SymArena, SymBinOp, SymExpr, SymId, SymUnOp};
 use crate::smt::{SmtModel, SmtSolver, UnsatCore, UnsatGuard};
 use crate::types::{
     ContractUnrollView, Deployment, DiagnosticTrace, OutcomeKind, TxSequence, TxStep,
     FALLBACK_SELECTOR,
 };
-use crate::vm::bytecode::{materialize_callback_contract_multiword, MaterializedInnerCall};
+use crate::vm::bytecode::{materialize_callback_contract_staged, MaterializedInnerCall};
 use crate::vm::db::{BaseState, CegisDb};
 use crate::vm::econ::{
     eval_terminal_econ_delta, snapshot_initial_equity, TerminalEconReport, MAINNET_WETH,
 };
-use crate::vm::materialize::{
-    abi_layout_for_fn_with_dyn_len, encode_abi_words, MaterializedWitness,
-};
+use crate::vm::materialize::{abi_layout_for_fn_with_dyn_len, MaterializedWitness};
 
 type ExecCtx = MainnetContext<CegisDb>;
 
@@ -62,6 +64,15 @@ const MAX_CONCOLIC_EXECS: usize = 40;
 
 static ICFG_CACHE: OnceLock<DashMap<B256, Arc<ExactIcfg>>> = OnceLock::new();
 
+/// Pre-seeds the in-process `ExactIcfg` cache (e.g. from already-loaded `AnalysisBundle` units)
+/// so concolic search never re-runs `ExactBuilder::build` for bundle contracts.
+pub fn seed_icfg_cache(codehash: [u8; 32], icfg: ExactIcfg) {
+    let cache = ICFG_CACHE.get_or_init(DashMap::new);
+    cache
+        .entry(B256::from(codehash))
+        .or_insert_with(|| Arc::new(icfg));
+}
+
 fn cached_exact_icfg(runtime_code: &[u8]) -> Option<Arc<ExactIcfg>> {
     if runtime_code.is_empty() {
         return None;
@@ -71,13 +82,12 @@ fn cached_exact_icfg(runtime_code: &[u8]) -> Option<Arc<ExactIcfg>> {
     if let Some(existing) = cache.get(&hash) {
         return Some(existing.clone());
     }
-    let cfg = build_exact_cfg(runtime_code).ok()?;
-    let icfg = Arc::new(ExactIcfg::from_cfg(&cfg, runtime_code.len()));
+    let icfg = Arc::new(load_exact_icfg_cached(runtime_code, None).ok()?);
     cache.insert(hash, icfg.clone());
     Some(icfg)
 }
 
-/// Bidirectional `.lep` `ExactIcfg` distance oracle for a victim contract.
+/// Bidirectional `.lep` `ExactIcfg` distance oracle for a contract.
 #[derive(Clone, Debug, Default)]
 pub struct IcfgDistances {
     /// Shortest directed ICFG distance from `pc` to any `target_pc` (`u32::MAX` if unreachable).
@@ -195,6 +205,29 @@ impl IcfgDistances {
     }
 }
 
+/// Lazy multi-contract `IcfgDistances` cache so branch ranking guides revert avoidance
+/// across ALL contracts touched by a multi-step `GoalSpec::Econ` sequence.
+struct MultiIcfgOracle<'a> {
+    base: &'a BaseState,
+    by_addr: FxHashMap<Address, IcfgDistances>,
+}
+
+impl<'a> MultiIcfgOracle<'a> {
+    fn new(base: &'a BaseState, victim_addr: Address, target_pcs: &[u32]) -> Self {
+        let mut by_addr = FxHashMap::default();
+        let victim_code = fetch_runtime_code(base, victim_addr);
+        by_addr.insert(victim_addr, IcfgDistances::build(&victim_code, target_pcs));
+        Self { base, by_addr }
+    }
+
+    fn get_or_build(&mut self, addr: Address) -> &IcfgDistances {
+        self.by_addr.entry(addr).or_insert_with(|| {
+            let code = fetch_runtime_code(self.base, addr);
+            IcfgDistances::build(&code, &[])
+        })
+    }
+}
+
 fn reverse_bfs(
     rev_adj: &FxHashMap<u32, Vec<u32>>,
     seeds: &[u32],
@@ -227,47 +260,76 @@ fn reverse_bfs(
     dist
 }
 
+/// Typed metadata for one symbolic calldata hole word.
 #[derive(Clone, Debug)]
-struct CompiledTxPlan {
-    skeleton_step_idx: u32,
-    mutable_mask: Vec<bool>,
-    hole_bindings: Vec<(String, usize)>,
-    value_hole: Option<String>,
-    timestamp_hole: Option<String>,
-    block_hole: Option<String>,
-    let_arg_refs: Vec<(usize, String)>,
-    let_value_ref: Option<String>,
+pub(crate) struct HoleMeta {
+    pub name: String,
+    pub offset: usize,
+    pub is_signed: bool,
+    pub is_dynamic_bytes: bool,
 }
 
 #[derive(Clone, Debug)]
-struct LetBindingPlan {
-    after_tx_idx: usize,
-    name: String,
-    source: LetSource,
+pub(crate) struct CompiledInnerCallPlan {
+    pub stage_idx: usize,
+    pub call_idx: usize,
+    /// Pre-order index of this inner call among all callback-emitted calls during its outer tx step.
+    pub step_inner_idx: usize,
+    /// Unified virtual step id used in `SymExpr::CalldataByte`/`CallValue` & `ConcolicModel`.
+    pub sym_step_id: u32,
+    pub mutable_mask: Vec<bool>,
+    pub holes: Vec<HoleMeta>,
+    pub value_hole: Option<String>,
 }
 
 #[derive(Clone, Debug)]
-struct CompiledSkeletonPlan {
-    tx_plans: Vec<CompiledTxPlan>,
-    let_plans: Vec<LetBindingPlan>,
-    needs_callback_deploy: bool,
-    inner_calls: Vec<MaterializedInnerCall>,
+pub(crate) struct CompiledTxPlan {
+    pub skeleton_step_idx: u32,
+    pub is_splice: bool,
+    pub mutable_mask: Vec<bool>,
+    pub holes: Vec<HoleMeta>,
+    pub value_hole: Option<String>,
+    pub timestamp_hole: Option<String>,
+    pub block_hole: Option<String>,
+    pub let_arg_refs: Vec<(usize, String)>,
+    pub let_value_ref: Option<String>,
+    /// Pre-order indices into `CompiledSkeletonPlan::inner_call_plans`.
+    pub inner_plan_indices: Vec<usize>,
+    /// Post-order indices into `CompiledSkeletonPlan::inner_call_plans` (children before parent splice).
+    pub inner_post_order: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LetBindingPlan {
+    pub after_tx_idx: usize,
+    pub name: String,
+    pub source: LetSource,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledSkeletonPlan {
+    pub tx_plans: Vec<CompiledTxPlan>,
+    pub let_plans: Vec<LetBindingPlan>,
+    pub needs_callback_deploy: bool,
+    pub inner_call_plans: Vec<CompiledInnerCallPlan>,
     /// Maps skeleton step index -> executable tx index (for `LetSource::Ret/Log`).
-    skel_to_tx_idx: BTreeMap<u32, usize>,
+    pub skel_to_tx_idx: BTreeMap<u32, usize>,
 }
 
-/// Concrete multi-transaction input candidate mutated directly by Z3 byte patches.
+/// Concrete multi-transaction input candidate mutated directly by Z3 byte patches and `econ_opt`.
 #[derive(Clone, Debug)]
-struct ConcolicInput {
-    steps: Vec<TxStep>,
+pub(crate) struct ConcolicInput {
+    pub steps: Vec<TxStep>,
+    /// Staged inner calls embedded in the materialized `Step::Splice` callback contract.
+    pub inner_stages: Vec<Vec<MaterializedInnerCall>>,
     /// Multi-word return values per callback selector (`None` = fallback).
-    callback_returns: BTreeMap<Option<u32>, Vec<U256>>,
+    pub callback_returns: BTreeMap<Option<u32>, Vec<U256>>,
     /// Per `(step_idx, call_site)` solved word 0 (for `SmtModel::callback_returns`).
-    callback_site_word0: BTreeMap<(u32, u32), U256>,
+    pub callback_site_word0: BTreeMap<(u32, u32), U256>,
 }
 
 impl ConcolicInput {
-    fn materialize_witness(
+    pub(crate) fn materialize_witness(
         &self,
         plan: &CompiledSkeletonPlan,
         attacker: Address,
@@ -284,7 +346,7 @@ impl ConcolicInput {
                 }
             }
             let runtime =
-                materialize_callback_contract_multiword(&plan.inner_calls, &sel_rets, &fb_ret);
+                materialize_callback_contract_staged(&self.inner_stages, &sel_rets, &fb_ret);
             deployments.push(Deployment {
                 address: callback_addr,
                 runtime: Bytes::from(runtime),
@@ -311,8 +373,8 @@ impl ConcolicInput {
     ) -> Self {
         let mut next = self.clone();
 
-        for (&step_idx, patches) in &model.calldata_patches {
-            let idx = step_idx as usize;
+        for (&sym_step_id, patches) in &model.calldata_patches {
+            let idx = sym_step_id as usize;
             if let (Some(tx), Some(tp)) = (next.steps.get_mut(idx), plan.tx_plans.get(idx)) {
                 for (&off, &byte) in patches {
                     let is_mut = tp.mutable_mask.get(off).copied().unwrap_or(false);
@@ -320,14 +382,45 @@ impl ConcolicInput {
                         tx.calldata[off] = byte;
                     }
                 }
+            } else if let Some(icp) = plan
+                .inner_call_plans
+                .iter()
+                .find(|p| p.sym_step_id == sym_step_id)
+            {
+                if let Some(ic) = next
+                    .inner_stages
+                    .get_mut(icp.stage_idx)
+                    .and_then(|st| st.get_mut(icp.call_idx))
+                {
+                    for (&off, &byte) in patches {
+                        let is_mut = icp.mutable_mask.get(off).copied().unwrap_or(false);
+                        if is_mut && off < ic.calldata.len() {
+                            ic.calldata[off] = byte;
+                        }
+                    }
+                }
             }
         }
 
-        for (&step_idx, &val) in &model.call_values {
-            let idx = step_idx as usize;
+        for (&sym_step_id, &val) in &model.call_values {
+            let idx = sym_step_id as usize;
             if let (Some(tx), Some(tp)) = (next.steps.get_mut(idx), plan.tx_plans.get(idx)) {
                 if tp.value_hole.is_some() {
                     tx.value = val;
+                }
+            } else if let Some(icp) = plan
+                .inner_call_plans
+                .iter()
+                .find(|p| p.sym_step_id == sym_step_id)
+            {
+                if icp.value_hole.is_some() {
+                    if let Some(ic) = next
+                        .inner_stages
+                        .get_mut(icp.stage_idx)
+                        .and_then(|st| st.get_mut(icp.call_idx))
+                    {
+                        ic.value = val;
+                    }
                 }
             }
         }
@@ -386,10 +479,10 @@ impl ConcolicInput {
             let Some(tx) = self.steps.get(idx) else {
                 continue;
             };
-            for (hole_name, off) in &tp.hole_bindings {
-                if off + 32 <= tx.calldata.len() {
-                    let word = U256::from_be_slice(&tx.calldata[*off..*off + 32]);
-                    holes.insert(hole_name.clone(), word);
+            for h in &tp.holes {
+                if h.offset + 32 <= tx.calldata.len() {
+                    let word = U256::from_be_slice(&tx.calldata[h.offset..h.offset + 32]);
+                    holes.insert(h.name.clone(), word);
                 }
             }
             if let Some(ref vh) = tp.value_hole {
@@ -400,6 +493,24 @@ impl ConcolicInput {
             }
             if let Some(ref bh) = tp.block_hole {
                 holes.insert(bh.clone(), U256::from(tx.block_delta));
+            }
+        }
+        for icp in &plan.inner_call_plans {
+            let Some(ic) = self
+                .inner_stages
+                .get(icp.stage_idx)
+                .and_then(|st| st.get(icp.call_idx))
+            else {
+                continue;
+            };
+            for h in &icp.holes {
+                if h.offset + 32 <= ic.calldata.len() {
+                    let word = U256::from_be_slice(&ic.calldata[h.offset..h.offset + 32]);
+                    holes.insert(h.name.clone(), word);
+                }
+            }
+            if let Some(ref vh) = icp.value_hole {
+                holes.insert(vh.clone(), ic.value);
             }
         }
         SmtModel {
@@ -444,6 +555,7 @@ where
     }
 
     let contract_addrs: Vec<Address> = contracts.iter().map(|c| c.address).collect();
+    let is_econ_goal = matches!(prog.goal, GoalSpec::Econ { .. });
     let (victim_addr, hit_sel, target_pcs) = match &prog.goal {
         GoalSpec::LoomHit {
             contract,
@@ -464,9 +576,8 @@ where
         }
     };
 
-    // Precompute exact bidirectional `.lep` ICFG distances for the victim contract.
-    let victim_code = fetch_runtime_code(&base, victim_addr);
-    let icfg_dist = IcfgDistances::build(&victim_code, &target_pcs);
+    // Lazy multi-contract `.lep` `ExactIcfg` distance oracle (guides revert avoidance across all contracts).
+    let mut icfg_oracle = MultiIcfgOracle::new(&base, victim_addr, &target_pcs);
 
     // Pre-collect on-chain candidate mapping keys for grounded `SymbolicSload` ite chains.
     let candidate_keys_by_addr =
@@ -479,9 +590,12 @@ where
     }
 
     let has_dyn_abi = skeleton_has_dynamic_abi(prog, abis);
-    let dyn_lens: &[usize] = if has_dyn_abi { &[1, 2, 0] } else { &[1] };
+    // Unified dynamic length sweep: `Step::Splice` always allocates `dyn_elem_len.max(1)` so
+    // splice callbacks trigger on pass 0 while non-splice `Step::Call`s start at `0`.
+    let dyn_lens: &[usize] = if has_dyn_abi { &[0, 1, 2] } else { &[1] };
 
-    let total_smt_budget = cfg.smt_timeout.max(Duration::from_millis(500));
+    let search_started = Instant::now();
+    let total_budget = cfg.smt_timeout.max(Duration::from_millis(500));
     let mut total_smt_ms = 0.0f64;
     let mut total_revm_ms = 0.0f64;
     let mut total_flips_used = 0usize;
@@ -489,15 +603,27 @@ where
 
     let mut best_unsat_core: Option<UnsatCore> = None;
     let mut best_trace: Option<DiagnosticTrace> = None;
+    let mut best_econ: Option<TerminalEconReport> = None;
     let mut best_trace_score: (bool, usize) = (false, 0);
 
     for (len_idx, &dyn_elem_len) in dyn_lens.iter().enumerate() {
         if total_flips_used >= MAX_CONCOLIC_FLIPS
             || total_execs >= MAX_CONCOLIC_EXECS
-            || Duration::from_secs_f64(total_smt_ms / 1000.0) >= total_smt_budget
+            || search_started.elapsed() >= total_budget
         {
             break;
         }
+        // Give pass 0 (`dyn_elem_len = 0` for Call, `1` for Splice — the standard non-nested layout)
+        // 75% of the total budget so `revm` optimization never evicts pass 0 prematurely.
+        let len_budget = if !has_dyn_abi {
+            total_budget
+        } else {
+            match len_idx {
+                0 => total_budget.mul_f64(0.75),
+                1 => total_budget.mul_f64(0.90),
+                _ => total_budget,
+            }
+        };
 
         let (plan, init_input) = match compile_skeleton_plan(
             prog,
@@ -535,6 +661,12 @@ where
             MAX_CONCOLIC_FLIPS
         };
 
+        let needed_cb_stages = init_input
+            .inner_stages
+            .iter()
+            .filter(|s| !s.is_empty())
+            .count();
+
         // Priority worklist: smaller `(tier, dist, seq_id)` popped first via `Reverse`.
         let mut queue: BinaryHeap<QueueEntry> = BinaryHeap::new();
         let mut next_q_seq = 0usize;
@@ -546,11 +678,15 @@ where
         next_q_seq += 1;
 
         let mut global_visited: BTreeSet<(Address, u32)> = BTreeSet::new();
-        let mut tried_flips: BTreeSet<(u32, Address, u32, bool, usize)> = BTreeSet::new();
+        let mut tried_flips: BTreeSet<(u64, u32, Address, u32, bool)> = BTreeSet::new();
+        let mut flip_pc_counts: FxHashMap<(u32, Address, u32, bool), usize> = FxHashMap::default();
         let mut expanded_cb_sizes: BTreeSet<(Option<u32>, usize)> = BTreeSet::new();
 
+        let mut best_econ_frontier: (usize, usize, usize) = (0, 0, 0);
+        let mut ran_init_opt = false;
+
         while let Some(node) = queue.pop() {
-            if total_execs >= MAX_CONCOLIC_EXECS {
+            if total_execs >= MAX_CONCOLIC_EXECS || search_started.elapsed() >= len_budget {
                 break;
             }
             total_execs += 1;
@@ -572,6 +708,15 @@ where
                 cfg,
             );
             total_revm_ms += revm_t0.elapsed().as_secs_f64() * 1000.0;
+
+            if let Some(ref e) = exec_out.econ {
+                if best_econ
+                    .as_ref()
+                    .is_none_or(|b| e.net_delta_wei > b.net_delta_wei)
+                {
+                    best_econ = Some(e.clone());
+                }
+            }
 
             let goal_ok = check_goal(
                 &prog.goal,
@@ -595,6 +740,124 @@ where
                     revm_ms: total_revm_ms,
                     detail: "confirmed".to_string(),
                 };
+            }
+
+            // Budgeted Bilevel Continuous Economic Optimizer for `GoalSpec::Econ`:
+            // - For splice skeletons with `needed_cb_stages > 0`, allow only a tiny fast-check
+            //   on `init_input` (so guardless UniV2 flash-swaps solve immediately without starving Z3),
+            //   then wait until Z3 unlocks all `needed_cb_stages` callbacks before running the full
+            //   multi-scale bilevel optimization.
+            // - Strictly bounded inside `len_budget` (`cfg.smt_timeout`).
+            if is_econ_goal {
+                let ok_steps = exec_out
+                    .trace
+                    .step_outcomes
+                    .iter()
+                    .take_while(|o| o.is_success())
+                    .count();
+                let cb_entries = exec_out
+                    .trace
+                    .calls
+                    .iter()
+                    .filter(|c| c.to == cfg.callback_addr)
+                    .count()
+                    .max(exec_out.session.callbacks.len());
+                let ok_inner = exec_out
+                    .trace
+                    .calls
+                    .iter()
+                    .filter(|c| c.from == cfg.callback_addr && c.success)
+                    .count();
+                let frontier = (ok_steps, cb_entries, ok_inner);
+                let remaining = len_budget.saturating_sub(search_started.elapsed());
+                let all_stages_ready = needed_cb_stages == 0 || cb_entries >= needed_cb_stages;
+                let should_run_opt = if all_stages_ready {
+                    !ran_init_opt || frontier > best_econ_frontier
+                } else {
+                    // Single fast probe on `init_input` only; otherwise let Z3 unlock remaining stages first.
+                    !ran_init_opt
+                };
+
+                if should_run_opt && remaining > Duration::from_millis(120) {
+                    ran_init_opt = true;
+                    if all_stages_ready && frontier > best_econ_frontier {
+                        best_econ_frontier = frontier;
+                    }
+                    let opt_slice = if all_stages_ready {
+                        remaining.min(
+                            (len_budget * 3 / 5)
+                                .clamp(Duration::from_millis(400), Duration::from_millis(4500)),
+                        )
+                    } else {
+                        remaining.min(Duration::from_millis(200))
+                    };
+                    let opt_t0 = Instant::now();
+                    let opt_cand = optimize_econ_bilevel(
+                        base.clone(),
+                        &plan,
+                        &node.input,
+                        &exec_out.session,
+                        cfg.attacker,
+                        cfg.callback_addr,
+                        &coalition,
+                        &tokens,
+                        &prog.goal,
+                        cfg,
+                        opt_t0 + opt_slice,
+                    );
+                    total_revm_ms += opt_t0.elapsed().as_secs_f64() * 1000.0;
+
+                    if let Some(win_input) = opt_cand {
+                        // One final full concolic/diagnostic replay to produce exact witness & trace.
+                        let confirm_t0 = Instant::now();
+                        let confirm_out = exec_concolic_sequence(
+                            base.clone(),
+                            &plan,
+                            &win_input,
+                            victim_addr,
+                            victim_addr,
+                            cfg.attacker,
+                            cfg.callback_addr,
+                            hit_sel,
+                            &target_pcs,
+                            &coalition,
+                            &tokens,
+                            &prog.goal,
+                            cfg,
+                        );
+                        total_revm_ms += confirm_t0.elapsed().as_secs_f64() * 1000.0;
+                        if let Some(ref e) = confirm_out.econ {
+                            if best_econ
+                                .as_ref()
+                                .is_none_or(|b| e.net_delta_wei > b.net_delta_wei)
+                            {
+                                best_econ = Some(e.clone());
+                            }
+                        }
+                        if check_goal(
+                            &prog.goal,
+                            &confirm_out.witness,
+                            &confirm_out.trace,
+                            confirm_out.econ.as_ref(),
+                            oracle_fn,
+                        ) {
+                            let model = win_input.extract_smt_model(&plan);
+                            return SkeletonEvalResult {
+                                id: id.to_string(),
+                                verdict: EvalVerdict::SatConfirmed,
+                                reward: 1.0,
+                                unsat_core: None,
+                                model: Some(model),
+                                witness: Some(confirm_out.witness),
+                                trace: Some(confirm_out.trace),
+                                econ: confirm_out.econ,
+                                smt_ms: total_smt_ms,
+                                revm_ms: total_revm_ms,
+                                detail: "confirmed".to_string(),
+                            };
+                        }
+                    }
+                }
             }
 
             // Record newly visited PCs.
@@ -646,17 +909,16 @@ where
                 &plan,
                 &node.input,
                 cfg,
-                total_smt_budget,
-                total_smt_ms,
+                total_budget,
+                search_started.elapsed(),
             );
 
             // Non-degeneracy solving: target reached non-reverting, yet oracle rejected degenerate witness!
-            let target_hit_non_reverting = all_succeeded
-                && (matches!(prog.goal, GoalSpec::Econ { .. })
-                    || exec_out.trace.arrival_pc.is_some());
+            let target_hit_non_reverting =
+                all_succeeded && (is_econ_goal || exec_out.trace.arrival_pc.is_some());
             if target_hit_non_reverting
                 && total_flips_used < len_flip_cap
-                && Duration::from_secs_f64(total_smt_ms / 1000.0) < total_smt_budget
+                && search_started.elapsed() < total_budget
             {
                 let non_degen = build_non_degeneracy_constraints(&exec_out.session);
                 if !non_degen.is_empty() {
@@ -694,40 +956,53 @@ where
 
             // Score and rank symbolic branches for generational branch negation.
             let target_reached = exec_out.trace.arrival_pc.is_some();
+            let prefix_hashes = compute_branch_prefix_hashes(&exec_out.session.branches);
             let candidates = rank_branch_candidates(
                 &exec_out.session.branches,
+                &prefix_hashes,
                 node.bound_branch_idx,
+                is_econ_goal,
                 target_reached,
                 all_succeeded,
-                &icfg_dist,
+                &mut icfg_oracle,
                 &global_visited,
                 &tried_flips,
+                &flip_pc_counts,
             );
 
+            let node_smt_t0 = Instant::now();
+            let mut pushed_sat_for_node = false;
             for cand in candidates {
-                if total_flips_used >= len_flip_cap
-                    || Duration::from_secs_f64(total_smt_ms / 1000.0) >= total_smt_budget
-                {
+                if total_flips_used >= len_flip_cap || search_started.elapsed() >= len_budget {
                     break;
                 }
                 let br = &exec_out.session.branches[cand.branch_idx];
+                let pc_dir_key = (br.step, br.code_addr, br.pc, !br.taken);
+                if flip_pc_counts.get(&pc_dir_key).copied().unwrap_or(0) >= 4 {
+                    continue;
+                }
                 let flip_key = (
+                    prefix_hashes[cand.branch_idx],
                     br.step,
                     br.code_addr,
                     br.pc,
                     !br.taken,
-                    cand.branch_idx.min(8),
                 );
                 if !tried_flips.insert(flip_key) {
                     continue;
                 }
+                *flip_pc_counts.entry(pc_dir_key).or_insert(0) += 1;
 
                 total_flips_used += 1;
+                let sliced_branches = slice_connected_branches(
+                    &exec_out.session.arena,
+                    &exec_out.session.branches[..=cand.branch_idx],
+                );
                 let smt_t0 = Instant::now();
                 let outcome = solve_path_query(
                     id,
                     &exec_out.session.arena,
-                    &exec_out.session.branches[..=cand.branch_idx],
+                    &sliced_branches,
                     true,
                     &[],
                     &grounding,
@@ -737,19 +1012,39 @@ where
 
                 match outcome {
                     PathSolveOutcome::Sat(cmodel) => {
-                        let child_input = node.input.apply_model(
+                        let mut child_input = node.input.apply_model(
                             &cmodel,
                             &exec_out.session.callbacks,
                             &plan,
                             cfg.block_timestamp,
                             cfg.block_number,
                         );
+                        if is_econ_goal {
+                            normalize_nonzero_guard_witness(
+                                &exec_out.session.arena,
+                                &sliced_branches,
+                                &plan,
+                                &mut child_input,
+                            );
+                        }
                         queue.push(QueueEntry {
                             score: (cand.tier, cand.dist_metric, next_q_seq),
                             bound_branch_idx: cand.branch_idx + 1,
                             input: child_input,
                         });
                         next_q_seq += 1;
+                        pushed_sat_for_node = true;
+                        // Best-first deepening: once a reverting `GoalSpec::Econ` node unlocks a
+                        // high-priority guard (`tier <= 1`) or has spent >250ms solving secondary
+                        // branches, immediately execute the newly unlocked child instead of
+                        // burning the budget on earlier nonlinear loop branches.
+                        if is_econ_goal
+                            && !all_succeeded
+                            && (cand.tier <= 1
+                                || node_smt_t0.elapsed() > Duration::from_millis(250))
+                        {
+                            break;
+                        }
                     }
                     PathSolveOutcome::Unsat(core) => {
                         if best_unsat_core.is_none() || cand.tier <= 2 {
@@ -757,6 +1052,13 @@ where
                         }
                     }
                     PathSolveOutcome::Unknown(_) => {}
+                }
+                if is_econ_goal
+                    && !all_succeeded
+                    && pushed_sat_for_node
+                    && node_smt_t0.elapsed() > Duration::from_millis(250)
+                {
+                    break;
                 }
             }
 
@@ -777,11 +1079,289 @@ where
         model: None,
         witness: None,
         trace: best_trace,
-        econ: None,
+        econ: best_econ,
         smt_ms: total_smt_ms,
         revm_ms: total_revm_ms,
         detail: "unsat".to_string(),
     }
+}
+
+/// Symbolic input variable key used for exact KLEE/SAGE independent-constraint slicing.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum SymInputKey {
+    CalldataByte(u32, usize),
+    CalldataDynStep(u32),
+    CalldataSize(u32),
+    CallValue(u32),
+    Timestamp(u32),
+    BlockNumber(u32),
+    CallbackRet(u32, u32, u32),
+}
+
+fn collect_sym_inputs(arena: &SymArena, root: SymId) -> BTreeSet<SymInputKey> {
+    let mut keys = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        match arena.get(id) {
+            SymExpr::Const(_) => {}
+            SymExpr::CalldataByte { step, offset } => {
+                keys.insert(SymInputKey::CalldataByte(*step, *offset));
+            }
+            SymExpr::CalldataByteAt { step, offset } => {
+                keys.insert(SymInputKey::CalldataDynStep(*step));
+                stack.push(*offset);
+            }
+            SymExpr::CalldataSize { step } => {
+                keys.insert(SymInputKey::CalldataSize(*step));
+            }
+            SymExpr::CallValue { step } => {
+                keys.insert(SymInputKey::CallValue(*step));
+            }
+            SymExpr::Timestamp { step } => {
+                keys.insert(SymInputKey::Timestamp(*step));
+            }
+            SymExpr::BlockNumber { step } => {
+                keys.insert(SymInputKey::BlockNumber(*step));
+            }
+            SymExpr::CallbackRetWord {
+                step,
+                call_site,
+                word_idx,
+            } => {
+                keys.insert(SymInputKey::CallbackRet(*step, *call_site, *word_idx));
+            }
+            SymExpr::SymbolicSload {
+                slot,
+                mapping_preimage,
+                ..
+            } => {
+                stack.push(*slot);
+                if let Some((key_sym, _)) = mapping_preimage {
+                    stack.push(*key_sym);
+                }
+            }
+            SymExpr::Concat32(bytes) => {
+                stack.extend(bytes.iter().copied());
+            }
+            SymExpr::ExtractByte { word, .. } => {
+                stack.push(*word);
+            }
+            SymExpr::Keccak { bytes, .. } => {
+                stack.extend(bytes.iter().copied());
+            }
+            SymExpr::Unary(_, x) => {
+                stack.push(*x);
+            }
+            SymExpr::Binary(_, a, b) => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            SymExpr::Ternary(_, a, b, n) => {
+                stack.push(*a);
+                stack.push(*b);
+                stack.push(*n);
+            }
+            SymExpr::Ite {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                stack.push(*cond);
+                stack.push(*then_val);
+                stack.push(*else_val);
+            }
+        }
+    }
+    keys
+}
+
+fn sym_input_sets_overlap(a: &BTreeSet<SymInputKey>, b: &BTreeSet<SymInputKey>) -> bool {
+    for &k in a {
+        if b.contains(&k) {
+            return true;
+        }
+        match k {
+            SymInputKey::CalldataDynStep(s) => {
+                if b.iter()
+                    .any(|o| matches!(o, SymInputKey::CalldataByte(s2, _) if *s2 == s))
+                {
+                    return true;
+                }
+            }
+            SymInputKey::CalldataByte(s, _) => {
+                if b.contains(&SymInputKey::CalldataDynStep(s)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Sound minimal-witness normalization for isolated `word != 0` guards:
+/// when the ENTIRE connected component `sliced_branches` is a single negated branch asserting
+/// `word != 0` on one 32-byte mutable calldata word or call value, `U256::from(1)` is a provably
+/// exact model (preventing arbitrary 252-bit Z3 bit-blast values from causing OOG / tick-crossing
+/// storms before `econ_opt` runs).
+fn normalize_nonzero_guard_witness(
+    arena: &SymArena,
+    sliced_branches: &[PathBranch],
+    plan: &CompiledSkeletonPlan,
+    input: &mut ConcolicInput,
+) {
+    if sliced_branches.len() != 1 {
+        return;
+    }
+    let br = &sliced_branches[0];
+    let mut id = br.cond;
+    let mut want_nonzero = !br.taken;
+    for _ in 0..6 {
+        match *arena.get(id) {
+            SymExpr::Unary(SymUnOp::IsZero, inner) => {
+                id = inner;
+                want_nonzero = !want_nonzero;
+            }
+            SymExpr::Binary(SymBinOp::Eq, a, b) => {
+                if arena.as_const(b).is_some_and(|c| c.is_zero()) {
+                    id = a;
+                    want_nonzero = !want_nonzero;
+                } else if arena.as_const(a).is_some_and(|c| c.is_zero()) {
+                    id = b;
+                    want_nonzero = !want_nonzero;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    if !want_nonzero {
+        return;
+    }
+    for _ in 0..3 {
+        match *arena.get(id) {
+            SymExpr::Binary(SymBinOp::And, a, b) => {
+                if let Some(m) = arena.as_const(b) {
+                    if (m & U256::from(1u64)) == U256::from(1u64) {
+                        id = a;
+                    } else {
+                        return;
+                    }
+                } else if let Some(m) = arena.as_const(a) {
+                    if (m & U256::from(1u64)) == U256::from(1u64) {
+                        id = b;
+                    } else {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
+            SymExpr::Binary(SymBinOp::SignExtend, _, inner) => {
+                id = inner;
+            }
+            _ => break,
+        }
+    }
+    let one_bytes = U256::from(1u64).to_be_bytes::<32>();
+    match arena.get(id) {
+        SymExpr::Concat32(bytes) => {
+            let SymExpr::CalldataByte { step, offset: base } = *arena.get(bytes[0]) else {
+                return;
+            };
+            for (i, &b_id) in bytes.iter().enumerate() {
+                if !matches!(
+                    *arena.get(b_id),
+                    SymExpr::CalldataByte { step: s, offset: o } if s == step && o == base + i
+                ) {
+                    return;
+                }
+            }
+            let idx = step as usize;
+            if let (Some(tx), Some(tp)) = (input.steps.get_mut(idx), plan.tx_plans.get(idx)) {
+                if base + 32 <= tx.calldata.len()
+                    && tp.mutable_mask.get(base..base + 32).is_some_and(|m| m.iter().all(|&b| b))
+                {
+                    tx.calldata[base..base + 32].copy_from_slice(&one_bytes);
+                }
+            } else if let Some(icp) = plan.inner_call_plans.iter().find(|p| p.sym_step_id == step) {
+                if let Some(ic) = input
+                    .inner_stages
+                    .get_mut(icp.stage_idx)
+                    .and_then(|st| st.get_mut(icp.call_idx))
+                {
+                    if base + 32 <= ic.calldata.len()
+                        && icp.mutable_mask.get(base..base + 32).is_some_and(|m| m.iter().all(|&b| b))
+                    {
+                        ic.calldata[base..base + 32].copy_from_slice(&one_bytes);
+                    }
+                }
+            }
+        }
+        SymExpr::CallValue { step } => {
+            let idx = *step as usize;
+            if let (Some(tx), Some(tp)) = (input.steps.get_mut(idx), plan.tx_plans.get(idx)) {
+                if tp.value_hole.is_some() {
+                    tx.value = U256::from(1u64);
+                }
+            } else if let Some(icp) = plan.inner_call_plans.iter().find(|p| p.sym_step_id == *step) {
+                if icp.value_hole.is_some() {
+                    if let Some(ic) = input
+                        .inner_stages
+                        .get_mut(icp.stage_idx)
+                        .and_then(|st| st.get_mut(icp.call_idx))
+                    {
+                        ic.value = U256::from(1u64);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Exact KLEE/SAGE connected-component path slicing: retains only prefix branches whose
+/// symbolic input variables transitively overlap with the target branch `prefix.last()`.
+/// Any disjoint prefix branch is already satisfied by the current concrete `node.input`
+/// and remains untouched by `apply_model`, preventing nonlinear arithmetic in earlier calls
+/// (e.g. `c0` `FullMath.mulDiv`) from causing Z3 timeouts on independent downstream guards.
+fn slice_connected_branches(arena: &SymArena, prefix: &[PathBranch]) -> Vec<PathBranch> {
+    if prefix.len() <= 1 {
+        return prefix.to_vec();
+    }
+    let branch_vars: Vec<BTreeSet<SymInputKey>> = prefix
+        .iter()
+        .map(|br| collect_sym_inputs(arena, br.cond))
+        .collect();
+    let last = prefix.len() - 1;
+    let mut active = branch_vars[last].clone();
+    let mut keep = vec![false; prefix.len()];
+    keep[last] = true;
+
+    loop {
+        let mut changed = false;
+        for i in 0..last {
+            if !keep[i] && sym_input_sets_overlap(&branch_vars[i], &active) {
+                keep[i] = true;
+                active.extend(branch_vars[i].iter().copied());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    prefix
+        .iter()
+        .enumerate()
+        .filter_map(|(i, br)| keep[i].then(|| br.clone()))
+        .collect()
 }
 
 fn update_best_trace(
@@ -811,7 +1391,6 @@ impl PartialEq for QueueEntry {
 }
 impl Ord for QueueEntry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Reverse ordering for BinaryHeap (min-heap on `score`).
         Reverse(self.score).cmp(&Reverse(other.score))
     }
 }
@@ -827,21 +1406,56 @@ struct RankedBranch {
     dist_metric: u32,
 }
 
+/// Computes a 64-bit FNV-1a rolling prefix path hash for every branch index `0..branches.len()`.
+/// Distinguishes identical PCs reached under different short-circuit prefix paths
+/// (e.g., `require(A && B)` reached under `¬A` vs `A`) while deduplicating identical paths.
+fn compute_branch_prefix_hashes(branches: &[PathBranch]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(branches.len());
+    let mut h: u64 = 0xcbf29ce484222325;
+    for br in branches {
+        out.push(h);
+        for byte in br.step.to_le_bytes() {
+            h ^= byte as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        for byte in br.pc.to_le_bytes() {
+            h ^= byte as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= u64::from(br.taken);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rank_branch_candidates(
     branches: &[PathBranch],
+    prefix_hashes: &[u64],
     bound_idx: usize,
+    is_econ_goal: bool,
     target_reached: bool,
     all_succeeded: bool,
-    icfg: &IcfgDistances,
+    icfg_oracle: &mut MultiIcfgOracle<'_>,
     global_visited: &BTreeSet<(Address, u32)>,
-    tried_flips: &BTreeSet<(u32, Address, u32, bool, usize)>,
+    tried_flips: &BTreeSet<(u64, u32, Address, u32, bool)>,
+    flip_pc_counts: &FxHashMap<(u32, Address, u32, bool), usize>,
 ) -> Vec<RankedBranch> {
     let mut ranked = Vec::new();
     let mut per_pc_counts: FxHashMap<(u32, Address, u32), usize> = FxHashMap::default();
     let last_idx = branches.len().saturating_sub(1);
+    let start_idx = if branches.is_empty() {
+        0
+    } else {
+        bound_idx.min(last_idx)
+    };
 
-    for (idx, br) in branches.iter().enumerate().skip(bound_idx) {
-        let flip_key = (br.step, br.code_addr, br.pc, !br.taken, idx.min(8));
+    for (idx, br) in branches.iter().enumerate().skip(start_idx) {
+        let pc_dir_key = (br.step, br.code_addr, br.pc, !br.taken);
+        if flip_pc_counts.get(&pc_dir_key).copied().unwrap_or(0) >= 4 {
+            continue;
+        }
+        let flip_key = (prefix_hashes[idx], br.step, br.code_addr, br.pc, !br.taken);
         if tried_flips.contains(&flip_key) {
             continue;
         }
@@ -856,8 +1470,25 @@ fn rank_branch_candidates(
 
         let cur_pc = if br.taken { br.dest_pc } else { br.fall_pc };
         let alt_pc = if br.taken { br.fall_pc } else { br.dest_pc };
+        let icfg = icfg_oracle.get_or_build(br.code_addr);
 
-        let (tier, dist_metric) = if br.is_victim && !target_reached {
+        let (tier, dist_metric) = if is_econ_goal {
+            // Multi-contract revert-avoidance guidance across ALL touched contracts.
+            let p_alt = icfg.post(alt_pc);
+            let p_cur = icfg.post(cur_pc);
+            if icfg.is_revert_entry(alt_pc) {
+                continue;
+            }
+            if !all_succeeded && idx == last_idx {
+                (0, p_alt.min(50_000))
+            } else if !all_succeeded && p_alt < p_cur {
+                (1, p_alt)
+            } else if !global_visited.contains(&(br.code_addr, alt_pc)) {
+                (2, p_alt.min(200_000))
+            } else {
+                (4, p_alt.min(500_000))
+            }
+        } else if br.is_victim && !target_reached {
             let d_alt = icfg.pre(alt_pc);
             let d_cur = icfg.pre(cur_pc);
             if d_alt < d_cur {
@@ -885,13 +1516,16 @@ fn rank_branch_candidates(
             } else {
                 continue;
             }
-        } else if !all_succeeded && idx == last_idx {
-            // Last symbolic branch before revert (including inside external callees like USDT/Proxy!).
+        } else if !all_succeeded && idx == last_idx && !icfg.is_revert_entry(alt_pc) {
             (2, 50_000)
-        } else if !global_visited.contains(&(br.code_addr, alt_pc)) {
+        } else if !icfg.is_revert_entry(alt_pc)
+            && !global_visited.contains(&(br.code_addr, alt_pc))
+        {
             (4, 250_000)
-        } else {
+        } else if !icfg.is_revert_entry(alt_pc) {
             (5, 600_000)
+        } else {
+            continue;
         };
 
         ranked.push(RankedBranch {
@@ -945,8 +1579,8 @@ fn build_grounding_ctx<'a>(
     plan: &CompiledSkeletonPlan,
     input: &ConcolicInput,
     cfg: &CegisConfig,
-    total_smt_budget: Duration,
-    total_smt_ms: f64,
+    total_budget: Duration,
+    elapsed: Duration,
 ) -> GroundingContext<'a> {
     let mut step_concrete_calldata = BTreeMap::new();
     let mut step_min_timestamps = BTreeMap::new();
@@ -963,11 +1597,25 @@ fn build_grounding_ctx<'a>(
         running_blk = running_blk.saturating_add(tx.block_delta);
     }
 
-    let elapsed = Duration::from_secs_f64(total_smt_ms / 1000.0);
-    let remaining = total_smt_budget.saturating_sub(elapsed);
-    let per_query = remaining
-        .min(cfg.smt_timeout.max(Duration::from_millis(200)))
-        .max(Duration::from_millis(50));
+    // Also register every symbolic inner splice call so dynamic-offset reads remain anchored.
+    for icp in &plan.inner_call_plans {
+        if let Some(ic) = input
+            .inner_stages
+            .get(icp.stage_idx)
+            .and_then(|st| st.get(icp.call_idx))
+        {
+            step_concrete_calldata.insert(
+                icp.sym_step_id,
+                (ic.calldata.clone(), icp.mutable_mask.clone()),
+            );
+        }
+    }
+
+    let remaining = total_budget.saturating_sub(elapsed);
+    // Cap per-query timeout so a single nonlinear 256-bit BVUDIV/FullMath formula cannot
+    // starve subsequent linear guard queries (AS/SPL/deadline/mapping) in the same budget.
+    let cap = (total_budget / 5).clamp(Duration::from_millis(300), Duration::from_millis(600));
+    let per_query = remaining.min(cap).max(Duration::from_millis(50));
 
     GroundingContext {
         base,
@@ -1008,6 +1656,9 @@ fn exec_concolic_sequence(
 
     let initial_equity = if matches!(goal, GoalSpec::Econ { .. }) {
         let mut init_db = CegisDb::new(base.clone());
+        for dep in &witness.deployments {
+            init_db.install_deployment(dep);
+        }
         for step in &witness.sequence.steps {
             let min_bal = step
                 .value
@@ -1100,6 +1751,26 @@ fn exec_concolic_sequence(
             .saturating_add(U256::from(1_000_000_000_000_000_000u128));
         cur_ctx.db_mut().ensure_caller_balance(step.caller, min_bal);
 
+        // Attach first-class symbolic specs for every pre-order inner call emitted by `callback_addr`.
+        let inner_calls: Vec<InnerCallSymSpec> = tp
+            .inner_plan_indices
+            .iter()
+            .filter_map(|&icp_idx| {
+                let icp = &plan.inner_call_plans[icp_idx];
+                let ic = runtime_input
+                    .inner_stages
+                    .get(icp.stage_idx)?
+                    .get(icp.call_idx)?;
+                Some(InnerCallSymSpec {
+                    sym_step_id: icp.sym_step_id,
+                    concrete_calldata: ic.calldata.clone(),
+                    mutable_mask: icp.mutable_mask.clone(),
+                    sym_callvalue: icp.value_hole.is_some(),
+                    concrete_callvalue: ic.value,
+                })
+            })
+            .collect();
+
         let root_spec = RootStepSymSpec {
             step_index: idx as u32,
             concrete_calldata: step.calldata.clone(),
@@ -1111,6 +1782,7 @@ fn exec_concolic_sequence(
             concrete_timestamp: cur_ts,
             sym_block_number: tp.block_hole.is_some(),
             concrete_block_number: cur_blk,
+            inner_calls,
         };
 
         let insp = ConcolicInspector::new(
@@ -1195,7 +1867,10 @@ fn exec_concolic_sequence(
                 continue;
             }
             match &lp.source {
-                LetSource::Ret { step: src_skel, word_idx } => {
+                LetSource::Ret {
+                    step: src_skel,
+                    word_idx,
+                } => {
                     let src_tx = plan
                         .skel_to_tx_idx
                         .get(src_skel)
@@ -1301,6 +1976,132 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compile_splice_body(
+    body: &[Step],
+    abis: &BTreeMap<(u32, u32), FunctionAbi>,
+    contract_addrs: &[Address],
+    attacker: Address,
+    callback_addr: Address,
+    dyn_elem_len: usize,
+    inner_stages: &mut Vec<Vec<MaterializedInnerCall>>,
+    inner_call_plans: &mut Vec<CompiledInnerCallPlan>,
+    step_inner_indices: &mut Vec<usize>,
+    step_inner_post_order: &mut Vec<usize>,
+    next_step_inner_idx: &mut usize,
+) -> Result<(), String> {
+    let stage_idx = inner_stages.len();
+    inner_stages.push(Vec::new());
+
+    for bstep in body {
+        match bstep {
+            Step::Call {
+                contract: ic,
+                selector: isel,
+                args: iargs,
+                value: ival,
+            } => {
+                let itarget = *contract_addrs
+                    .get(*ic as usize)
+                    .ok_or_else(|| format!("splice body contract c{ic} out of range"))?;
+                let isel_u32 = parse_selector_hex(isel)?;
+                let (icd, mutable_mask, holes, _let_refs) = build_seeded_calldata(
+                    isel_u32,
+                    abis.get(&(*ic, isel_u32)),
+                    iargs,
+                    contract_addrs,
+                    attacker,
+                    callback_addr,
+                    dyn_elem_len,
+                )?;
+                let (iv, value_hole, _) =
+                    resolve_value_expr(ival, contract_addrs, attacker, callback_addr)?;
+                let call_idx = inner_stages[stage_idx].len();
+                inner_stages[stage_idx].push(MaterializedInnerCall {
+                    target: itarget,
+                    value: iv,
+                    calldata: icd,
+                });
+                let step_inner_idx = *next_step_inner_idx;
+                *next_step_inner_idx += 1;
+                let plan_idx = inner_call_plans.len();
+                inner_call_plans.push(CompiledInnerCallPlan {
+                    stage_idx,
+                    call_idx,
+                    step_inner_idx,
+                    sym_step_id: 0, // Assigned after all top-level steps are compiled.
+                    mutable_mask,
+                    holes,
+                    value_hole,
+                });
+                step_inner_indices.push(plan_idx);
+                step_inner_post_order.push(plan_idx);
+            }
+            Step::Splice {
+                contract: ic,
+                selector: isel,
+                args: iargs,
+                value: ival,
+                body: nested_body,
+                ..
+            } => {
+                let itarget = *contract_addrs
+                    .get(*ic as usize)
+                    .ok_or_else(|| format!("nested splice contract c{ic} out of range"))?;
+                let isel_u32 = parse_selector_hex(isel)?;
+                let (icd, mutable_mask, holes, _let_refs) = build_seeded_calldata(
+                    isel_u32,
+                    abis.get(&(*ic, isel_u32)),
+                    iargs,
+                    contract_addrs,
+                    attacker,
+                    callback_addr,
+                    dyn_elem_len.max(1),
+                )?;
+                let (iv, value_hole, _) =
+                    resolve_value_expr(ival, contract_addrs, attacker, callback_addr)?;
+                let call_idx = inner_stages[stage_idx].len();
+                inner_stages[stage_idx].push(MaterializedInnerCall {
+                    target: itarget,
+                    value: iv,
+                    calldata: icd,
+                });
+                let step_inner_idx = *next_step_inner_idx;
+                *next_step_inner_idx += 1;
+                let plan_idx = inner_call_plans.len();
+                inner_call_plans.push(CompiledInnerCallPlan {
+                    stage_idx,
+                    call_idx,
+                    step_inner_idx,
+                    sym_step_id: 0, // Assigned after all top-level steps are compiled.
+                    mutable_mask,
+                    holes,
+                    value_hole,
+                });
+                step_inner_indices.push(plan_idx);
+                // Pre-order compile nested splice stage so `SSTORE(0xdead, idx + 1)` matches re-entry;
+                // push `plan_idx` to `step_inner_post_order` AFTER children for post-order projection!
+                compile_splice_body(
+                    nested_body,
+                    abis,
+                    contract_addrs,
+                    attacker,
+                    callback_addr,
+                    dyn_elem_len,
+                    inner_stages,
+                    inner_call_plans,
+                    step_inner_indices,
+                    step_inner_post_order,
+                    next_step_inner_idx,
+                )?;
+                step_inner_post_order.push(plan_idx);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn compile_skeleton_plan(
     prog: &SkeletonProgram,
     abis: &BTreeMap<(u32, u32), FunctionAbi>,
@@ -1313,8 +2114,13 @@ fn compile_skeleton_plan(
     let mut tx_steps = Vec::new();
     let mut let_plans = Vec::new();
     let mut skel_to_tx_idx = BTreeMap::new();
-    let mut inner_calls = Vec::new();
-    let mut needs_callback_deploy = false;
+    let mut inner_stages: Vec<Vec<MaterializedInnerCall>> = Vec::new();
+    let mut inner_call_plans: Vec<CompiledInnerCallPlan> = Vec::new();
+    let has_splice = prog.steps.iter().any(|s| matches!(s, Step::Splice { .. }));
+    let mut needs_callback_deploy = has_splice;
+    // Single-principal rule: any skeleton containing `Step::Splice` executes atomically from
+    // `callback_addr` so setup calls (`approve`, `WETH.deposit`) and callback bodies share one principal.
+    let single_caller = if has_splice { callback_addr } else { attacker };
 
     let mut pending_ts = 0u64;
     let mut pending_ts_hole: Option<String> = None;
@@ -1366,7 +2172,7 @@ fn compile_skeleton_plan(
                 if args.iter().any(expr_uses_callback) {
                     needs_callback_deploy = true;
                 }
-                let (calldata, mutable_mask, hole_bindings, let_arg_refs) = build_seeded_calldata(
+                let (calldata, mutable_mask, holes, let_arg_refs) = build_seeded_calldata(
                     sel,
                     abi,
                     args,
@@ -1382,7 +2188,7 @@ fn compile_skeleton_plan(
                 skel_to_tx_idx.insert(skel_u, tx_idx);
                 tx_steps.push(TxStep {
                     target,
-                    caller: attacker,
+                    caller: single_caller,
                     value: val_u256,
                     calldata,
                     timestamp_delta: std::mem::take(&mut pending_ts),
@@ -1390,13 +2196,16 @@ fn compile_skeleton_plan(
                 });
                 tx_plans.push(CompiledTxPlan {
                     skeleton_step_idx: skel_u,
+                    is_splice: false,
                     mutable_mask,
-                    hole_bindings,
+                    holes,
                     value_hole,
                     timestamp_hole: pending_ts_hole.take(),
                     block_hole: pending_blk_hole.take(),
                     let_arg_refs,
                     let_value_ref,
+                    inner_plan_indices: Vec::new(),
+                    inner_post_order: Vec::new(),
                 });
             }
             Step::Splice {
@@ -1413,56 +2222,44 @@ fn compile_skeleton_plan(
                     .ok_or_else(|| format!("splice contract c{contract} out of range"))?;
                 let sel = parse_selector_hex(selector)?;
                 let abi = abis.get(&(*contract, sel));
-                let cb_in_args = args.iter().any(expr_uses_callback);
-                let (calldata, mutable_mask, hole_bindings, let_arg_refs) = build_seeded_calldata(
+                // A `Step::Splice` always allocates non-empty dynamic bytes (`max(1)`) so
+                // flash-swap callbacks (e.g. UniV2 `data.length > 0`) trigger on pass 0.
+                let (calldata, mutable_mask, holes, let_arg_refs) = build_seeded_calldata(
                     sel,
                     abi,
                     args,
                     contract_addrs,
                     attacker,
                     callback_addr,
-                    dyn_elem_len,
+                    dyn_elem_len.max(1),
                 )?;
                 let (val_u256, value_hole, let_value_ref) =
                     resolve_value_expr(value, contract_addrs, attacker, callback_addr)?;
 
-                for bstep in body {
-                    if let Step::Call {
-                        contract: ic,
-                        selector: isel,
-                        args: iargs,
-                        value: ival,
-                    } = bstep
-                    {
-                        let itarget = *contract_addrs
-                            .get(*ic as usize)
-                            .ok_or_else(|| format!("splice body contract c{ic} out of range"))?;
-                        let isel_u32 = parse_selector_hex(isel)?;
-                        let mut iwords = Vec::with_capacity(iargs.len());
-                        for ia in iargs {
-                            iwords.push(
-                                resolve_static_expr(ia, contract_addrs, attacker, callback_addr)
-                                    .unwrap_or(U256::ZERO),
-                            );
-                        }
-                        let iv =
-                            resolve_static_expr(ival, contract_addrs, attacker, callback_addr)
-                                .unwrap_or(U256::ZERO);
-                        let icd = encode_abi_words(isel_u32, &iwords, abis.get(&(*ic, isel_u32)));
-                        inner_calls.push(MaterializedInnerCall {
-                            target: itarget,
-                            value: iv,
-                            calldata: icd,
-                        });
-                    }
+                let mut step_inner_indices = Vec::new();
+                let mut step_inner_post_order = Vec::new();
+                let mut next_step_inner_idx = 0usize;
+                if !body.is_empty() {
+                    compile_splice_body(
+                        body,
+                        abis,
+                        contract_addrs,
+                        attacker,
+                        callback_addr,
+                        dyn_elem_len,
+                        &mut inner_stages,
+                        &mut inner_call_plans,
+                        &mut step_inner_indices,
+                        &mut step_inner_post_order,
+                        &mut next_step_inner_idx,
+                    )?;
                 }
 
-                let caller = if cb_in_args { attacker } else { callback_addr };
                 let tx_idx = tx_steps.len();
                 skel_to_tx_idx.insert(skel_u, tx_idx);
                 tx_steps.push(TxStep {
                     target,
-                    caller,
+                    caller: single_caller,
                     value: val_u256,
                     calldata,
                     timestamp_delta: std::mem::take(&mut pending_ts),
@@ -1470,16 +2267,25 @@ fn compile_skeleton_plan(
                 });
                 tx_plans.push(CompiledTxPlan {
                     skeleton_step_idx: skel_u,
+                    is_splice: true,
                     mutable_mask,
-                    hole_bindings,
+                    holes,
                     value_hole,
                     timestamp_hole: pending_ts_hole.take(),
                     block_hole: pending_blk_hole.take(),
                     let_arg_refs,
                     let_value_ref,
+                    inner_plan_indices: step_inner_indices,
+                    inner_post_order: step_inner_post_order,
                 });
             }
         }
+    }
+
+    // Assign unified virtual `sym_step_id = num_root_steps + icp_idx` to every inner splice call.
+    let base_root = tx_plans.len() as u32;
+    for (i, icp) in inner_call_plans.iter_mut().enumerate() {
+        icp.sym_step_id = base_root + i as u32;
     }
 
     let mut callback_returns = BTreeMap::new();
@@ -1489,11 +2295,12 @@ fn compile_skeleton_plan(
         tx_plans,
         let_plans,
         needs_callback_deploy,
-        inner_calls,
+        inner_call_plans,
         skel_to_tx_idx,
     };
     let input = ConcolicInput {
         steps: tx_steps,
+        inner_stages,
         callback_returns,
         callback_site_word0: BTreeMap::new(),
     };
@@ -1509,11 +2316,11 @@ fn build_seeded_calldata(
     attacker: Address,
     callback_addr: Address,
     dyn_elem_len: usize,
-) -> Result<(Vec<u8>, Vec<bool>, Vec<(String, usize)>, Vec<(usize, String)>), String> {
+) -> Result<(Vec<u8>, Vec<bool>, Vec<HoleMeta>, Vec<(usize, String)>), String> {
     let layout = abi_layout_for_fn_with_dyn_len(selector, abi, args.len(), dyn_elem_len);
     let mut data = vec![0u8; layout.total_bytes];
     let mut mutable = vec![false; layout.total_bytes];
-    let mut hole_bindings = Vec::new();
+    let mut holes = Vec::new();
     let mut let_arg_refs = Vec::new();
 
     if selector != FALLBACK_SELECTOR && data.len() >= 4 {
@@ -1537,10 +2344,19 @@ fn build_seeded_calldata(
             }
             continue;
         };
+        let p_ty = abi.and_then(|f| f.params.get(idx)).map(|p| &p.ty);
+        let is_signed = matches!(p_ty, Some(AbiType::Int(_)));
+        let is_dynamic_bytes = matches!(p_ty, Some(AbiType::Bytes | AbiType::String));
+
         match expr {
             Expr::Hole { name } => {
                 hole_param_indices.insert(idx);
-                hole_bindings.push((name.clone(), off));
+                holes.push(HoleMeta {
+                    name: name.clone(),
+                    offset: off,
+                    is_signed,
+                    is_dynamic_bytes,
+                });
                 for slot in mutable.iter_mut().skip(off).take(32) {
                     *slot = true;
                 }
@@ -1568,7 +2384,7 @@ fn build_seeded_calldata(
         }
     }
 
-    Ok((data, mutable, hole_bindings, let_arg_refs))
+    Ok((data, mutable, holes, let_arg_refs))
 }
 
 fn resolve_value_expr(
@@ -1626,18 +2442,30 @@ fn skeleton_has_dynamic_abi(
     prog: &SkeletonProgram,
     abis: &BTreeMap<(u32, u32), FunctionAbi>,
 ) -> bool {
-    prog.steps.iter().any(|step| match step {
-        Step::Call {
-            contract, selector, ..
+    fn step_has_dyn(step: &Step, abis: &BTreeMap<(u32, u32), FunctionAbi>) -> bool {
+        match step {
+            Step::Call {
+                contract, selector, ..
+            } => parse_selector_hex(selector)
+                .ok()
+                .and_then(|sel| abis.get(&(*contract, sel)))
+                .is_some_and(|a| a.has_dynamic_calldata),
+            Step::Splice {
+                contract,
+                selector,
+                body,
+                ..
+            } => {
+                parse_selector_hex(selector)
+                    .ok()
+                    .and_then(|sel| abis.get(&(*contract, sel)))
+                    .is_some_and(|a| a.has_dynamic_calldata)
+                    || body.iter().any(|b| step_has_dyn(b, abis))
+            }
+            _ => false,
         }
-        | Step::Splice {
-            contract, selector, ..
-        } => parse_selector_hex(selector)
-            .ok()
-            .and_then(|sel| abis.get(&(*contract, sel)))
-            .is_some_and(|a| a.has_dynamic_calldata),
-        _ => false,
-    })
+    }
+    prog.steps.iter().any(|s| step_has_dyn(s, abis))
 }
 
 fn fetch_runtime_code(base: &BaseState, addr: Address) -> Vec<u8> {
@@ -1838,7 +2666,7 @@ fn build_fallback_unsat_core(
     }
 }
 
-fn read_word_padded(bytes: &[u8], off: usize) -> U256 {
+pub(crate) fn read_word_padded(bytes: &[u8], off: usize) -> U256 {
     if off >= bytes.len() {
         return U256::ZERO;
     }

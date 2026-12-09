@@ -3,15 +3,28 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import random
 import stat
 import sys
+import tempfile
+import unittest
 from pathlib import Path
 
+_PY_ROOT = str(Path(__file__).resolve().parents[2])
+if _PY_ROOT not in sys.path:
+    sys.path.insert(0, _PY_ROOT)
+
 import numpy as np
-import pytest
-from fastapi.testclient import TestClient
+
+try:
+    from fastapi.testclient import TestClient
+
+    HAS_FASTAPI_CLIENT = True
+except ImportError:
+    HAS_FASTAPI_CLIENT = False
+    TestClient = None  # type: ignore[assignment,misc]
 
 from loom_synth.grammar import (
     LambdaEvmGrammarMask,
@@ -113,8 +126,12 @@ def test_grammar_rejects_malformed_skeletons() -> None:
         "splice(c0.0x12345678 <= [])",
     ]
     for bad in bad_cases:
-        with pytest.raises(SkeletonParseError):
+        try:
             parse_skeleton(bad)
+        except SkeletonParseError:
+            pass
+        else:
+            raise AssertionError(f"expected SkeletonParseError for {bad!r}")
 
 
 def test_validate_against_graph_catches_arity_undefined_var_and_bad_callsite() -> None:
@@ -257,8 +274,9 @@ def test_graphormer_strict_permutation_invariance_and_unsat_sensitivity() -> Non
     assert "c3:" in prompt  # multi-contract prompt includes all 4 contracts c0..c3
 
 
-@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not installed on CPU host")
 def test_torch_lep_graph_encoder_forward_and_permutation_invariance() -> None:
+    if not HAS_TORCH:
+        raise unittest.SkipTest("PyTorch not installed on CPU host")
     import torch
     from loom_synth.model import LepGraphEncoder
 
@@ -380,8 +398,9 @@ def test_protocol_agnostic_lep_perturbations_her_and_structural_mutator() -> Non
     assert ch_cmp and "<=" in m_cmp
 
 
-@pytest.mark.skipif(find_solc_binary() is None, reason="no working solc >=0.8.19 found")
 def test_multicontract_3_and_4_contract_bundles_compile_with_real_solc() -> None:
+    if find_solc_binary() is None:
+        raise unittest.SkipTest("no working solc >=0.8.19 found")
     for idx, k in enumerate((3, 4)):
         arch = ARCHETYPES[idx % len(ARCHETYPES)]
         sample = generate_random_multicontract_system(seed=2026 + idx, min_contracts=k, max_contracts=k, mechanism_hint=arch)
@@ -517,6 +536,8 @@ class _MockProposer:
 
 
 def test_fastapi_server_health_fp8_batch_cap_and_propose_contract() -> None:
+    if not HAS_FASTAPI_CLIENT or TestClient is None:
+        raise unittest.SkipTest("FastAPI TestClient not installed on CPU host")
     sample = generate_random_multicontract_system(seed=7, min_contracts=3, max_contracts=3)
     proposer = _MockProposer(sample.ground_truth_skeleton)
     app = create_app(proposer, max_batch_g=16)
@@ -632,3 +653,29 @@ def test_colab_notebook_4_phase_plan_and_all_module_syntax_valid() -> None:
 
     for py_file in sorted(PKG_ROOT.rglob("*.py")):
         ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+
+class LoomSynthUnitSuite(unittest.TestCase):
+    """Exposes module-level `test_*` functions to `python3 -m unittest discover`."""
+
+
+def _bind_unittest_methods() -> None:
+    for name, fn in sorted(globals().items()):
+        if not (name.startswith("test_") and callable(fn)):
+            continue
+        sig = inspect.signature(fn)
+
+        def _make_method(func: object = fn, needs_tmp: bool = "tmp_path" in sig.parameters):  # type: ignore[misc]
+            def _method(self: unittest.TestCase) -> None:
+                if needs_tmp:
+                    with tempfile.TemporaryDirectory() as td:
+                        func(Path(td))  # type: ignore[operator]
+                else:
+                    func()  # type: ignore[operator]
+
+            return _method
+
+        setattr(LoomSynthUnitSuite, name, _make_method())
+
+
+_bind_unittest_methods()

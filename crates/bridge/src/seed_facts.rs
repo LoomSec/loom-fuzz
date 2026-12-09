@@ -182,10 +182,10 @@ pub fn recover_contract_abis_filtered(
     program: &EpProgram,
     selector_filter: Option<&BTreeSet<Option<[u8; 4]>>>,
 ) -> BTreeMap<Option<[u8; 4]>, FunctionAbi> {
-    let db = sigdb::default_db();
     let graph = program.graph();
     let ridx = crate::raw_dep::RegionIndex::build(graph);
     let mut out = BTreeMap::new();
+    let mut db_opt: Option<&sigdb::SigDb> = None;
 
     for entry_key in graph.entries.keys() {
         let selector = parse_selector_key(entry_key);
@@ -204,6 +204,7 @@ pub fn recover_contract_abis_filtered(
         //    matching scalar types where bytecode had no stricter bitwidth/structure proof.
         let candidate_signatures: Vec<String> = selector
             .map(|sel| {
+                let db = *db_opt.get_or_insert_with(sigdb::default_db);
                 let key = u32::from_be_bytes(sel);
                 db.functions(key).iter().map(|s| (*s).to_string()).collect()
             })

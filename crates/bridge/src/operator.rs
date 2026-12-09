@@ -18,9 +18,9 @@
 //! post-callback world `W_mid` with a free symbolic return variable `ret_var_id`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
 
-use loom_evm::ep::graph::views::dominating_guards;
-use loom_evm::ep::graph::{EdgeKind, Graph, GuardId, Node, NodeId, NodeOp};
+use loom_evm::ep::graph::{ChainId, ChainKind, EdgeKind, Graph, GuardId, Node, NodeId, NodeOp};
 use loom_evm::ep::model::{EffectKind, HaltKind};
 use loom_evm::ep::render::term_text;
 use loom_evm::ep::Program as EpProgram;
@@ -163,11 +163,14 @@ pub fn extract_contract_operators_with_options(
     let graph = program.graph();
     let ridx = RegionIndex::build(graph);
     let dag = DagIndex::build(graph);
+    let mut dom = GuardDomIndex::new(graph);
 
     let mut out = BTreeMap::new();
     for entry_key in graph.entries.keys() {
         let selector = parse_selector_key(entry_key);
-        let ops = extract_entry_operators_indexed(contract, graph, &ridx, &dag, entry_key, selector, opts);
+        let ops = extract_entry_operators_indexed(
+            contract, graph, &ridx, &dag, &mut dom, entry_key, selector, opts,
+        );
         out.insert(selector, ops);
     }
     out
@@ -182,16 +185,160 @@ pub fn extract_entry_operators(
     let graph = program.graph();
     let ridx = RegionIndex::build(graph);
     let dag = DagIndex::build(graph);
+    let mut dom = GuardDomIndex::new(graph);
     let selector = parse_selector_key(entry_key);
     extract_entry_operators_indexed(
         contract,
         graph,
         &ridx,
         &dag,
+        &mut dom,
         entry_key,
         selector,
         OperatorExtractOptions::default(),
     )
+}
+
+/// Persistent meet-semilattice dominator index over `graph.chains` + term-render cache.
+///
+/// Exact semantics matching `loom_evm::ep::graph::views::dominating_guards`, computed once
+/// per `ChainId` in amortized `O(|C| * W)` across all entries, halts, and callsites in a contract.
+struct GuardDomIndex {
+    num_words: usize,
+    chain_memo: FxHashMap<ChainId, Rc<Vec<u64>>>,
+    term_memo: FxHashMap<u32, String>,
+}
+
+impl GuardDomIndex {
+    fn new(graph: &Graph) -> Self {
+        let max_guard = graph.guards.keys().max().map_or(0, |id| id.0 as usize + 1);
+        let num_words = (max_guard * 2).div_ceil(64);
+        Self {
+            num_words,
+            chain_memo: FxHashMap::default(),
+            term_memo: FxHashMap::default(),
+        }
+    }
+
+    fn frontier_dom(&mut self, graph: &Graph, frontier: ChainId) -> Rc<Vec<u64>> {
+        let mut work = vec![frontier];
+        while let Some(root) = work.pop() {
+            if self.chain_memo.contains_key(&root) {
+                continue;
+            }
+            let mut prefix: Vec<(GuardId, bool)> = Vec::new();
+            let mut current = Some(root);
+            let base: Option<Rc<Vec<u64>>> = loop {
+                let Some(cid) = current else {
+                    break Some(Rc::new(vec![0u64; self.num_words]));
+                };
+                if let Some(done) = self.chain_memo.get(&cid) {
+                    break Some(done.clone());
+                }
+                let Some(chain) = graph.chains.get(&cid) else {
+                    break Some(Rc::new(vec![0u64; self.num_words]));
+                };
+                match &chain.kind {
+                    ChainKind::Guard {
+                        parent,
+                        guard,
+                        polarity,
+                    } => {
+                        prefix.push((*guard, *polarity));
+                        current = *parent;
+                    }
+                    ChainKind::Join { parents } => {
+                        let missing: Vec<ChainId> = parents
+                            .iter()
+                            .copied()
+                            .filter(|p| !self.chain_memo.contains_key(p))
+                            .collect();
+                        if !missing.is_empty() {
+                            work.push(root);
+                            work.extend(missing);
+                            break None;
+                        }
+                        if let [single] = parents.as_slice() {
+                            break Some(self.chain_memo[single].clone());
+                        }
+                        let mut iter = parents.iter();
+                        let Some(first) = iter.next() else {
+                            break Some(Rc::new(vec![0u64; self.num_words]));
+                        };
+                        let mut acc = self.chain_memo[first].as_ref().clone();
+                        for p in iter {
+                            let other = self.chain_memo[p].as_ref();
+                            for (a, &b) in acc.iter_mut().zip(other.iter()) {
+                                *a &= b;
+                            }
+                        }
+                        break Some(Rc::new(acc));
+                    }
+                }
+            };
+            if let Some(mut bits) = base {
+                if !prefix.is_empty() {
+                    let slice = Rc::make_mut(&mut bits);
+                    for (gid, pol) in prefix {
+                        let idx = (gid.0 as usize) * 2 + usize::from(pol);
+                        let w = idx / 64;
+                        if w < slice.len() {
+                            slice[w] |= 1u64 << (idx % 64);
+                        }
+                    }
+                }
+                self.chain_memo.insert(root, bits);
+            }
+        }
+        self.chain_memo
+            .get(&frontier)
+            .cloned()
+            .unwrap_or_else(|| Rc::new(vec![0u64; self.num_words]))
+    }
+
+    fn dominating_guards(&mut self, graph: &Graph, node: NodeId) -> Vec<(GuardId, bool)> {
+        let Some(n) = graph.nodes.get(&node) else {
+            return Vec::new();
+        };
+        if n.guard_frontiers.is_empty() || self.num_words == 0 {
+            return Vec::new();
+        }
+        let mut iter = n.guard_frontiers.iter().copied();
+        let first = iter.next().expect("non-empty frontiers");
+        let first_bits = self.frontier_dom(graph, first);
+        let mut acc: Option<Vec<u64>> = None;
+        for f in iter {
+            let fbits = self.frontier_dom(graph, f);
+            let cur = acc.get_or_insert_with(|| first_bits.as_ref().clone());
+            for (a, &b) in cur.iter_mut().zip(fbits.iter()) {
+                *a &= b;
+            }
+        }
+        let bits: &[u64] = acc.as_deref().unwrap_or(first_bits.as_slice());
+        let mut out = Vec::new();
+        for (w, &word) in bits.iter().enumerate() {
+            let mut rem = word;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                let idx = w * 64 + bit;
+                out.push((GuardId((idx / 2) as u32), idx % 2 == 1));
+                rem &= rem - 1;
+            }
+        }
+        out
+    }
+
+    fn render_term(&mut self, graph: &Graph, term: &Term) -> String {
+        if let Term::Ref { id } = term {
+            if let Some(s) = self.term_memo.get(id) {
+                return s.clone();
+            }
+            let s = term_text(graph, *id);
+            self.term_memo.insert(*id, s.clone());
+            return s;
+        }
+        render_term_compact(graph, term)
+    }
 }
 
 /// Pre-indexed `O(V + E)` forward and reverse adjacency over `ep::Graph` (skipping `LoopBack`),
@@ -267,6 +414,7 @@ fn extract_entry_operators_indexed(
     graph: &Graph,
     ridx: &RegionIndex<'_>,
     dag: &DagIndex,
+    dom: &mut GuardDomIndex,
     entry_key: &str,
     selector: Option<[u8; 4]>,
     opts: OperatorExtractOptions,
@@ -342,7 +490,7 @@ fn extract_entry_operators_indexed(
             _ => (false, None),
         };
 
-        let path_guards = resolve_dominating_guards(graph, halt.id);
+        let path_guards = resolve_dominating_guards(graph, dom, halt.id);
         let ancestors = dag.strict_ancestors(halt.id);
 
         // Collect every entry node strictly preceding `halt` (ordered deterministically).
@@ -366,22 +514,22 @@ fn extract_entry_operators_indexed(
                     call_instance,
                     ..
                 } => {
-                    if let Some(w) = extract_write_node(graph, n.id, n.site.pc, *kind, args) {
+                    if let Some(w) = extract_write_node(graph, dom, n.id, n.site.pc, *kind, args) {
                         raw_writes.push((n.id, w));
                     } else if let Some(c) =
-                        extract_call_node(graph, n.id, n.site.pc, *kind, args, *call_instance)
+                        extract_call_node(graph, dom, n.id, n.site.pc, *kind, args, *call_instance)
                     {
                         raw_calls.push((n.id, c));
                     }
                 }
                 NodeOp::Read { slot, .. } => {
-                    raw_reads.push(extract_read_node(graph, n.id, n.site.pc, slot));
+                    raw_reads.push(extract_read_node(graph, dom, n.id, n.site.pc, slot));
                 }
                 NodeOp::Apply { application } => {
                     if let Some(app) = graph.applications.get(application) {
                         let heff = helper_cache
                             .entry(app.callee)
-                            .or_insert_with(|| collect_helper_effects(graph, ridx, app.callee));
+                            .or_insert_with(|| collect_helper_effects(graph, ridx, dom, app.callee));
                         for w in &heff.writes {
                             raw_writes.push((n.id, w.clone()));
                         }
@@ -417,7 +565,7 @@ fn extract_entry_operators_indexed(
                 }
             }
 
-            let pre_guards = resolve_dominating_guards(graph, anchor_id);
+            let pre_guards = resolve_dominating_guards(graph, dom, anchor_id);
             let pre_guard_keys: BTreeSet<(u32, bool)> = pre_guards
                 .iter()
                 .map(|g| (g.guard_id, g.polarity))
@@ -493,7 +641,12 @@ struct RawCallNode {
     rendered_target: String,
 }
 
-fn collect_helper_effects(graph: &Graph, ridx: &RegionIndex<'_>, callee: u32) -> HelperEffects {
+fn collect_helper_effects(
+    graph: &Graph,
+    ridx: &RegionIndex<'_>,
+    dom: &mut GuardDomIndex,
+    callee: u32,
+) -> HelperEffects {
     let mut eff = HelperEffects::default();
     let mut hnodes = ridx.transitive_helper_nodes(callee, 16);
     hnodes.sort_by_key(|n| (n.site.pc, n.id.0));
@@ -505,17 +658,17 @@ fn collect_helper_effects(graph: &Graph, ridx: &RegionIndex<'_>, callee: u32) ->
                 call_instance,
                 ..
             } => {
-                if let Some(w) = extract_write_node(graph, hn.id, hn.site.pc, *kind, args) {
+                if let Some(w) = extract_write_node(graph, dom, hn.id, hn.site.pc, *kind, args) {
                     eff.writes.push(w);
                 } else if let Some(c) =
-                    extract_call_node(graph, hn.id, hn.site.pc, *kind, args, *call_instance)
+                    extract_call_node(graph, dom, hn.id, hn.site.pc, *kind, args, *call_instance)
                 {
                     eff.calls.push(c);
                 }
             }
             NodeOp::Read { slot, .. } => {
                 eff.reads
-                    .push(extract_read_node(graph, hn.id, hn.site.pc, slot));
+                    .push(extract_read_node(graph, dom, hn.id, hn.site.pc, slot));
             }
             _ => {}
         }
@@ -525,6 +678,7 @@ fn collect_helper_effects(graph: &Graph, ridx: &RegionIndex<'_>, callee: u32) ->
 
 fn extract_write_node(
     graph: &Graph,
+    dom: &mut GuardDomIndex,
     node_id: NodeId,
     pc: u32,
     kind: EffectKind,
@@ -543,8 +697,8 @@ fn extract_write_node(
     let slot = resolve_term_shallow(graph, slot_raw);
     let value = resolve_term_shallow(graph, val_raw);
     let slot_root = classify_slot_term(graph, slot_raw, 0);
-    let rendered_slot = render_term_compact(graph, slot_raw);
-    let rendered_value = render_term_compact(graph, val_raw);
+    let rendered_slot = dom.render_term(graph, slot_raw);
+    let rendered_value = dom.render_term(graph, val_raw);
 
     Some(SymbolicWrite {
         node_id: node_id.0,
@@ -558,18 +712,25 @@ fn extract_write_node(
     })
 }
 
-fn extract_read_node(graph: &Graph, node_id: NodeId, pc: u32, slot_raw: &Term) -> SymbolicRead {
+fn extract_read_node(
+    graph: &Graph,
+    dom: &mut GuardDomIndex,
+    node_id: NodeId,
+    pc: u32,
+    slot_raw: &Term,
+) -> SymbolicRead {
     SymbolicRead {
         node_id: node_id.0,
         pc,
         slot: resolve_term_shallow(graph, slot_raw),
         slot_root: classify_slot_term(graph, slot_raw, 0),
-        rendered_slot: render_term_compact(graph, slot_raw),
+        rendered_slot: dom.render_term(graph, slot_raw),
     }
 }
 
 fn extract_call_node(
     graph: &Graph,
+    dom: &mut GuardDomIndex,
     node_id: NodeId,
     pc: u32,
     kind: EffectKind,
@@ -595,7 +756,7 @@ fn extract_call_node(
             })
         })
         .unwrap_or(node_id.0);
-    let rendered_target = render_term_compact(graph, target_raw);
+    let rendered_target = dom.render_term(graph, target_raw);
 
     Some(RawCallNode {
         node_id: node_id.0,
@@ -609,13 +770,17 @@ fn extract_call_node(
     })
 }
 
-fn resolve_dominating_guards(graph: &Graph, node: NodeId) -> Vec<GuardConstraint> {
-    let guard_pairs: BTreeSet<(GuardId, bool)> = dominating_guards(graph, node);
+fn resolve_dominating_guards(
+    graph: &Graph,
+    dom: &mut GuardDomIndex,
+    node: NodeId,
+) -> Vec<GuardConstraint> {
+    let guard_pairs = dom.dominating_guards(graph, node);
     let mut out = Vec::with_capacity(guard_pairs.len());
     for (gid, polarity) in guard_pairs {
         if let Some(gnode) = graph.guards.get(&gid) {
             let cond = resolve_term_shallow(graph, &gnode.cond);
-            let raw = render_term_compact(graph, &gnode.cond);
+            let raw = dom.render_term(graph, &gnode.cond);
             let rendered = if polarity { raw } else { format!("!({raw})") };
             out.push(GuardConstraint {
                 guard_id: gid.0,

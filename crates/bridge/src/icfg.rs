@@ -11,6 +11,33 @@ use loom_evm::ep::graph::views::entry_nodes;
 use loom_evm::ep::Program as EpProgram;
 use serde::{Deserialize, Serialize};
 
+mod continuation_map_serde {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(
+        map: &BTreeMap<(u32, u32), Vec<(u32, u32)>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let entries: Vec<((u32, u32), &Vec<(u32, u32)>)> =
+            map.iter().map(|(&k, v)| (k, v)).collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(u32, u32), Vec<(u32, u32)>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let entries = Vec::<((u32, u32), Vec<(u32, u32)>)>::deserialize(deserializer)?;
+        Ok(entries.into_iter().collect())
+    }
+}
+
 /// A context-sensitive vertex `(func_entry, pc)` in the exact ICFG.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct IcfgVertex {
@@ -79,7 +106,8 @@ pub struct ExactIcfg {
     pub functions: BTreeMap<u32, FunctionIcfg>,
     /// All internal call edges (direct + resolved pointer candidates).
     pub call_edges: Vec<InternalCallEdge>,
-    /// Call-site continuation table: `(caller_entry, call_pc) -> [(callee_entry, continuation_pc)]`.
+/// Call-site continuation table: `(caller_entry, call_pc) -> [(callee_entry, continuation_pc)]`.
+    #[serde(with = "continuation_map_serde")]
     pub continuation_map: BTreeMap<(u32, u32), Vec<(u32, u32)>>,
     /// Reverse index: `pc -> [func_entry]` containing that PC.
     pub pc_to_functions: BTreeMap<u32, Vec<u32>>,

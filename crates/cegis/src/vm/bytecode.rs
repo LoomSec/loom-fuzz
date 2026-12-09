@@ -75,59 +75,124 @@ pub fn materialize_callback_contract_multiword(
     selector_returns: &[(u32, Vec<U256>)],
     fallback_return: &[U256],
 ) -> Vec<u8> {
+    if inner_calls.is_empty() {
+        materialize_callback_contract_staged(&[], selector_returns, fallback_return)
+    } else {
+        materialize_callback_contract_staged(&[inner_calls.to_vec()], selector_returns, fallback_return)
+    }
+}
+
+/// Emits CODECOPY + CALL + revert-propagation bytecode for a sequence of `MaterializedInnerCall` items.
+fn emit_inner_call_seq(
+    code: &mut Vec<u8>,
+    calls: &[MaterializedInnerCall],
+    payload_patches: &mut Vec<(usize, Vec<u8>)>,
+    revert_patches: &mut Vec<usize>,
+) {
+    for ic in calls {
+        let len = ic.calldata.len().min(4096) as u16;
+        if len > 0 {
+            code.push(0x61); // PUSH2 len
+            code.extend_from_slice(&len.to_be_bytes());
+            code.push(0x61); // PUSH2 <payload_off>
+            let patch_at = code.len();
+            code.extend_from_slice(&[0x00, 0x00]);
+            code.extend_from_slice(&[0x60, 0x00, 0x39]); // PUSH1 0; CODECOPY
+            payload_patches.push((patch_at, ic.calldata[..len as usize].to_vec()));
+        }
+        // CALL(gas, target, value, 0, len, 0, 0)
+        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00]); // retSize=0, retOffset=0
+        code.push(0x61);
+        code.extend_from_slice(&len.to_be_bytes()); // argsSize
+        code.extend_from_slice(&[0x60, 0x00]); // argsOffset=0
+        if ic.value.is_zero() {
+            code.extend_from_slice(&[0x60, 0x00]);
+        } else {
+            code.push(0x7f); // PUSH32 value
+            code.extend_from_slice(&ic.value.to_be_bytes::<32>());
+        }
+        code.push(0x73); // PUSH20 target
+        code.extend_from_slice(ic.target.as_slice());
+        // GAS; CALL; ISZERO; PUSH2 <revert_bubble_pc>; JUMPI
+        code.extend_from_slice(&[0x5a, 0xf1, 0x15, 0x61]);
+        revert_patches.push(code.len());
+        code.extend_from_slice(&[0x00, 0x00, 0x57]);
+    }
+}
+
+/// Compiles an exact minimal EVM callback runtime contract supporting `N >= 1` sequential
+/// or nested `Step::Splice` callback stages dispatched via a unified monotonic invocation counter
+/// at storage slot `0xdead` (incremented before executing each stage so both sequential
+/// and nested re-entrant splices execute in exact pre-order without infinite recursion),
+/// with inner-call revert propagation and a 2300-gas ETH stipend guard.
+pub fn materialize_callback_contract_staged(
+    stages: &[Vec<MaterializedInnerCall>],
+    selector_returns: &[(u32, Vec<U256>)],
+    fallback_return: &[U256],
+) -> Vec<u8> {
     let mut code = Vec::with_capacity(256);
     let mut payload_patches: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut patches_to_dispatch: Vec<usize> = Vec::new();
+    let mut revert_patches: Vec<usize> = Vec::new();
 
-    // 1. If `inner_calls` is non-empty, guard re-entry with storage slot `0xdead`.
-    let mut patch_skip_reenter: Option<usize> = None;
-    if !inner_calls.is_empty() {
-        code.extend_from_slice(&[
-            0x61, 0xde, 0xad, // PUSH2 0xdead
-            0x54, // SLOAD
-            0x61, // PUSH2 <skip_reenter_pc>
-        ]);
-        patch_skip_reenter = Some(code.len());
-        code.extend_from_slice(&[0x00, 0x00, 0x57]); // JUMPI
+    // 0. ETH stipend guard: `WETH.withdraw()` / `.transfer(amt)` forwards only 2,300 gas.
+    //    If remaining gas < 5,000, immediately STOP (~18 gas) so plain ETH transfers to
+    //    `callback_addr` succeed instead of OOG-reverting on `SLOAD(0xdead)` / `SSTORE`.
+    //    Full-gas re-entrant `.call{value: x}("")` carries >> 5,000 gas and runs normally.
+    code.extend_from_slice(&[
+        0x61, 0x13, 0x88, // PUSH2 5000
+        0x5a, // GAS
+        0x10, // LT  (GAS < 5000)
+        0x61, // PUSH2 <stipend_stop_pc>
+    ]);
+    let patch_stipend_stop = code.len();
+    code.extend_from_slice(&[0x00, 0x00, 0x57]); // JUMPI
 
-        // SSTORE(0xdead, 1)
-        code.extend_from_slice(&[0x60, 0x01, 0x61, 0xde, 0xad, 0x55]);
-
-        // Emit CODECOPY + CALL for each materialized inner call in strict sequence.
-        for ic in inner_calls {
-            let len = ic.calldata.len().min(4096) as u16;
-            if len > 0 {
-                code.push(0x61); // PUSH2 len
-                code.extend_from_slice(&len.to_be_bytes());
-                code.push(0x61); // PUSH2 <payload_off>
-                let patch_at = code.len();
-                code.extend_from_slice(&[0x00, 0x00]);
-                code.extend_from_slice(&[0x60, 0x00, 0x39]); // PUSH1 0; CODECOPY
-                payload_patches.push((patch_at, ic.calldata[..len as usize].to_vec()));
-            }
-            // CALL(gas, target, value, 0, len, 0, 0)
-            code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00]); // retSize=0, retOffset=0
-            code.push(0x61);
-            code.extend_from_slice(&len.to_be_bytes()); // argsSize
-            code.extend_from_slice(&[0x60, 0x00]); // argsOffset=0
-            if ic.value.is_zero() {
-                code.extend_from_slice(&[0x60, 0x00]);
-            } else {
-                code.push(0x7f); // PUSH32 value
-                code.extend_from_slice(&ic.value.to_be_bytes::<32>());
-            }
-            code.push(0x73); // PUSH20 target
-            code.extend_from_slice(ic.target.as_slice());
-            code.extend_from_slice(&[0x5a, 0xf1, 0x50]); // GAS; CALL; POP
+    // 1. Unified staged dispatch for all N >= 1 (skip if all stages are empty):
+    //    idx = SLOAD(0xdead); if idx < stages.len():
+    //      SSTORE(0xdead, idx + 1); run stages[idx]; jump to dispatch_pc.
+    let active_stages: &[Vec<MaterializedInnerCall>] =
+        if stages.iter().any(|s| !s.is_empty()) {
+            stages
+        } else {
+            &[]
+        };
+    if !active_stages.is_empty() {
+        let n_stages = active_stages.len().min(64);
+        // Load idx = SLOAD(0xdead)
+        code.extend_from_slice(&[0x61, 0xde, 0xad, 0x54]);
+        let mut stage_patches = Vec::with_capacity(n_stages);
+        for i in 0..n_stages {
+            code.extend_from_slice(&[0x80, 0x60, i as u8, 0x14, 0x61]); // DUP1; PUSH1 i; EQ; PUSH2 <stage_i>
+            stage_patches.push(code.len());
+            code.extend_from_slice(&[0x00, 0x00, 0x57]); // JUMPI
         }
+        // Exhausted all stages: POP idx; JUMP dispatch_pc
+        code.extend_from_slice(&[0x50, 0x61]);
+        patches_to_dispatch.push(code.len());
+        code.extend_from_slice(&[0x00, 0x00, 0x56]); // JUMP
 
-        // SSTORE(0xdead, 0)
-        code.extend_from_slice(&[0x60, 0x00, 0x61, 0xde, 0xad, 0x55]);
+        for (i, stage_calls) in active_stages.iter().take(n_stages).enumerate() {
+            let st_pc = code.len() as u16;
+            let p = stage_patches[i];
+            code[p..p + 2].copy_from_slice(&st_pc.to_be_bytes());
+            code.push(0x5b); // JUMPDEST
+            code.push(0x50); // POP idx
+            // SSTORE(0xdead, i + 1) BEFORE inner calls (enables nested re-entrant splices!)
+            code.extend_from_slice(&[0x60, (i + 1) as u8, 0x61, 0xde, 0xad, 0x55]);
+            emit_inner_call_seq(&mut code, stage_calls, &mut payload_patches, &mut revert_patches);
+            code.push(0x61); // PUSH2 <dispatch_pc>
+            patches_to_dispatch.push(code.len());
+            code.extend_from_slice(&[0x00, 0x00, 0x56]); // JUMP
+        }
     }
 
     // 2. Return dispatch section.
     let dispatch_pc = code.len() as u16;
-    if let Some(p) = patch_skip_reenter {
-        code[p..p + 2].copy_from_slice(&dispatch_pc.to_be_bytes());
+    if !patches_to_dispatch.is_empty() {
+        for p in patches_to_dispatch {
+            code[p..p + 2].copy_from_slice(&dispatch_pc.to_be_bytes());
+        }
         code.push(0x5b); // JUMPDEST
     }
 
@@ -177,7 +242,32 @@ pub fn materialize_callback_contract_multiword(
         }
     }
 
-    // 3. Append embedded inner calldata payloads and patch CODECOPY offsets.
+    // 3. Stipend STOP target (reached only when GAS < 5000).
+    let stipend_stop_pc = code.len() as u16;
+    code[patch_stipend_stop..patch_stipend_stop + 2]
+        .copy_from_slice(&stipend_stop_pc.to_be_bytes());
+    code.extend_from_slice(&[0x5b, 0x00]); // JUMPDEST; STOP
+
+    // 4. Inner-call revert propagation target (bubbles exact child returndata using PUSH1 0
+    //    rather than PUSH0 for full pre-Shanghai compatibility on 13M/16M blocks).
+    if !revert_patches.is_empty() {
+        let revert_bubble_pc = code.len() as u16;
+        for p in revert_patches {
+            code[p..p + 2].copy_from_slice(&revert_bubble_pc.to_be_bytes());
+        }
+        code.extend_from_slice(&[
+            0x5b, // JUMPDEST
+            0x3d, // RETURNDATASIZE
+            0x60, 0x00, // PUSH1 0 (srcOffset)
+            0x60, 0x00, // PUSH1 0 (destOffset)
+            0x3e, // RETURNDATACOPY
+            0x3d, // RETURNDATASIZE
+            0x60, 0x00, // PUSH1 0 (offset)
+            0xfd, // REVERT
+        ]);
+    }
+
+    // 5. Append embedded inner calldata payloads and patch CODECOPY offsets.
     for (patch_at, payload) in payload_patches {
         let off = code.len() as u16;
         code[patch_at..patch_at + 2].copy_from_slice(&off.to_be_bytes());

@@ -40,7 +40,7 @@ fn load_raw_bytecode_and_lep_roundtrip_parity() {
     assert_eq!(raw_bundle.contracts.len(), 1);
     let unit = &raw_bundle.contracts[0];
     assert!(!unit.runtime_code().is_empty());
-    assert!(!unit.cfg.functions.is_empty());
+    assert!(!unit.cfg.as_ref().expect("cold cfg").functions.is_empty());
     assert!(!unit.icfg.functions.is_empty());
     assert!(!unit.icfg.jumpdests.is_empty());
 

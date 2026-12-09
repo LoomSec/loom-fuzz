@@ -46,6 +46,7 @@ pub struct ForkConfig {
 pub struct PinnedBlock {
     pub number: u64,
     pub timestamp: u64,
+    pub base_fee_per_gas: Option<u128>,
 }
 
 type HttpProvider = RootProvider<Ethereum>;
@@ -100,11 +101,15 @@ struct DiskCacheBlob {
     #[serde(default)]
     basefee: u64,
     #[serde(default)]
+    base_fee_per_gas: Option<u128>,
+    #[serde(default)]
     accounts: Vec<(Address, Option<DiskAccount>)>,
     #[serde(default)]
     storage: Vec<(Address, U256, U256)>,
     #[serde(default)]
     block_hashes: Vec<(u64, B256)>,
+    #[serde(default)]
+    log_keys: Vec<(Address, Vec<U256>)>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -224,13 +229,20 @@ impl ForkDb {
                 cfg.block_number
             };
             let cid = if blob.chain_id > 0 { blob.chain_id } else { 1 };
+            let base_fee_per_gas = blob
+                .base_fee_per_gas
+                .or_else(|| (blob.basefee > 0).then_some(blob.basefee as u128));
+            let basefee_u64 = base_fee_per_gas
+                .map(|v| v.min(u64::MAX as u128) as u64)
+                .unwrap_or(blob.basefee);
             (
                 PinnedBlock {
                     number,
                     timestamp: blob.pinned_timestamp,
+                    base_fee_per_gas,
                 },
                 cid,
-                blob.basefee,
+                basefee_u64,
             )
         } else if offline {
             let expected = disk_path
@@ -249,7 +261,7 @@ impl ForkDb {
                 BlockId::latest()
             };
             let p = provider.clone();
-            let (blk_num, blk_ts, basefee_val, cid) = runtime.block_on(async move {
+            let (blk_num, blk_ts, base_fee_opt, cid) = runtime.block_on(async move {
                 let blk = p
                     .get_block(block_id)
                     .await
@@ -259,7 +271,7 @@ impl ForkDb {
                 Ok::<_, String>((
                     blk.header.number,
                     blk.header.timestamp,
-                    blk.header.base_fee_per_gas.unwrap_or(0),
+                    blk.header.base_fee_per_gas.map(u128::from),
                     cid,
                 ))
             })?;
@@ -267,9 +279,10 @@ impl ForkDb {
                 PinnedBlock {
                     number: blk_num,
                     timestamp: blk_ts,
+                    base_fee_per_gas: base_fee_opt,
                 },
                 cid,
-                basefee_val,
+                base_fee_opt.map(|v| v.min(u64::MAX as u128) as u64).unwrap_or(0),
             )
         };
 
@@ -407,15 +420,18 @@ impl ForkDb {
             .unwrap_or_default()
     }
 
-    /// Adaptive `eth_getLogs` query (`[2_000 -> 500 -> 100]` block windows, capped at 15s per request
-    /// so dense Erigon blocks never stall). Returns `None` immediately in offline mode.
+    /// Adaptive ascending `eth_getLogs` query (`[64 -> 512 -> 2_000]` block windows, capped at 5s per
+    /// attempt): high-volume contracts (WETH/USDC/routers) return in ~15ms on the first 64-block window
+    /// instead of stalling on 2,000-block scans, while dormant contracts widen automatically.
+    /// Returns `None` immediately in offline mode.
     pub fn get_logs_json(&self, address: Address) -> Option<serde_json::Value> {
         let provider = self.provider.as_ref()?.clone();
         let runtime = self.runtime.as_ref()?;
         let to_blk = self.pinned.number;
         let addr_hex = format!("0x{}", alloy_primitives::hex::encode(address.as_slice()));
         runtime.block_on(async move {
-            for window in [2_000u64, 500u64, 100u64] {
+            let mut last_empty: Option<serde_json::Value> = None;
+            for window in [64u64, 512u64, 2_000u64] {
                 let from_blk = to_blk.saturating_sub(window);
                 let filter = serde_json::json!({
                     "address": addr_hex,
@@ -424,13 +440,18 @@ impl ForkDb {
                 });
                 let fut = provider
                     .raw_request::<_, serde_json::Value>("eth_getLogs".into(), (filter,));
-                if let Ok(Ok(val)) = tokio::time::timeout(Duration::from_secs(15), fut).await {
-                    if val.is_array() {
-                        return Some(val);
+                if let Ok(Ok(val)) = tokio::time::timeout(Duration::from_secs(5), fut).await {
+                    if let Some(arr) = val.as_array() {
+                        if !arr.is_empty() {
+                            return Some(val);
+                        }
+                        last_empty = Some(val);
                     }
+                } else {
+                    break;
                 }
             }
-            None
+            last_empty
         })
     }
 
@@ -503,15 +524,37 @@ impl ForkDb {
                 .map_err(|e| format!("failed to create fork cache dir: {e}"))?;
         }
 
+        // Acquire an exclusive OS file lock on `<path>.lock` so concurrent workers writing
+        // to the same `block_<N>.json` serialize their read-merge-rename without lost updates.
+        let lock_fname = format!(
+            "{}.lock",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("block_cache.json")
+        );
+        let lock_path = path.with_file_name(lock_fname);
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("failed to open fork cache lock: {e}"))?;
+        lock_file
+            .lock()
+            .map_err(|e| format!("failed to lock fork cache: {e}"))?;
+
         // Merge with any concurrent on-disk `block_<N>.json` so parallel workers never clobber entries.
         let mut merged_accounts: BTreeMap<Address, Option<DiskAccount>> = BTreeMap::new();
         let mut merged_storage: BTreeMap<(Address, U256), U256> = BTreeMap::new();
         let mut merged_hashes: BTreeMap<u64, B256> = BTreeMap::new();
+        let mut merged_log_keys: BTreeMap<Address, Vec<U256>> = BTreeMap::new();
 
         let mut pinned_block = self.pinned.number;
         let mut pinned_timestamp = self.pinned.timestamp;
         let mut chain_id = self.chain_id;
         let mut basefee = self.basefee;
+        let mut base_fee_per_gas = self.pinned.base_fee_per_gas;
 
         if let Ok(raw) = std::fs::read(path) {
             if let Ok(existing) = serde_json::from_slice::<DiskCacheBlob>(&raw) {
@@ -527,6 +570,11 @@ impl ForkDb {
                 if basefee == 0 {
                     basefee = existing.basefee;
                 }
+                if base_fee_per_gas.is_none() {
+                    base_fee_per_gas = existing
+                        .base_fee_per_gas
+                        .or_else(|| (existing.basefee > 0).then_some(existing.basefee as u128));
+                }
                 for (addr, acc) in existing.accounts {
                     merged_accounts.insert(addr, acc);
                 }
@@ -535,6 +583,9 @@ impl ForkDb {
                 }
                 for (num, h) in existing.block_hashes {
                     merged_hashes.insert(num, h);
+                }
+                for (addr, keys) in existing.log_keys {
+                    merged_log_keys.insert(addr, keys);
                 }
             }
         }
@@ -557,18 +608,25 @@ impl ForkDb {
         for entry in self.block_hashes.iter() {
             merged_hashes.insert(*entry.key(), *entry.value());
         }
+        for entry in self.log_keys.iter() {
+            merged_log_keys.insert(*entry.key(), entry.value().clone());
+        }
 
         let blob = DiskCacheBlob {
             pinned_block,
             pinned_timestamp,
             chain_id: if chain_id > 0 { chain_id } else { 1 },
-            basefee,
+            basefee: base_fee_per_gas
+                .map(|v| v.min(u64::MAX as u128) as u64)
+                .unwrap_or(basefee),
+            base_fee_per_gas,
             accounts: merged_accounts.into_iter().collect(),
             storage: merged_storage
                 .into_iter()
                 .map(|((a, s), v)| (a, s, v))
                 .collect(),
             block_hashes: merged_hashes.into_iter().collect(),
+            log_keys: merged_log_keys.into_iter().collect(),
         };
 
         let bytes = serde_json::to_vec(&blob).map_err(|e| format!("cache serialize: {e}"))?;
@@ -580,6 +638,7 @@ impl ForkDb {
         let tmp = path.with_file_name(format!("{fname}.tmp.{}.{seq:x}", std::process::id()));
         std::fs::write(&tmp, bytes).map_err(|e| format!("cache write: {e}"))?;
         std::fs::rename(&tmp, path).map_err(|e| format!("cache rename: {e}"))?;
+        drop(lock_file);
         Ok(())
     }
 
@@ -609,6 +668,9 @@ impl ForkDb {
         }
         for (num, hash) in blob.block_hashes {
             self.block_hashes.insert(num, hash);
+        }
+        for (addr, keys) in blob.log_keys {
+            self.log_keys.insert(addr, keys);
         }
     }
 

@@ -8,8 +8,8 @@ pub mod fork;
 pub mod materialize;
 
 pub use bytecode::{
-    materialize_callback_contract, materialize_callback_contract_multiword, BytecodeCache,
-    MaterializedInnerCall,
+    materialize_callback_contract, materialize_callback_contract_multiword,
+    materialize_callback_contract_staged, BytecodeCache, MaterializedInnerCall,
 };
 pub use db::{BaseState, CegisDb, CegisDbError};
 pub use diagnostic::DiagnosticInspector;

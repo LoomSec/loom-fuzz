@@ -125,8 +125,8 @@ pub struct ContractUnit {
     pub codehash: [u8; 32],
     /// Public effect program (`loom_evm::ep::Program`).
     pub program: EpProgram,
-    /// Exact function-cut CFG (`loom_evm::cfg::Program`).
-    pub cfg: CfgProgram,
+    /// Exact function-cut CFG (`loom_evm::cfg::Program`), populated on cold build (`None` on `.icfg.json` cache hit).
+    pub cfg: Option<CfgProgram>,
     /// Context-sensitive ICFG helper view built from `cfg`.
     pub icfg: ExactIcfg,
 }
@@ -418,8 +418,7 @@ fn load_contract_unit_with_cache(
         }
     };
 
-    let cfg = build_exact_cfg(&runtime_bytes)?;
-    let icfg = ExactIcfg::from_cfg(&cfg, runtime_bytes.len());
+    let (icfg, cfg) = build_exact_icfg_cached(&runtime_bytes, lep_cache_dir)?;
     let codehash = keccak256(&runtime_bytes);
 
     Ok(ContractUnit {
@@ -478,6 +477,53 @@ pub(crate) fn analyze_runtime_bytes(bytes: &[u8]) -> Result<EpProgram, BridgeErr
     let analysis =
         Engine::analyze(&bytecode).map_err(|e| BridgeError::SemanticAnalysis(e.to_string()))?;
     Ok(analysis.program)
+}
+
+/// Recovers (or reloads from `<cache_dir>/<codehash_hex>.icfg.json`) the exact context-sensitive
+/// [`ExactIcfg`] for `runtime_bytes`, avoiding redundant `ExactBuilder::build` work across runs.
+pub fn load_exact_icfg_cached(
+    runtime_bytes: &[u8],
+    lep_cache_dir: Option<&Path>,
+) -> Result<ExactIcfg, BridgeError> {
+    build_exact_icfg_cached(runtime_bytes, lep_cache_dir).map(|(icfg, _)| icfg)
+}
+
+pub(crate) fn build_exact_icfg_cached(
+    runtime_bytes: &[u8],
+    lep_cache_dir: Option<&Path>,
+) -> Result<(ExactIcfg, Option<CfgProgram>), BridgeError> {
+    let effective_dir = lep_cache_dir
+        .map(PathBuf::from)
+        .or_else(default_lep_cache_dir);
+
+    if let Some(ref dir) = effective_dir {
+        let hash_hex = encode_hex_no_prefix(&keccak256(runtime_bytes));
+        let cache_path = dir.join(format!("{hash_hex}.icfg.json"));
+        if let Ok(raw) = fs::read(&cache_path) {
+            if let Ok(icfg) = serde_json::from_slice::<ExactIcfg>(&raw) {
+                return Ok((icfg, None));
+            }
+        }
+        let cfg = build_exact_cfg(runtime_bytes)?;
+        let icfg = ExactIcfg::from_cfg(&cfg, runtime_bytes.len());
+        if fs::create_dir_all(dir).is_ok() {
+            if let Ok(encoded) = serde_json::to_vec(&icfg) {
+                let seq = LEP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp = dir.join(format!(
+                    "{hash_hex}.icfg.tmp.{}.{seq:x}",
+                    std::process::id()
+                ));
+                if fs::write(&tmp, encoded).is_ok() {
+                    let _ = fs::rename(&tmp, &cache_path);
+                }
+            }
+        }
+        return Ok((icfg, Some(cfg)));
+    }
+
+    let cfg = build_exact_cfg(runtime_bytes)?;
+    let icfg = ExactIcfg::from_cfg(&cfg, runtime_bytes.len());
+    Ok((icfg, Some(cfg)))
 }
 
 /// Recovers the exact function-cut CFG directly from raw runtime bytecode.

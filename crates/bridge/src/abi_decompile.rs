@@ -134,13 +134,20 @@ pub(crate) fn decompile_entry_abi_indexed(
     let mut observed_root_offsets: BTreeSet<u64> = BTreeSet::new();
     let mut has_dynamic_calldata = false;
     let mut visited_terms: FxHashSet<u32> = FxHashSet::default();
+    let mut visited_guards: FxHashSet<u32> = FxHashSet::default();
 
     // Pass 1: Scan all guards, effects, reads, and applied helpers to populate `scopes`.
     for &node in &nodes {
         match &node.op {
             NodeOp::Decision { guard } | NodeOp::Assume { guard, .. } => {
                 if let Some(gn) = graph.guards.get(guard) {
-                    analyze_guard_expr(graph, &gn.cond, &mut scopes, &mut has_dynamic_calldata);
+                    analyze_guard_expr(
+                        graph,
+                        &gn.cond,
+                        &mut scopes,
+                        &mut has_dynamic_calldata,
+                        &mut visited_guards,
+                    );
                     scan_term_accesses(
                         graph,
                         &gn.cond,
@@ -385,22 +392,28 @@ fn analyze_guard_expr(
     term: &Term,
     scopes: &mut BTreeMap<BaseExpr, ScopeFacts>,
     has_dynamic: &mut bool,
+    visited: &mut FxHashSet<u32>,
 ) {
+    if let Term::Ref { id } = term {
+        if !visited.insert(*id) {
+            return;
+        }
+    }
     let t = deref(graph, term);
     match t {
         Term::Unary {
             op: UnaryOp::IsZero | UnaryOp::NonZero,
             value,
         } => {
-            analyze_guard_expr(graph, value, scopes, has_dynamic);
+            analyze_guard_expr(graph, value, scopes, has_dynamic, visited);
         }
         Term::Binary {
             op: BinaryOp::And | BinaryOp::Or,
             left,
             right,
         } => {
-            analyze_guard_expr(graph, left, scopes, has_dynamic);
-            analyze_guard_expr(graph, right, scopes, has_dynamic);
+            analyze_guard_expr(graph, left, scopes, has_dynamic, visited);
+            analyze_guard_expr(graph, right, scopes, has_dynamic, visited);
         }
         Term::Binary { op, left, right } => {
             let l = deref(graph, left);

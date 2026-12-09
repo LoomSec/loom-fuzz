@@ -26,11 +26,11 @@ pub use cegis_loop::{
     DEFAULT_CALLBACK_ADDR,
 };
 pub use concolic::{
-    eval_evm_binop, keccak_mapping_slot, map_pc_to_canonical_guard, solve_path_query,
-    solve_skeleton_concolic, CallbackInvocation, ConcolicInspector, ConcolicModel, ConcolicSession,
-    ExtraConstraint, GroundingContext, IcfgDistances, MappingQuery, PathBranch, PathSolveOutcome,
-    RootStepSymSpec, SymArena, SymBinOp, SymCallObs, SymExpr, SymId, SymSstoreObs, SymTernOp,
-    SymUnOp, MAX_CONCOLIC_FLIPS,
+    eval_evm_binop, keccak_mapping_slot, map_pc_to_canonical_guard, seed_icfg_cache,
+    solve_path_query, solve_skeleton_concolic, CallbackInvocation, ConcolicInspector,
+    ConcolicModel, ConcolicSession, ExtraConstraint, GroundingContext, IcfgDistances, MappingQuery,
+    PathBranch, PathSolveOutcome, RootStepSymSpec, SymArena, SymBinOp, SymCallObs, SymExpr, SymId,
+    SymSstoreObs, SymTernOp, SymUnOp, MAX_CONCOLIC_FLIPS,
 };
 pub use smt::{
     ExternalCallBinding, RawSmtResult, SmtBackend, SmtFormulaBuilder, SmtModel, SmtOutcome,

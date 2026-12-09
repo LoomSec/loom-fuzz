@@ -404,29 +404,37 @@ fn run_cegis_two_round_loop_then_replay_and_forge_exploit_green() {
         String::from_utf8_lossy(&replay_out.stderr)
     );
 
-    // 3. Foundry PoC synthesis + REAL `forge test` -> exit 0 + PASS!
+    // 3. Foundry PoC synthesis (+ REAL `forge test` -> exit 0 + PASS when `forge` is installed)!
+    let has_forge = Command::new("forge").arg("--version").output().is_ok();
     let forge_dir = dir.join("forge_poc");
-    let exploit_out = Command::new(loom_fuzz_bin())
+    let mut exploit_cmd = Command::new(loom_fuzz_bin());
+    exploit_cmd
         .env("NO_PROXY", "127.0.0.1,localhost")
         .args(["exploit"])
         .arg(&poc_path)
         .arg("--code")
         .arg(&code_path)
         .arg("--out")
-        .arg(&forge_dir)
-        .output()
-        .expect("run loom-fuzz exploit");
+        .arg(&forge_dir);
+    if !has_forge {
+        exploit_cmd.arg("--no-forge");
+    }
+    let exploit_out = exploit_cmd.output().expect("run loom-fuzz exploit");
     assert!(
         exploit_out.status.success(),
-        "loom-fuzz exploit (forge test) failed:\nstdout={}\nstderr={}",
+        "loom-fuzz exploit failed:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&exploit_out.stdout),
         String::from_utf8_lossy(&exploit_out.stderr)
     );
-    let exploit_stdout = String::from_utf8_lossy(&exploit_out.stdout);
-    assert!(
-        exploit_stdout.contains("PASS") || exploit_stdout.contains("passed"),
-        "expected forge test PASS in exploit stdout: {exploit_stdout}"
-    );
+    assert!(forge_dir.join("foundry.toml").is_file());
+    assert!(forge_dir.join("test/PoC.t.sol").is_file());
+    if has_forge {
+        let exploit_stdout = String::from_utf8_lossy(&exploit_out.stdout);
+        assert!(
+            exploit_stdout.contains("PASS") || exploit_stdout.contains("passed"),
+            "expected forge test PASS in exploit stdout: {exploit_stdout}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -165,13 +165,15 @@ impl CegisDb {
         }
     }
 
-    /// Installs an SMT-materialized deployment (e.g. callback contract) before concrete execution.
+    /// Installs an SMT-materialized deployment (e.g. callback contract) before concrete execution,
+    /// preserving any pre-funded ETH balance at `dep.address` so $W_0^{\text{init}} \equiv W_0^{\text{exec}}$.
     pub fn install_deployment(&mut self, dep: &Deployment) {
         let (hash, bc) = self.base.bytecodes.get_or_analyze(&dep.runtime);
+        let prev_bal = self.eth_balance(dep.address);
         self.working_accounts.insert(
             dep.address,
             Some(AccountInfo {
-                balance: dep.balance,
+                balance: prev_bal.max(dep.balance),
                 nonce: 1,
                 code_hash: hash,
                 code: Some(bc),

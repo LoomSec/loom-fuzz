@@ -13,7 +13,14 @@ import time
 from pathlib import Path
 from typing import Any, Protocol
 
-from fastapi import FastAPI, HTTPException
+try:
+    from fastapi import FastAPI, HTTPException
+
+    HAS_FASTAPI = True
+except ImportError:  # pragma: no cover - CPU harvester hosts without FastAPI
+    HAS_FASTAPI = False
+    FastAPI = Any  # type: ignore[misc,assignment]
+    HTTPException = RuntimeError  # type: ignore[misc,assignment]
 
 from .grammar import SkeletonParseError, SkeletonProgram, parse_skeleton
 from .model import (
@@ -88,6 +95,8 @@ def resolve_server_config(
 
 
 def create_app(proposer: SkeletonProposer, max_batch_g: int = 16) -> FastAPI:
+    if not HAS_FASTAPI:
+        raise RuntimeError("FastAPI is required to create the HTTP app")
     app = FastAPI(
         title="Loom-Synth v0.3 GPU Neural CEGIS Server",
         version="0.3.0",

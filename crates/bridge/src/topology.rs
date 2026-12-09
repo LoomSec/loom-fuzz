@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::BridgeError;
 use crate::icfg::ExactIcfg;
 use crate::loader::{
-    analyze_runtime_bytes_cached, build_exact_cfg, keccak256, AnalysisBundle, ContractUnit,
+    analyze_runtime_bytes_cached, build_exact_icfg_cached, keccak256, AnalysisBundle, ContractUnit,
 };
 use crate::raw_dep::{classify_slot_term, SlotRoot};
 
@@ -155,7 +155,7 @@ pub struct ClosedTopology {
 
 struct CompiledTemplate {
     program: EpProgram,
-    cfg: CfgProgram,
+    cfg: Option<CfgProgram>,
     icfg: ExactIcfg,
 }
 
@@ -220,8 +220,8 @@ impl<'a, F: StateFetcher> TopologyBuilder<'a, F> {
         let codehash = keccak256(&code);
         if let std::collections::btree_map::Entry::Vacant(e) = self.compiled_cache.entry(codehash) {
             let program = analyze_runtime_bytes_cached(&code, self.lep_cache_dir.as_deref())?;
-            let exact_cfg = build_exact_cfg(&code)?;
-            let icfg = ExactIcfg::from_cfg(&exact_cfg, code.len());
+            let (icfg, exact_cfg) =
+                build_exact_icfg_cached(&code, self.lep_cache_dir.as_deref())?;
             e.insert(CompiledTemplate {
                 program,
                 cfg: exact_cfg,
