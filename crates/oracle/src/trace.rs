@@ -20,12 +20,25 @@ pub struct TxStep {
     pub value: [u8; 32],
     /// Raw transaction calldata bytes.
     pub calldata: Vec<u8>,
+    /// Optional timestamp advance (`vm.warp(block.timestamp + timestamp_delta)`) before this step.
+    #[serde(default)]
+    pub timestamp_delta: u64,
+    /// Optional block number advance (`vm.roll(block.number + block_delta)`) before this step.
+    #[serde(default)]
+    pub block_delta: u64,
 }
 
 impl TxStep {
     /// Extracts the 4-byte function selector if `calldata.len() >= 4`.
     pub fn selector(&self) -> Option<[u8; 4]> {
         self.calldata.get(..4).and_then(|s| s.try_into().ok())
+    }
+
+    /// Builder helper attaching `warp`/`roll` deltas before executing this step.
+    pub fn with_env_deltas(mut self, timestamp_delta: u64, block_delta: u64) -> Self {
+        self.timestamp_delta = timestamp_delta;
+        self.block_delta = block_delta;
+        self
     }
 }
 

@@ -8,11 +8,11 @@
 use std::fmt::Write as _;
 
 use alloy_primitives::U256;
-use loom_fuzz_oracle::{hex_addr, hex_bytes, Poc, PocCall, TxStep};
+use loom_fuzz_oracle::{hex_addr, hex_bytes, Poc, PocCall, TxStep, GOAL_KIND_ECON};
 
 use crate::sol::{
-    addr_expr, hex_literal, ierc721_sol, render_deploy_etches, u256_hex64, vm_sol,
-    ProjectArtifacts, VM_ADDRESS,
+    addr_expr, hex_literal, ierc721_sol, render_deploy_etches, render_step_env_advances,
+    u256_hex64, vm_sol, ProjectArtifacts, VM_ADDRESS,
 };
 use crate::sol::{foundry_toml, run_sh};
 use crate::synth::PocgenError;
@@ -20,6 +20,13 @@ use crate::synth::PocgenError;
 /// Collects deduplicated candidate contract addresses observed in the witness trace.
 pub(crate) fn asset_inventory(poc: &Poc) -> Vec<[u8; 20]> {
     let mut out: Vec<[u8; 20]> = Vec::new();
+    if let Some(val) = &poc.econ_valuation {
+        for liq in &val.token_liquidations {
+            if liq.token != [0u8; 20] && !out.contains(&liq.token) {
+                out.push(liq.token);
+            }
+        }
+    }
     let mut push = |c: &PocCall| {
         if let Ok(addr) = hex_addr(&c.to) {
             if addr != [0u8; 20] && !out.contains(&addr) {
@@ -146,8 +153,22 @@ pub(crate) fn build_fork_profit_artifacts(
         }
     }
 
+    let is_econ = poc.goal_kind == GOAL_KIND_ECON;
+    let coalition: Vec<[u8; 20]> = poc
+        .econ_valuation
+        .as_ref()
+        .filter(|v| !v.coalition.is_empty())
+        .map(|v| v.coalition.clone())
+        .unwrap_or_else(|| vec![recipient]);
+
+    let _ = writeln!(sol, "    function _coalitionEthBalance() internal view returns (uint256 total) {{");
+    for &member in &coalition {
+        let _ = writeln!(sol, "        total += {}.balance;", addr_expr(member));
+    }
+    let _ = writeln!(sol, "    }}\n");
+
     let _ = writeln!(sol, "    function testWitnessFork() public {{");
-    let _ = writeln!(sol, "        uint256 ethBefore = CALLER.balance;");
+    let _ = writeln!(sol, "        uint256 ethBefore = _coalitionEthBalance();");
     if !assets.is_empty() {
         let _ = writeln!(
             sol,
@@ -191,6 +212,7 @@ pub(crate) fn build_fork_profit_artifacts(
     for (idx, step) in steps.iter().enumerate() {
         let val = U256::from_be_bytes(step.value);
         let _ = writeln!(sol, "        {{");
+        sol.push_str(&render_step_env_advances("            ", step));
         let caller_expr = addr_expr(step.caller);
         let _ = writeln!(sol, "            vm.prank({caller_expr}, {caller_expr});");
         if val == U256::ZERO {
@@ -214,7 +236,8 @@ pub(crate) fn build_fork_profit_artifacts(
         let _ = writeln!(sol, "        }}");
     }
 
-    let _ = writeln!(sol, "        uint256 ethAfter = CALLER.balance;");
+    let _ = writeln!(sol, "        uint256 ethAfter = _coalitionEthBalance();");
+    let _ = writeln!(sol, "        bool econProfited = ethAfter > ethBefore;");
     let _ = writeln!(sol, "        if (ethAfter > ethBefore) {{");
     let _ = writeln!(sol, "            emit AssetDelta(address(0), \"ETH\", ethBefore, ethAfter);");
     let _ = writeln!(sol, "        }}");
@@ -226,6 +249,9 @@ pub(crate) fn build_fork_profit_artifacts(
             "            (, uint256 balAfter) = _erc20Balance({}, CALLER);",
             addr_expr(asset),
         );
+        let _ = writeln!(sol, "            if (balAfter > erc20Before[{i}]) {{");
+        let _ = writeln!(sol, "                econProfited = true;");
+        let _ = writeln!(sol, "            }}");
         let _ = writeln!(
             sol,
             "            emit AssetDelta({}, \"ERC20\", erc20Before[{i}], balAfter);",
@@ -246,6 +272,7 @@ pub(crate) fn build_fork_profit_artifacts(
             sol,
             "            if (ownerAfter == CALLER && nftBefore[{k}] != CALLER) {{"
         );
+        let _ = writeln!(sol, "                econProfited = true;");
         let _ = writeln!(
             sol,
             "                emit AssetDelta({}, \"ERC721\", 0, 1);",
@@ -255,23 +282,38 @@ pub(crate) fn build_fork_profit_artifacts(
         let _ = writeln!(sol, "        }}");
     }
 
+    if is_econ {
+        let _ = writeln!(
+            sol,
+            "        require(econProfited, \"econ goal requires strictly positive ETH/token profit delta\");"
+        );
+    }
+
     let _ = writeln!(sol, "    }}");
     let _ = writeln!(sol, "}}");
 
-    let readme = format!(
+    let mut readme = format!(
         "# Loom Fuzz Fork Verification Test\n\n\
          - Format: `{}`\n\
+         - Goal: `{}`\n\
          - Family: `{:?}` (`{}`)\n\
          - Contract: `{}`\n\
          - Steps: `{}`\n\
          - Evidence: {}\n",
         poc.format,
+        poc.goal_kind,
         poc.hit_meta.family,
         poc.hit_meta.predicate,
         poc.contract_addr,
         steps.len(),
         poc.evidence.summary,
     );
+    if let Some(delta) = &poc.econ_delta_wei {
+        let _ = writeln!(readme, "- Net Econ Delta (wei): `{delta}`");
+    }
+    if let Some(skel) = &poc.skeleton_lambda_evm {
+        let _ = writeln!(readme, "\n## Skeleton (`lambda_evm`)\n```text\n{skel}\n```");
+    }
 
     Ok(ProjectArtifacts {
         foundry_toml: foundry_toml(true),

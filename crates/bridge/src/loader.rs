@@ -326,7 +326,7 @@ fn load_contract_unit(index: u32, input: ContractInput) -> Result<ContractUnit, 
     })
 }
 
-fn analyze_runtime_bytes(bytes: &[u8]) -> Result<EpProgram, BridgeError> {
+pub(crate) fn analyze_runtime_bytes(bytes: &[u8]) -> Result<EpProgram, BridgeError> {
     loom_evm::exact::reset_chain_arena();
     let bytecode =
         Bytecode::decode(bytes.to_vec()).map_err(|e| BridgeError::BytecodeDecode(e.to_string()))?;

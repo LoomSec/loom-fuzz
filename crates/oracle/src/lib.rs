@@ -13,6 +13,7 @@
 //! - **Live search gating**: exposes [`quick_check`] / [`quick_check_with`] so the fuzzing
 //!   engine verifies real witness satisfaction before stopping.
 
+pub mod econ;
 pub mod family;
 pub mod poc;
 pub mod report;
@@ -21,13 +22,15 @@ pub mod verdict;
 
 pub use loom_fuzz_bridge::{GuardConstraint, Hit, TargetSite, VulnFamily};
 
+pub use econ::{judge_econ, EconValuation, TokenLiquidation};
 pub use family::{
     build_concrete_env, check_family, verify_dominating_guards, Evidence, FamilyCheck,
     JudgeContext,
 };
 pub use poc::{
-    build_poc, witness_digest, OracleError, Poc, PocBuildOptions, PocCall, PocDeployment,
-    PocEvidence, PocFork, PocHitMeta, PocStep, POC_FORMAT,
+    build_econ_poc, build_poc, witness_digest, OracleError, Poc, PocBuildOptions, PocCall,
+    PocDeployment, PocEvidence, PocFork, PocHitMeta, PocStep, GOAL_KIND_ECON, GOAL_KIND_LOOM_HIT,
+    POC_FORMAT,
 };
 pub use report::{
     build_report, compute_coverage, coverage_from_counts, Budgets, Coverage, FuzzReport, HitEntry,

@@ -1,16 +1,18 @@
-//! Foundry PoC synthesizer (`loom-fuzz-pocgen`) over `loom-fuzz-oracle` (`loom-fuzz-poc@2`)
+//! Foundry PoC synthesizer (`loom-fuzz-pocgen`) over `loom-fuzz-oracle` (`loom-fuzz-poc@3`)
 //! and `loom-fuzz-bridge`.
 //!
-//! Supports all 23 `loom-evm` vulnerability families across three verification modes:
+//! Supports both economic conservation goals (`goal_kind == "econ"`) and all 23 `loom-evm`
+//! vulnerability families (`goal_kind == "loom_hit"`):
 //! - **L2 Single-Tx (`synth`)**: ERC-20 `transfer`/`transferFrom` or dynamic-tail `MockERC20`
-//!   impact tests (`test/PoC.t.sol`), plus generalized single-tx witness verification for every
-//!   vulnerability family (`AccessControl`, `ArbitraryDelegatecall`, `Reentrancy`, `OwnFundsPayment`,
-//!   `DoubleStateUpdate`, `LockExpiry`, `SignatureValidation`, etc.).
+//!   impact tests (`test/PoC.t.sol`), generalized single-tx witness verification, and local
+//!   economic profit verification (`vm.warp`/`vm.roll` + `vm.etch` for SMT-materialized callbacks).
 //! - **L3 Multi-Step (`l3`)**: DeFiHackLabs-style `src/Attacker.sol` sequence driver +
-//!   `test/PoC.t.sol` verifying multi-transaction witnesses.
+//!   `test/PoC.t.sol` with per-step `vm.warp`/`vm.roll`, `vm.etch` callback deployments, and
+//!   economic/state-mutation verification.
 //! - **Fork ProfitTest (`profit`)**: Fork-direct `test/Profit.t.sol` probing ERC-20, ERC-721,
-//!   and native ETH balance deltas across trace assets.
-//! - **Foundry Runner (`project`)**: `forge_test` with automatic loopback `NO_PROXY` isolation.
+//!   and coalition native ETH balance deltas across trace assets and liquidated tokens.
+//! - **Foundry Runner (`project`)**: `forge_test` with automatic loopback `NO_PROXY` isolation
+//!   and authenticated `anvil --fork-header` proxy support.
 
 mod l3;
 mod profit;

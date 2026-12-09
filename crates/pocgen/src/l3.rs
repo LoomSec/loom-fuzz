@@ -11,13 +11,13 @@ use std::fmt::Write as _;
 
 use alloy_primitives::U256;
 use loom_fuzz_bridge::detect::VulnFamily;
-use loom_fuzz_oracle::{hex_addr, hex_word, Poc, TxStep};
+use loom_fuzz_oracle::{hex_addr, hex_word, Poc, TxStep, GOAL_KIND_ECON};
 
 use crate::profit::build_fork_profit_artifacts;
 use crate::sol::{
     addr_expr, foundry_toml, hex_literal, ierc20_sol, mapping_slot_addr, mock_erc20_sol,
-    nested_mapping_slot_addr, render_deploy_etches, render_prestate_stores, run_sh, u256_hex64,
-    vm_sol, ProjectArtifacts, VM_ADDRESS,
+    nested_mapping_slot_addr, render_deploy_etches, render_prestate_stores,
+    render_step_env_advances, run_sh, u256_hex64, vm_sol, ProjectArtifacts, VM_ADDRESS,
 };
 use crate::synth::{
     encode_with_selector, find_target_slot, head_words_of, parse_head_shape,
@@ -39,12 +39,19 @@ pub(crate) fn build_l3_artifacts(
         return build_fork_profit_artifacts(poc, steps, contract);
     }
 
+    let has_env_deltas = steps
+        .iter()
+        .any(|s| s.timestamp_delta > 0 || s.block_delta > 0);
+
     // Attempt structured MockERC20 impact synthesis on ArbitraryCall / UncheckedCall
-    // when the final step has a clean target slot matching the convicting call.
-    if matches!(
-        poc.hit_meta.family,
-        VulnFamily::ArbitraryCall | VulnFamily::UncheckedCall
-    ) {
+    // when the final step has a clean target slot matching the convicting call and no warp/roll.
+    if poc.goal_kind != GOAL_KIND_ECON
+        && !has_env_deltas
+        && matches!(
+            poc.hit_meta.family,
+            VulnFamily::ArbitraryCall | VulnFamily::UncheckedCall
+        )
+    {
         if let Some(artifacts) = try_build_l3_erc20_artifacts(
             poc,
             steps,
@@ -57,7 +64,7 @@ pub(crate) fn build_l3_artifacts(
         }
     }
 
-    // Generalized multi-step sequence driver for all 23 vulnerability families.
+    // Generalized multi-step sequence driver for econ goals and all 23 vulnerability families.
     build_l3_general_artifacts(poc, steps, runtime_code, prestate, contract, params)
 }
 
@@ -285,8 +292,8 @@ fn try_build_l3_erc20_artifacts(
     }))
 }
 
-/// Generalized multi-step Foundry verification harness supporting all 23 families.
-fn build_l3_general_artifacts(
+/// Generalized multi-step Foundry verification harness supporting `econ` goals and all 23 families.
+pub(crate) fn build_l3_general_artifacts(
     poc: &Poc,
     steps: &[TxStep],
     runtime_code: &[u8],
@@ -295,6 +302,27 @@ fn build_l3_general_artifacts(
     _params: &ExploitParams,
 ) -> Result<ProjectArtifacts, PocgenError> {
     let deploy_etches = render_deploy_etches(&poc.deployments)?;
+    let is_econ = poc.goal_kind == GOAL_KIND_ECON;
+    let last_caller = steps.last().map(|s| s.caller).unwrap_or([0xaa; 20]);
+    let coalition: Vec<[u8; 20]> = poc
+        .econ_valuation
+        .as_ref()
+        .filter(|v| !v.coalition.is_empty())
+        .map(|v| v.coalition.clone())
+        .unwrap_or_else(|| vec![last_caller]);
+    let econ_tokens: Vec<[u8; 20]> = poc
+        .econ_valuation
+        .as_ref()
+        .map(|v| {
+            let mut ts = Vec::new();
+            for liq in &v.token_liquidations {
+                if liq.token != [0u8; 20] && !ts.contains(&liq.token) {
+                    ts.push(liq.token);
+                }
+            }
+            ts
+        })
+        .unwrap_or_default();
 
     // Build `src/Attacker.sol` sequence driver.
     let mut attacker_sol = String::new();
@@ -366,9 +394,49 @@ fn build_l3_general_artifacts(
         }
     }
     let _ = writeln!(test_sol, "        driver = new Attacker(VICTIM);");
+    if is_econ {
+        // Fund VICTIM in local non-fork mode when econ goal drains ETH from VICTIM.
+        let _ = writeln!(test_sol, "        if (VICTIM.balance == 0) {{ vm.deal(VICTIM, 10 ether); }}");
+    }
     let _ = writeln!(test_sol, "    }}\n");
 
+    if is_econ {
+        let _ = writeln!(test_sol, "    function _coalitionEthBalance() internal view returns (uint256 total) {{");
+        for &m in &coalition {
+            let _ = writeln!(test_sol, "        total += {}.balance;", addr_expr(m));
+        }
+        let _ = writeln!(test_sol, "    }}\n");
+        let _ = writeln!(test_sol, "    function _erc20Balance(address asset, address who) internal view returns (bool ok, uint256 bal) {{");
+        let _ = writeln!(test_sol, "        (bool s, bytes memory r) = asset.staticcall{{gas: 100_000}}(abi.encodeWithSelector(0x70a08231, who));");
+        let _ = writeln!(test_sol, "        if (!s || r.length != 32) return (false, 0);");
+        let _ = writeln!(test_sol, "        return (true, abi.decode(r, (uint256)));");
+        let _ = writeln!(test_sol, "    }}\n");
+    }
+
     let _ = writeln!(test_sol, "    function testMultiStepWitness() public {{");
+    if is_econ {
+        let _ = writeln!(test_sol, "        uint256 ethBefore = _coalitionEthBalance();");
+        if !econ_tokens.is_empty() {
+            let _ = writeln!(
+                test_sol,
+                "        bool[] memory tokOk = new bool[]({});",
+                econ_tokens.len()
+            );
+            let _ = writeln!(
+                test_sol,
+                "        uint256[] memory tokBefore = new uint256[]({});",
+                econ_tokens.len()
+            );
+            for (i, &tok) in econ_tokens.iter().enumerate() {
+                let _ = writeln!(
+                    test_sol,
+                    "        (tokOk[{i}], tokBefore[{i}]) = _erc20Balance({}, {});",
+                    addr_expr(tok),
+                    addr_expr(last_caller),
+                );
+            }
+        }
+    }
     if let Some(slot) = write_slot {
         let _ = writeln!(
             test_sol,
@@ -383,6 +451,7 @@ fn build_l3_general_artifacts(
         } else {
             addr_expr(step.target)
         };
+        test_sol.push_str(&render_step_env_advances("        ", step));
         let caller_expr = addr_expr(step.caller);
         let _ = writeln!(test_sol, "        vm.prank({caller_expr}, {caller_expr});");
         if val == U256::ZERO {
@@ -402,6 +471,28 @@ fn build_l3_general_artifacts(
         let _ = writeln!(
             test_sol,
             "        require(ok_{idx}, \"step {idx} reverted\");"
+        );
+    }
+    if is_econ {
+        let _ = writeln!(test_sol, "        uint256 ethAfter = _coalitionEthBalance();");
+        let _ = writeln!(test_sol, "        bool econProfited = ethAfter > ethBefore;");
+        for (i, &tok) in econ_tokens.iter().enumerate() {
+            let _ = writeln!(test_sol, "        if (tokOk[{i}]) {{");
+            let _ = writeln!(
+                test_sol,
+                "            (, uint256 balAfter) = _erc20Balance({}, {});",
+                addr_expr(tok),
+                addr_expr(last_caller),
+            );
+            let _ = writeln!(
+                test_sol,
+                "            if (balAfter > tokBefore[{i}]) {{ econProfited = true; }}"
+            );
+            let _ = writeln!(test_sol, "        }}");
+        }
+        let _ = writeln!(
+            test_sol,
+            "        require(econProfited, \"econ goal requires strictly positive ETH/token profit delta\");"
         );
     }
     if let Some(slot) = write_slot {

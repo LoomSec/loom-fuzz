@@ -1,413 +1,694 @@
-//! End-to-end CLI pipeline tests for `loom-fuzz`: `run`, `replay`, `exploit`, and `bench`.
+//! End-to-end CLI pipeline tests for `loom-fuzz` v0.3 GPU-native Neural CEGIS:
+//! 1. `export-graph` -> canonical `loom-graph@1` JSON.
+//! 2. `eval-cegis` -> exact `sat_confirmed` (`reward = 1.0`) & `unsat` (`reward = 0.0` + `UnsatCore`) JSONL.
+//! 3. `run --model-url <local_mock>` (2-round CEGIS loop: UNSAT core -> repaired 2-step SAT + revm confirm)
+//!    -> `loom-fuzz-poc@3` `poc.json` -> `replay` exit 0 -> `exploit` `forge test` GREEN!
+//! 4. `run` without `--model-url` -> fails closed with non-zero exit (zero CPU fallback).
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+use loom_fuzz_oracle::{bytes_hex, POC_FORMAT};
+
+fn loom_fuzz_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_loom-fuzz"))
 }
 
-fn fixture(rel: &str) -> String {
-    repo_root().join("fixtures").join(rel).to_string_lossy().into_owned()
-}
-
-fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_loom-fuzz")
-}
-
-fn out_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("loom-fuzz-v2-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("loom_cli_v03_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir temp");
     dir
 }
 
-fn run_cli(args: &[&str]) -> Output {
-    Command::new(bin())
-        .args(args)
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("no_proxy", "127.0.0.1,localhost")
+/// Builds a real 2-function EVM contract (verified exact offsets):
+/// - `0x11111111()`: `SSTORE(0, 1); STOP`
+/// - `0x22222222(uint256 x)`: `require(SLOAD(0) == 1); require(x == 0x1337); SSTORE(1, 0xbeef); STOP`
+///
+/// Returns `(runtime_bytes, sstore_pc)` where `sstore_pc` is the PC of `SSTORE(1, 0xbeef)`.
+fn build_two_step_contract() -> (Vec<u8>, u32) {
+    // Dispatcher:
+    //  0x00: 60 00          PUSH1 0
+    //  0x02: 35             CALLDATALOAD
+    //  0x03: 60 e0          PUSH1 0xe0
+    //  0x05: 1c             SHR
+    //  0x06: 80             DUP1
+    //  0x07: 63 11 11 11 11 PUSH4 0x11111111
+    //  0x0c: 14             EQ
+    //  0x0d: 60 1d          PUSH1 0x1d  (unlock)
+    //  0x0f: 57             JUMPI
+    //  0x10: 63 22 22 22 22 PUSH4 0x22222222
+    //  0x15: 14             EQ
+    //  0x16: 60 24          PUSH1 0x24  (trigger)
+    //  0x18: 57             JUMPI
+    //  0x19: 60 00 80 fd    REVERT
+    //
+    // unlock (0x1d):
+    //  0x1d: 5b             JUMPDEST
+    //  0x1e: 60 01          PUSH1 1 (val)
+    //  0x20: 60 00          PUSH1 0 (slot)
+    //  0x22: 55             SSTORE
+    //  0x23: 00             STOP
+    //
+    // trigger (0x24):
+    //  0x24: 5b             JUMPDEST
+    //  0x25: 60 00          PUSH1 0
+    //  0x27: 54             SLOAD
+    //  0x28: 60 01          PUSH1 1
+    //  0x2a: 14             EQ
+    //  0x2b: 15             ISZERO
+    //  0x2c: 60 44          PUSH1 0x44 (rev)
+    //  0x2e: 57             JUMPI
+    //  0x2f: 60 04          PUSH1 4
+    //  0x31: 35             CALLDATALOAD
+    //  0x32: 61 13 37       PUSH2 0x1337
+    //  0x35: 14             EQ
+    //  0x36: 15             ISZERO
+    //  0x37: 60 44          PUSH1 0x44 (rev)
+    //  0x39: 57             JUMPI
+    //  0x3a: 61 be ef       PUSH2 0xbeef (val)
+    //  0x3d: 60 01          PUSH1 1 (slot)
+    //  0x3f: 55             SSTORE      <-- target PC = 0x3f = 63!
+    //  0x40: 00             STOP
+    //  0x41: 00 00 00       padding
+    //  0x44: 5b 60 00 80 fd JUMPDEST REVERT
+    let code = vec![
+        0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, 0x80, 0x63, 0x11, 0x11, 0x11, 0x11, 0x14, 0x60, 0x1d,
+        0x57, 0x63, 0x22, 0x22, 0x22, 0x22, 0x14, 0x60, 0x24, 0x57, 0x60, 0x00, 0x80, 0xfd,
+        // 0x1d: unlock
+        0x5b, 0x60, 0x01, 0x60, 0x00, 0x55, 0x00,
+        // 0x24: trigger
+        0x5b, 0x60, 0x00, 0x54, 0x60, 0x01, 0x14, 0x15, 0x60, 0x44, 0x57, 0x60, 0x04, 0x35, 0x61,
+        0x13, 0x37, 0x14, 0x15, 0x60, 0x44, 0x57, 0x61, 0xbe, 0xef, 0x60, 0x01, 0x55, 0x00, 0x00,
+        0x00, 0x00, // 0x44: revert
+        0x5b, 0x60, 0x00, 0x80, 0xfd,
+    ];
+    assert_eq!(code[0x1d], 0x5b);
+    assert_eq!(code[0x24], 0x5b);
+    assert_eq!(code[0x3f], 0x55);
+    assert_eq!(code[0x44], 0x5b);
+    (code, 0x3f)
+}
+
+#[test]
+fn export_graph_produces_valid_loom_graph_v1_json() {
+    let dir = temp_dir("export_graph");
+    let (code, _) = build_two_step_contract();
+    let code_path = dir.join("two_step.hex");
+    fs::write(&code_path, bytes_hex(&code)).unwrap();
+
+    let out = Command::new(loom_fuzz_bin())
+        .args(["export-graph", "--code"])
+        .arg(&code_path)
         .output()
-        .expect("spawn loom-fuzz")
+        .expect("run loom-fuzz export-graph");
+    assert!(
+        out.status.success(),
+        "export-graph failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("export-graph must output valid JSON");
+    assert_eq!(json["schema"], "loom-graph@1");
+    assert_eq!(json["contracts"].as_array().unwrap().len(), 1);
+    assert!(json["nodes"].as_array().unwrap().len() >= 6);
+    assert!(!json["edges"].as_array().unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
-fn find_first_poc(dir: &Path) -> PathBuf {
-    std::fs::read_dir(dir)
+#[test]
+fn eval_cegis_streams_sat_confirmed_and_unsat_core_jsonl() {
+    let dir = temp_dir("eval_cegis");
+    let (code, target_pc) = build_two_step_contract();
+    let code_path = dir.join("two_step.hex");
+    fs::write(&code_path, bytes_hex(&code)).unwrap();
+
+    let goal = serde_json::json!({
+        "kind": "loom_hit",
+        "contract": 0,
+        "selector": "0x22222222",
+        "target_pcs": [target_pc],
+        "family": "access_control"
+    });
+
+    // Line 1: Incomplete 1-step skeleton (must be UNSAT with non-empty UnsatCore).
+    let line_unsat = serde_json::json!({
+        "id": "s_unsat",
+        "goal": goal,
+        "skeleton": {
+            "goal": goal,
+            "steps": [
+                {
+                    "kind": "call",
+                    "contract": 0,
+                    "selector": "0x22222222",
+                    "args": [{ "kind": "hole", "name": "x0" }],
+                    "value": { "kind": "uint", "value": "0" }
+                }
+            ]
+        }
+    });
+
+    // Line 2: Complete 2-step skeleton (must be SAT_CONFIRMED with reward=1.0 and poc@3).
+    let line_sat = serde_json::json!({
+        "id": "s_sat",
+        "goal": goal,
+        "skeleton": {
+            "goal": goal,
+            "steps": [
+                {
+                    "kind": "call",
+                    "contract": 0,
+                    "selector": "0x11111111",
+                    "args": [],
+                    "value": { "kind": "uint", "value": "0" }
+                },
+                {
+                    "kind": "call",
+                    "contract": 0,
+                    "selector": "0x22222222",
+                    "args": [{ "kind": "hole", "name": "x0" }],
+                    "value": { "kind": "uint", "value": "0" }
+                }
+            ]
+        }
+    });
+
+    let stdin_payload = format!("{line_unsat}\n{line_sat}\n");
+    let mut child = Command::new(loom_fuzz_bin())
+        .args(["eval-cegis", "--code"])
+        .arg(&code_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn loom-fuzz eval-cegis");
+
+    child
+        .stdin
+        .as_mut()
         .unwrap()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("poc-") && n.ends_with(".json"))
-        })
-        .expect("expected poc-*.json in output dir")
-}
-
-#[test]
-fn trv_like_run_replay_and_exploit_forge_green() {
-    let dir = out_dir("trv-like");
-    let exploit_dir = out_dir("trv-like-exploit");
-    let code = fixture("trv-like/TrvLikeRouter.bin-runtime");
-    let prestate = fixture("trv-like/prestate.json");
-    let dir_s = dir.to_string_lossy().into_owned();
-    let exp_s = exploit_dir.to_string_lossy().into_owned();
-
-    let out = run_cli(&[
-        "run",
-        "--code",
-        &code,
-        "--prestate",
-        &prestate,
-        "--dict-word",
-        "0x7d",
-        "--family",
-        "unchecked_call",
-        "--max-runs",
-        "5000",
-        "--seed",
-        "42",
-        "--out",
-        &dir_s,
-    ]);
+        .write_all(stdin_payload.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().expect("wait eval-cegis");
     assert!(
         out.status.success(),
-        "run failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
+        "eval-cegis failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let report: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
-    assert_eq!(report["format"], "loom-fuzz-report@2");
-    assert_eq!(report["counts"]["confirmed"], 1);
+    let stdout_str = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<serde_json::Value> = stdout_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid JSONL line"))
+        .collect();
+    assert_eq!(lines.len(), 2, "expected 2 JSONL output lines, got: {stdout_str}");
 
-    // Deterministic replay must match verdict and exit 0.
-    let poc_path = find_first_poc(&dir);
-    let poc_s = poc_path.to_string_lossy().into_owned();
-    let rep = run_cli(&["replay", &poc_s, "--code", &code]);
+    // Line 0: UNSAT with exact UnsatCore.
+    assert_eq!(lines[0]["id"], "s_unsat");
+    assert_eq!(lines[0]["verdict"], "unsat");
+    assert_eq!(lines[0]["reward"], 0.0);
     assert!(
-        rep.status.success(),
-        "replay failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&rep.stdout),
-        String::from_utf8_lossy(&rep.stderr)
+        !lines[0]["unsat_core"]["guards"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "UNSAT line must report non-empty unsat_core.guards: {}",
+        lines[0]
     );
-    let rep_json: serde_json::Value = serde_json::from_slice(&rep.stdout).unwrap();
-    assert_eq!(rep_json["matches"], true);
-    assert_eq!(rep_json["verdict"], "confirmed");
 
-    // Exploit synthesis + real `forge test` must pass green.
-    let exp = run_cli(&["exploit", &poc_s, "--code", &code, "--out", &exp_s]);
-    assert!(
-        exp.status.success(),
-        "exploit forge test failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&exp.stdout),
-        String::from_utf8_lossy(&exp.stderr)
-    );
-    assert!(exploit_dir.join("test/PoC.t.sol").is_file());
+    // Line 1: SAT_CONFIRMED with reward=1.0 and valid loom-fuzz-poc@3.
+    assert_eq!(lines[1]["id"], "s_sat");
+    assert_eq!(lines[1]["verdict"], "sat_confirmed");
+    assert_eq!(lines[1]["reward"], 1.0);
+    assert_eq!(lines[1]["poc"]["format"], POC_FORMAT);
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn guard_boundary_run_and_replay_confirms() {
-    let dir = out_dir("guard-boundary");
-    let code = fixture("guard-boundary/GuardBoundaryRouter.bin-runtime");
-    let prestate = fixture("trv-like/prestate.json");
-    let dir_s = dir.to_string_lossy().into_owned();
+fn run_cegis_two_round_loop_then_replay_and_forge_exploit_green() {
+    let dir = temp_dir("cegis_e2e");
+    let (code, target_pc) = build_two_step_contract();
+    let code_path = dir.join("two_step.hex");
+    fs::write(&code_path, bytes_hex(&code)).unwrap();
 
-    let out = run_cli(&[
-        "run",
-        "--code",
-        &code,
-        "--prestate",
-        &prestate,
-        "--dict-word",
-        "0x7d",
-        "--family",
-        "unchecked_call",
-        "--max-runs",
-        "5000",
-        "--seed",
-        "42",
-        "--out",
-        &dir_s,
-    ]);
+    // Start a tiny local HTTP mock GPU `/propose` server implementing 2-round CEGIS refinement.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let rounds_seen = Arc::new(AtomicUsize::new(0));
+    let rounds_srv = rounds_seen.clone();
+
+    let server_handle = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(he), Some(cl)) = (header_end, content_len) {
+                    if buf.len() >= he + cl {
+                        break;
+                    }
+                }
+            }
+            let body_bytes = &buf[header_end.unwrap_or(0)..];
+            let req_json: serde_json::Value =
+                serde_json::from_slice(body_bytes).expect("parse /propose body");
+            let history_len = req_json["unsat_history"].as_array().map_or(0, Vec::len);
+            let round = rounds_srv.fetch_add(1, Ordering::SeqCst);
+
+            let goal = req_json["goal"].clone();
+            let resp_body = if round == 0 {
+                assert_eq!(history_len, 0, "round 0 must start with empty unsat_history");
+                serde_json::json!({
+                    "skeletons": [{
+                        "goal": goal,
+                        "steps": [{
+                            "kind": "call",
+                            "contract": 0,
+                            "selector": "0x22222222",
+                            "args": [{ "kind": "hole", "name": "x0" }],
+                            "value": { "kind": "uint", "value": "0" }
+                        }]
+                    }],
+                    "logprobs": [-0.5],
+                    "latency_ms": 1.0
+                })
+            } else {
+                assert!(
+                    history_len >= 1,
+                    "round 1 must receive Round 0's MinimalUnsatCore!"
+                );
+                serde_json::json!({
+                    "skeletons": [{
+                        "goal": goal,
+                        "steps": [
+                            {
+                                "kind": "call",
+                                "contract": 0,
+                                "selector": "0x11111111",
+                                "args": [],
+                                "value": { "kind": "uint", "value": "0" }
+                            },
+                            {
+                                "kind": "call",
+                                "contract": 0,
+                                "selector": "0x22222222",
+                                "args": [{ "kind": "hole", "name": "x0" }],
+                                "value": { "kind": "uint", "value": "0" }
+                            }
+                        ]
+                    }],
+                    "logprobs": [-0.1],
+                    "latency_ms": 1.0
+                })
+            };
+
+            let payload = serde_json::to_string(&resp_body).unwrap();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    // 1. Run 2-round Neural CEGIS loop!
+    let run_out_dir = dir.join("run_out");
+    let run_out = Command::new(loom_fuzz_bin())
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .args([
+            "run",
+            "--model-url",
+            &format!("http://127.0.0.1:{port}"),
+            "--code",
+        ])
+        .arg(&code_path)
+        .args([
+            "--goal",
+            "loom-hit",
+            "--family",
+            "access_control",
+            "--selector",
+            "0x22222222",
+            "--target-pc",
+            &target_pc.to_string(),
+            "--max-rounds",
+            "4",
+            "--batch-g",
+            "1",
+            "--out",
+        ])
+        .arg(&run_out_dir)
+        .output()
+        .expect("run loom-fuzz run");
+    server_handle.join().expect("mock GPU server thread");
+
     assert!(
-        out.status.success(),
-        "run failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        run_out.status.success(),
+        "loom-fuzz run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
     );
-    let report: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
-    assert_eq!(report["counts"]["confirmed"], 1);
+    let summary: serde_json::Value =
+        serde_json::from_slice(&run_out.stdout).expect("parse run summary");
+    assert_eq!(summary["confirmed"], true, "expected confirmed: {summary}");
+    assert_eq!(summary["rounds_executed"], 2);
+    assert_eq!(rounds_seen.load(Ordering::SeqCst), 2);
+    assert_eq!(summary["poc_format"], POC_FORMAT);
 
-    let poc_path = find_first_poc(&dir);
-    let poc_s = poc_path.to_string_lossy().into_owned();
-    let rep = run_cli(&["replay", &poc_s, "--code", &code]);
-    assert!(rep.status.success(), "replay failed: {}", String::from_utf8_lossy(&rep.stderr));
+    let poc_path = run_out_dir.join("poc.json");
+    assert!(poc_path.is_file(), "poc.json must be written");
+
+    // 2. Independent deterministic `loom-fuzz replay` -> exit 0!
+    let replay_out = Command::new(loom_fuzz_bin())
+        .args(["replay"])
+        .arg(&poc_path)
+        .arg("--code")
+        .arg(&code_path)
+        .output()
+        .expect("run loom-fuzz replay");
+    assert!(
+        replay_out.status.success(),
+        "loom-fuzz replay failed: {}",
+        String::from_utf8_lossy(&replay_out.stderr)
+    );
+
+    // 3. Foundry PoC synthesis + REAL `forge test` -> exit 0 + PASS!
+    let forge_dir = dir.join("forge_poc");
+    let exploit_out = Command::new(loom_fuzz_bin())
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .args(["exploit"])
+        .arg(&poc_path)
+        .arg("--code")
+        .arg(&code_path)
+        .arg("--out")
+        .arg(&forge_dir)
+        .output()
+        .expect("run loom-fuzz exploit");
+    assert!(
+        exploit_out.status.success(),
+        "loom-fuzz exploit (forge test) failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&exploit_out.stdout),
+        String::from_utf8_lossy(&exploit_out.stderr)
+    );
+    let exploit_stdout = String::from_utf8_lossy(&exploit_out.stdout);
+    assert!(
+        exploit_stdout.contains("PASS") || exploit_stdout.contains("passed"),
+        "expected forge test PASS in exploit stdout: {exploit_stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn deputy_vault_arbitrary_call_confirms_and_replays() {
-    let dir = out_dir("deputy-vault");
-    let code = fixture("simple/deputy-vault/DeputyVault.bin-runtime");
-    // Set operator (slot 0) to DEFAULT_CALLER_ADDR (0x3333...33) so claimTokens passes auth.
-    let prestate_path = dir.join("prestate.json");
-    std::fs::write(
-        &prestate_path,
-        r#"{"0x0": "0x0000000000000000000000003333333333333333333333333333333333333333"}"#,
-    )
-    .unwrap();
+fn run_without_model_url_fails_closed() {
+    let dir = temp_dir("no_model_url");
+    let (code, _) = build_two_step_contract();
+    let code_path = dir.join("two_step.hex");
+    fs::write(&code_path, bytes_hex(&code)).unwrap();
 
-    let dir_s = dir.to_string_lossy().into_owned();
-    let pre_s = prestate_path.to_string_lossy().into_owned();
-    let out = run_cli(&[
-        "run",
-        "--code",
-        &code,
-        "--prestate",
-        &pre_s,
-        "--deploy",
-        "0x000000000000000000000000000000000000c0de:responder",
-        "--dict-word",
-        "0x000000000000000000000000000000000000000000000000000000000000c0de",
-        "--family",
-        "arbitrary_call",
-        "--max-runs",
-        "5000",
-        "--seed",
-        "42",
-        "--out",
-        &dir_s,
-    ]);
+    let out = Command::new(loom_fuzz_bin())
+        .args(["run", "--code"])
+        .arg(&code_path)
+        .output()
+        .expect("run loom-fuzz without --model-url");
     assert!(
-        out.status.success(),
-        "run failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        !out.status.success(),
+        "run without --model-url MUST fail closed (zero CPU fallback)"
     );
-    let report: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
-    assert_eq!(report["counts"]["confirmed"], 1);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--model-url"),
+        "expected stderr to mention required --model-url, got: {stderr}"
+    );
 
-    let poc_path = find_first_poc(&dir);
-    let poc_s = poc_path.to_string_lossy().into_owned();
-    let rep = run_cli(&["replay", &poc_s, "--code", &code]);
-    assert!(rep.status.success(), "replay failed: {}", String::from_utf8_lossy(&rep.stderr));
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn minibank_negative_control_produces_zero_false_positives() {
-    let dir = out_dir("minibank");
-    let code = fixture("simple/minibank/MiniBank.bin-runtime");
-    let dir_s = dir.to_string_lossy().into_owned();
+fn replay_auto_inherits_poc_fork_metadata_even_with_code() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
-    // (a) arbitrary_call: 0 static hits -> clean empty report.
-    let out = run_cli(&[
-        "run",
-        "--code",
-        &code,
-        "--family",
-        "arbitrary_call",
-        "--max-runs",
-        "1000",
-        "--out",
-        &dir_s,
-    ]);
-    assert!(out.status.success());
-    let report: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
-    assert_eq!(report["counts"]["confirmed"], 0);
-    assert_eq!(report["hits"].as_array().unwrap().len(), 0);
+    let dir = temp_dir("replay_fork_inherit");
+    let (code, target_pc) = build_two_step_contract();
+    let code_path = dir.join("two_step.hex");
+    fs::write(&code_path, bytes_hex(&code)).unwrap();
 
-    // (b) reentrancy on MiniBank: withdraw() is OnlyOwner (owner=0x0) and CEI-safe -> 0 confirmed!
-    let dir2 = out_dir("minibank-reent");
-    let dir2_s = dir2.to_string_lossy().into_owned();
-    let out2 = run_cli(&[
-        "run",
-        "--code",
-        &code,
-        "--family",
-        "reentrancy",
-        "--max-runs",
-        "1000",
-        "--out",
-        &dir2_s,
-    ]);
-    assert!(out2.status.success());
-    let report2: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir2.join("report.json")).unwrap()).unwrap();
-    assert_eq!(report2["counts"]["confirmed"], 0, "MiniBank must have 0 reentrancy FPs");
-    assert!(
-        report2["coverage"]["visited_pcs"].as_u64().unwrap_or(0) > 0,
-        "report.json must record non-zero visited_pcs even when hits are unreachable: {report2}"
-    );
-}
+    // Local mock Ethereum JSON-RPC server answering `eth_getBlockByNumber`, `eth_getStorageAt`
+    // (returning slot 0 == 1!), `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`.
+    // Notice the 1-step PoC calls ONLY `0x22222222(0x1337)` WITHOUT calling `0x11111111()` and
+    // WITHOUT local `prestate` — so replay can ONLY succeed if `cmd_replay` auto-inherits
+    // `poc.fork` (even though `--code` was passed and `--fork`/`--fork-block` were omitted!).
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock rpc");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
 
-#[test]
-fn multistep_trv_like_confirms_without_registry_prestate() {
-    let dir = out_dir("trv-multistep");
-    let code = fixture("trv-like/TrvLikeRouter.bin-runtime");
-    // Only set admin (slot 1) = DEFAULT_CALLER_ADDR; serviceRegistry (slot 0) is EMPTY!
-    // The fuzzer must autonomously synthesize 2-step [registerService(svc), forwardRequest(svc, data)]!
-    let prestate_path = dir.join("admin_only.json");
-    std::fs::write(
-        &prestate_path,
-        r#"{"0x1": "0x0000000000000000000000003333333333333333333333333333333333333333"}"#,
-    )
-    .unwrap();
-    let dir_s = dir.to_string_lossy().into_owned();
-    let pre_s = prestate_path.to_string_lossy().into_owned();
+    let saw_block_rpc = Arc::new(AtomicBool::new(false));
+    let saw_storage_rpc = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let saw_blk_srv = saw_block_rpc.clone();
+    let saw_sto_srv = saw_storage_rpc.clone();
+    let stop_srv = stop_flag.clone();
+    let code_hex_srv = bytes_hex(&code);
 
-    let out = run_cli(&[
-        "run",
-        "--code",
-        &code,
-        "--prestate",
-        &pre_s,
-        "--dict-word",
-        "0x7d",
-        "--family",
-        "unchecked_call",
-        "--max-steps",
-        "2",
-        "--max-runs",
-        "20000",
-        "--seed",
-        "42",
-        "--out",
-        &dir_s,
-    ]);
-    assert!(
-        out.status.success(),
-        "multistep run failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let report: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
-    assert_eq!(
-        report["counts"]["confirmed"], 1,
-        "2-step [registerService, forwardRequest] should confirm autonomously:\n{}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let poc_path = find_first_poc(&dir);
-    let poc: serde_json::Value = serde_json::from_slice(&std::fs::read(&poc_path).unwrap()).unwrap();
-    assert!(
-        poc["steps"].as_array().unwrap().len() >= 2,
-        "expected >= 2 steps in stateful witness: {poc}"
-    );
-    let poc_s = poc_path.to_string_lossy().into_owned();
-    let rep = run_cli(&["replay", &poc_s, "--code", &code]);
-    assert!(rep.status.success(), "2-step replay failed: {}", String::from_utf8_lossy(&rep.stderr));
-}
+    let rpc_thread = thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut content_len: Option<usize> = None;
+                    let mut header_end: Option<usize> = None;
+                    loop {
+                        let n = stream.read(&mut tmp).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().ok();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let (Some(he), Some(cl)) = (header_end, content_len) {
+                            if buf.len() >= he + cl {
+                                break;
+                            }
+                        }
+                    }
+                    let body = &buf[header_end.unwrap_or(0)..];
+                    let Ok(req) = serde_json::from_slice::<serde_json::Value>(body) else {
+                        continue;
+                    };
+                    let handle_one = |item: &serde_json::Value| -> serde_json::Value {
+                        let id = item["id"].clone();
+                        let method = item["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "eth_getBlockByNumber" => {
+                                saw_blk_srv.store(true, Ordering::SeqCst);
+                                serde_json::json!({
+                                    "number": "0x121eac0",
+                                    "hash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+                                    "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                    "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                    "nonce": "0x0000000000000000",
+                                    "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                                    "logsBloom": format!("0x{}", "00".repeat(256)),
+                                    "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                    "stateRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                    "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                    "miner": "0x0000000000000000000000000000000000000000",
+                                    "difficulty": "0x0",
+                                    "totalDifficulty": "0x0",
+                                    "extraData": "0x",
+                                    "size": "0x100",
+                                    "gasLimit": "0x1c9c380",
+                                    "gasUsed": "0x0",
+                                    "timestamp": "0x6553f100",
+                                    "transactions": [],
+                                    "uncles": [],
+                                    "baseFeePerGas": "0x3b9aca00"
+                                })
+                            }
+                            "eth_getStorageAt" => {
+                                saw_sto_srv.store(true, Ordering::SeqCst);
+                                // Fork slot 0 == 1 unlocks `0x22222222(0x1337)` without prestate!
+                                serde_json::json!(
+                                    "0x0000000000000000000000000000000000000000000000000000000000000001"
+                                )
+                            }
+                            "eth_getCode" => serde_json::json!(code_hex_srv),
+                            "eth_getBalance" => serde_json::json!("0x56bc75e2d63100000"),
+                            "eth_getTransactionCount" => serde_json::json!("0x1"),
+                            _ => serde_json::json!("0x0"),
+                        };
+                        serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+                    };
+                    let resp_val = if let Some(arr) = req.as_array() {
+                        serde_json::Value::Array(arr.iter().map(handle_one).collect())
+                    } else {
+                        handle_one(&req)
+                    };
+                    let payload = serde_json::to_string(&resp_val).unwrap();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(http.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
 
-#[test]
-fn bench_subcommand_reports_throughput() {
-    let code = fixture("guard-boundary/GuardBoundaryRouter.bin-runtime");
-    let out = run_cli(&["bench", "--code", &code, "--runs", "2000", "--jobs", "1,2"]);
-    assert!(
-        out.status.success(),
-        "bench failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("jobs=1"));
-    assert!(stdout.contains("jobs=2"));
-    assert!(stdout.contains("exec/s"));
-}
+    // Build a 1-step loom-fuzz-poc@3 with `fork` set, zero `prestate`, calling `0x22222222(0x1337)`.
+    let mut cd = vec![0x22, 0x22, 0x22, 0x22];
+    let mut arg = [0u8; 32];
+    arg[30] = 0x13;
+    arg[31] = 0x37;
+    cd.extend_from_slice(&arg);
 
-#[test]
-fn fail_closed_on_missing_inputs() {
-    let out = run_cli(&["run"]);
-    assert_eq!(out.status.code(), Some(2));
-}
-
-#[test]
-fn bug4_access_control_zeroing_nonzero_slot_replays_cleanly() {
-    // Minimal EVM contract that unconditionally executes:
-    //   PUSH1 0x00 (val=0)  @0x00
-    //   PUSH1 0x03 (slot=3) @0x02
-    //   SSTORE              @0x04
-    //   STOP                @0x05
-    // Simulates GFOX-like AccessControl bug writing 0x0 over a non-zero on-chain slot 0x3.
-    let dir = out_dir("bug4-ac-zero-slot");
-    let code_path = dir.join("zero_slot3.hex");
-    std::fs::write(&code_path, "0x600060035500").unwrap();
-    let prestate_path = dir.join("prestate.json");
-    std::fs::write(
-        &prestate_path,
-        r#"{"0x03": "0x0000000000000000000000000000000000000000000000000000000000000001"}"#,
-    )
-    .unwrap();
-
-    let poc_path = dir.join("poc-ac.json");
     let poc_json = serde_json::json!({
-        "format": "loom-fuzz-poc@2",
-        "digest": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "format": POC_FORMAT,
+        "digest": "0x1111111111111111111111111111111111111111111111111111111111111111",
         "verdict": "confirmed",
+        "goal_kind": "loom_hit",
         "contract_addr": "0x2222222222222222222222222222222222222222",
         "victim_code_addr": "0x2222222222222222222222222222222222222222",
         "hit_meta": {
             "contract": 0,
             "family": "access_control",
-            "predicate": "vuln_access_control",
-            "func_display": "0x7cb64759",
-            "selector": "0x7cb64759",
-            "target_node": "n1@0x4",
-            "target_pc": 4
+            "predicate": "cegis_access_control",
+            "func_display": "0x22222222",
+            "selector": "0x22222222",
+            "target_node": "n0@0x3f",
+            "target_pc": target_pc
         },
         "evidence": {
             "trigger_step": 0,
-            "target_pc": 4,
-            "summary": "access_control confirmed: SSTORE slot 3",
-            "convicting_write_slot": "0x0000000000000000000000000000000000000000000000000000000000000003",
-            "guards_verified": 0,
+            "target_pc": target_pc,
+            "summary": "fork-inherited replay test",
+            "guards_verified": 1,
             "guards_skipped": 0
         },
         "steps": [{
             "target": "0x2222222222222222222222222222222222222222",
             "caller": "0x3333333333333333333333333333333333333333",
             "value": "0x0000000000000000000000000000000000000000000000000000000000000000",
-            "calldata": "0x7cb64759"
+            "calldata": bytes_hex(&cd),
+            "timestamp_delta": 0,
+            "block_delta": 0
         }],
-        "prestate": {
-            "0x0000000000000000000000000000000000000000000000000000000000000003":
-            "0x0000000000000000000000000000000000000000000000000000000000000001"
+        "prestate": {},
+        "fork": {
+            "rpc_url": format!("http://127.0.0.1:{port}"),
+            "block_number": 19_000_000u64,
+            "timestamp": 1_700_000_000u64
         },
         "deployments": [],
         "trace_calls": [],
-        "seed": 42,
-        "max_runs": 100,
-        "time_budget_secs": 10,
-        "replay_cmd": "loom-fuzz replay poc-ac.json --code zero_slot3.hex"
+        "seed": 0,
+        "max_runs": 1,
+        "time_budget_secs": 1,
+        "replay_cmd": "loom-fuzz replay poc.json"
     });
-    std::fs::write(&poc_path, serde_json::to_vec_pretty(&poc_json).unwrap()).unwrap();
+    let poc_path = dir.join("poc_fork.json");
+    fs::write(&poc_path, serde_json::to_string_pretty(&poc_json).unwrap()).unwrap();
 
-    let poc_s = poc_path.to_string_lossy().into_owned();
-    let code_s = code_path.to_string_lossy().into_owned();
-    let rep = run_cli(&["replay", &poc_s, "--code", &code_s]);
+    // Run `loom-fuzz replay <poc.json> --code <hex>` WITHOUT `--fork` or `--fork-block`!
+    let out = Command::new(loom_fuzz_bin())
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .args(["replay"])
+        .arg(&poc_path)
+        .arg("--code")
+        .arg(&code_path)
+        .output()
+        .expect("run loom-fuzz replay");
+
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = rpc_thread.join();
+
     assert!(
-        rep.status.success(),
-        "replay of AccessControl zeroing non-zero slot must exit 0:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&rep.stdout),
-        String::from_utf8_lossy(&rep.stderr)
+        out.status.success(),
+        "replay must auto-inherit poc.fork even when --code is passed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
-    let rep_json: serde_json::Value = serde_json::from_slice(&rep.stdout).unwrap();
-    assert_eq!(rep_json["matches"], true);
-    assert_eq!(rep_json["verdict"], "confirmed");
-}
+    assert!(
+        saw_block_rpc.load(Ordering::SeqCst),
+        "expected replay to query pinned block from poc.fork"
+    );
+    assert!(
+        saw_storage_rpc.load(Ordering::SeqCst),
+        "expected replay to query storage slot 0 from poc.fork"
+    );
 
-#[test]
-fn bug6_exploit_accepts_shard_flag_and_dedup_works() {
-    // Verify `exploit --help` exposes `--shard` and `run --help` exposes `--impl-addr`.
-    let exp_help = run_cli(&["exploit", "--help"]);
-    assert!(exp_help.status.success());
-    let exp_txt = String::from_utf8_lossy(&exp_help.stdout);
-    assert!(exp_txt.contains("--shard"), "exploit --help must expose --shard:\n{exp_txt}");
+    // Also verify `exploit --shard/--code --fork --no-forge` inherits `poc.fork` into `run.sh`.
+    let exploit_dir = dir.join("exploit_fork_out");
+    let exp_out = Command::new(loom_fuzz_bin())
+        .args(["exploit"])
+        .arg(&poc_path)
+        .arg("--code")
+        .arg(&code_path)
+        .args(["--fork", "--no-forge", "--out"])
+        .arg(&exploit_dir)
+        .output()
+        .expect("run loom-fuzz exploit --fork --no-forge");
+    assert!(
+        exp_out.status.success(),
+        "exploit --fork --no-forge failed: {}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    let run_sh = fs::read_to_string(exploit_dir.join("run.sh")).unwrap();
+    assert!(run_sh.contains("--fork-block-number 19000000"));
+    assert!(run_sh.contains(&format!("http://127.0.0.1:{port}")));
 
-    let run_help = run_cli(&["run", "--help"]);
-    assert!(run_help.status.success());
-    let run_txt = String::from_utf8_lossy(&run_help.stdout);
-    assert!(run_txt.contains("--impl-addr"), "run --help must expose --impl-addr:\n{run_txt}");
+    let _ = fs::remove_dir_all(&dir);
 }

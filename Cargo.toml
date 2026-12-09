@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "crates/bridge",
-    "crates/engine",
+    "crates/cegis",
     "crates/oracle",
     "crates/pocgen",
     "crates/cli",

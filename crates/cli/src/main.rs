@@ -1,1498 +1,1345 @@
-//! `loom-fuzz` CLI — thin orchestrator over `bridge`, `engine`, `oracle`, and `pocgen`.
+//! `loom-fuzz` v0.3 — GPU-native Neural CEGIS CLI over zero-memory `.lep`.
 //!
-//! Subcommands:
-//! - `loom-fuzz run`: Analyze bytecode/`.lep`/manifest -> detect via LoomQL -> fuzz with
-//!   live oracle gating -> emit `report.json`, `poc-*.json`, and optional Foundry PoCs.
-//! - `loom-fuzz replay`: Re-execute `poc.json` under `DiagnosticInspector` and verify verdict parity.
-//! - `loom-fuzz exploit`: Synthesize a Foundry PoC project from `poc.json` and run `forge test`.
-//! - `loom-fuzz bench`: Measure single-core and multi-core `exec/s` throughput.
+//! Subcommands (strictly aligned with `docs/neural-cegis.md` §7):
+//! - `run`          — GPU Neural CEGIS loop (`--model-url` required; zero CPU fallback).
+//! - `export-graph` — Exports canonical `loom-graph@1` heterogeneous `.lep` graph JSON.
+//! - `eval-cegis`   — Batch JSONL exact `Unroll + SMT + revm` Verifier (for GRPO RLVR).
+//! - `replay`       — Deterministic `loom-fuzz-poc@3` independent `revm 42` replay.
+//! - `exploit`      — Synthesizes Foundry PoC (`test/PoC.t.sol` / `Profit.t.sol`) & runs `forge test`.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use alloy_primitives::{Address, Bytes, U256};
-use clap::{Parser, Subcommand};
-
-use loom_fuzz_bridge::eval::word_from_address;
-use loom_fuzz_bridge::loom_evm::term::model::Term;
-use loom_fuzz_bridge::loom_evm::word::Word;
+use alloy_primitives::{Address, U256};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use loom_fuzz_bridge::graph_export::{export_bundle_graph, GraphExportOptions};
+use loom_fuzz_bridge::operator::{extract_contract_operators, EntryOperators};
+use loom_fuzz_bridge::topology::{discover_topology, TopologyConfig};
 use loom_fuzz_bridge::{
-    default_packs_dir, AnalysisBundle, ContractInput, ContractUnit, DetectOptions, FuzzAnalysis,
-    Hit, HitFilter, TargetSite, VulnFamily,
+    detect_bundle_filtered, recover_contract_abis, AnalysisBundle, ContractInput, DetectOptions,
+    FunctionAbi, Hit, HitFilter, VulnFamily,
 };
-use loom_fuzz_engine::{
-    build_fast_guidance_from_cfg, callback_driver_runtime, exec_diagnostic_sequence,
-    from_bridge_hit, run_campaign, run_multi_target_campaign, BaseState, BytecodeCache,
-    Deployment, EngineConfig, EngineInput, ForkConfig, ForkDb, FuzzReport as EngineFuzzReport,
-    MultiTargetConfig, OracleDecision, RawDepGraph, TargetSpec, TxSequence, TxStep,
-    FALLBACK_SELECTOR,
+use loom_fuzz_cegis::{
+    eval_skeleton, eval_terminal_econ_delta, exec_concrete_sequence, parse_lambda_evm,
+    parse_selector_hex, render_lambda_evm, run_cegis, snapshot_initial_equity, BaseState,
+    BytecodeCache, CegisConfig, CegisDb, ContractUnrollView, EvalVerdict, ForkConfig, ForkDb,
+    GoalSpec, SkeletonProgram, SmtSolver, TxSequence, TxStep as CegisTxStep, DEFAULT_ATTACKER_ADDR,
+    DEFAULT_CALLBACK_ADDR, FALLBACK_SELECTOR,
+};
+use loom_fuzz_cli::convert::{
+    from_poc_deployments, to_econ_valuation, to_poc_deployments, to_witness_trace,
 };
 use loom_fuzz_oracle::{
-    addr_hex, build_poc, build_report, bytes_hex, coverage_from_counts, hex_addr, hex_bytes,
-    hex_word, judge_with, quick_check_with, Budgets, HitEntry, HitReport, JudgeContext, Poc,
-    PocBuildOptions, PocDeployment, PocFork, ThroughputStats, Verdict,
+    build_econ_poc, build_poc, bytes_hex, hex_addr, hex_word, judge_econ, judge_with,
+    JudgeContext, Poc, PocBuildOptions, PocFork, GOAL_KIND_ECON, GOAL_KIND_LOOM_HIT, POC_FORMAT,
 };
-use loom_fuzz_pocgen::{generate_exploit_with, synthesize_project, ExploitParams};
+use loom_fuzz_pocgen::{generate_exploit_with, ExploitParams};
+use serde::{Deserialize, Serialize};
 
-use loom_fuzz_cli::convert::{
-    attach_known_codes, diagnostic_to_witness, parse_address, parse_deploy_spec,
-    parse_seed_calldata, parse_selector, parse_u256, read_code_hex_file, read_prestate_json,
-    resolve_fork_block, resolve_proxy_impl_addr, DEFAULT_CALLBACK_DRIVER_ADDR,
-    DEFAULT_CALLER_ADDR, DEFAULT_CONTRACT_ADDR,
-};
+const DEFAULT_VICTIM_ADDR: [u8; 20] = [0x22u8; 20];
 
-#[derive(Parser)]
+#[derive(Parser, Debug)]
 #[command(
     name = "loom-fuzz",
     version,
-    about = "Program-analysis-guided EVM vulnerability fuzzer & Foundry PoC synthesizer"
+    about = "GPU-native Neural CEGIS over zero-memory .lep (v0.3)"
 )]
 struct Cli {
     #[command(subcommand)]
-    cmd: Cmd,
+    command: Commands,
 }
 
-#[derive(Subcommand)]
-#[allow(clippy::large_enum_variant)]
-enum Cmd {
-    /// Analyze target contract(s), fuzz detected hits with live oracle gating, emit report + PoCs.
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run the GPU-native Neural CEGIS loop (requires --model-url; zero CPU fallback).
     Run(RunArgs),
-    /// Deterministically replay a `poc.json` witness and verify verdict parity (exit 0 = match).
+    /// Export canonical `loom-graph@1` heterogeneous .lep graph JSON.
+    ExportGraph(ExportGraphArgs),
+    /// Exact batch JSONL Verifier (`Unroll + QF_AUFBV SMT + revm`) for GRPO RLVR training.
+    EvalCegis(EvalCegisArgs),
+    /// Deterministically replay a `loom-fuzz-poc@3` JSON artifact on `revm 42`.
     Replay(ReplayArgs),
-    /// Synthesize a self-contained Foundry PoC project from a confirmed `poc.json`.
+    /// Synthesize a Foundry PoC project from `loom-fuzz-poc@3` and run `forge test`.
     Exploit(ExploitArgs),
-    /// Benchmark single-core and multi-core EVM execution throughput (`exec/s`).
-    Bench(BenchArgs),
 }
 
-#[derive(clap::Args)]
-struct RunArgs {
-    /// Runtime bytecode hex file (single contract, or proxy when paired with `--impl`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum GoalArg {
+    Econ,
+    LoomHit,
+}
+
+/// Shared bundle & fork loading arguments across `run`, `export-graph`, and `eval-cegis`.
+#[derive(Args, Debug, Clone)]
+struct BundleArgs {
+    /// Pre-compiled `.lep` binary shard file.
+    #[arg(long)]
+    shard: Option<PathBuf>,
+    /// Raw runtime bytecode hex file.
     #[arg(long)]
     code: Option<PathBuf>,
-    /// Pre-compiled `loom-evm` v0.20 `.lep` shard file(s).
-    #[arg(long = "shard")]
-    shard: Vec<PathBuf>,
-    /// Optional implementation / facet / route file (`.lep` or runtime hex) paired with proxy.
-    #[arg(long = "impl")]
-    impl_file: Option<PathBuf>,
-    /// Explicit on-chain address for `--impl` (in `--fork` mode, auto-reads EIP-1967 proxy slot if omitted).
-    #[arg(long = "impl-addr")]
-    impl_addr: Option<String>,
-    /// Multi-contract `loom-evm` `DeploymentManifest` JSON file.
+    /// Multi-contract deployment manifest JSON.
     #[arg(long)]
     manifest: Option<PathBuf>,
-
-    /// Vulnerability family to detect (repeatable; e.g. arbitrary_call, access_control, reentrancy, unchecked_call, all).
-    #[arg(long = "family")]
-    family: Vec<String>,
-    /// Run all 23 built-in LoomQL detection packs.
-    #[arg(long)]
-    all_families: bool,
-    /// Custom `.lq` pack file(s) to evaluate.
-    #[arg(long = "pack")]
-    pack: Vec<PathBuf>,
-    /// Filter hits to specific 4-byte selector(s) (`0x12345678`, repeatable).
-    #[arg(long = "selector")]
-    selector: Vec<String>,
-    /// Override path to `loom-evm/packs/detect/`.
-    #[arg(long)]
-    packs_dir: Option<PathBuf>,
-
-    /// Victim storage/execution address (`0x...`, defaults to `0x22..22` in offline mode).
+    /// Target on-chain contract address (`0x...`, 20 bytes).
     #[arg(long)]
     contract_addr: Option<String>,
-    /// Prestate storage overrides JSON file (`{ "0xslot": "0xval" }`).
+    /// Optional prestate JSON mapping `"0x<slot>" -> "0x<value>"` (for local mode).
     #[arg(long)]
     prestate: Option<PathBuf>,
-    /// Deploy auxiliary contract (`<addr>:<responder|responder-sender|forwarder|hex-or-file>`, repeatable).
-    #[arg(long = "deploy")]
-    deploy: Vec<String>,
-    /// Optional top-level transaction entry contract (must be victim or a `--deploy` address).
-    #[arg(long)]
-    entry: Option<String>,
-    /// Extra 256-bit constant/address word(s) injected into the static dictionary (`0x...`, repeatable).
-    #[arg(long = "dict-word")]
-    dict_word: Vec<String>,
-    /// Seed calldata corpus entry (`<0x-hex>[@<wei>]`, repeatable).
-    #[arg(long = "seed-calldata")]
-    seed_calldata: Vec<String>,
-
-    /// Enable fork mode using `BLOCKMACHINE_RPC_URL` / `BLOCKMACHINE_API_KEY` from environment.
+    /// Enable live Ethereum fork state via RPC.
     #[arg(long)]
     fork: bool,
-    /// Explicit JSON-RPC URL for fork mode.
+    /// Fork RPC URL (falls back to `BLOCKMACHINE_RPC_URL` env var).
     #[arg(long)]
     fork_url: Option<String>,
-    /// Fork block number (decimal, hex, or `"latest"`).
-    #[arg(long, default_value = "latest")]
-    fork_block: String,
-    /// Explicit Bearer API key for fork RPC (overrides `BLOCKMACHINE_API_KEY`).
-    #[arg(long)]
-    fork_api_key: Option<String>,
-    /// Optional persistent on-disk fork RPC cache directory.
-    #[arg(long)]
-    fork_cache_dir: Option<PathBuf>,
-
-    /// Maximum fuzzing runs per hit.
-    #[arg(long, default_value_t = 20_000)]
-    max_runs: u64,
-    /// Per-hit time budget in seconds (used for single-target runs or auto total budget).
-    #[arg(long = "time-budget", alias = "time-budget-secs", default_value_t = 60)]
-    time_budget_secs: u64,
-    /// Shared wall-clock time budget in seconds across all hits via interleaved UCB1 bandit scheduling (`0` = `time_budget * hits`).
-    #[arg(long = "total-time-budget", default_value_t = 0)]
-    total_time_budget_secs: u64,
-    /// Per-slice execution quantum in milliseconds for multi-target UCB1 bandit scheduling.
-    #[arg(long = "slice-ms", default_value_t = 500)]
-    slice_ms: u64,
-    /// Gas limit per transaction step.
-    #[arg(long, default_value_t = 10_000_000)]
-    gas_per_tx: u64,
-    /// Maximum transaction sequence length (`1` = single-tx, `>1` = stateful CoW multi-tx).
-    #[arg(long, default_value_t = 1)]
-    max_steps: usize,
-    /// Parallel worker threads (`1` = strictly deterministic).
-    #[arg(long, default_value_t = 1)]
-    jobs: usize,
-    /// Deterministic PRNG seed.
-    #[arg(long, default_value_t = 42)]
-    seed: u64,
-    /// Emit Foundry PoC projects for confirmed hits into `<dir>` and run `forge test`.
-    #[arg(long)]
-    emit_poc: Option<PathBuf>,
-    /// Output directory for `report.json` and `poc-*.json`.
-    #[arg(long, default_value = ".")]
-    out: PathBuf,
-    /// Maximum number of feasible hits to fuzz (0 = unlimited).
-    #[arg(long, default_value_t = 0)]
-    max_hits: usize,
-}
-
-#[derive(clap::Args)]
-struct ReplayArgs {
-    /// Path to `poc.json` (`loom-fuzz-poc@2`).
-    poc: PathBuf,
-    /// Runtime bytecode hex file (optional if `--shard` or `--manifest` is provided).
-    #[arg(long)]
-    code: Option<PathBuf>,
-    /// `.lep` shard file (optional; embeds bytecode + `ep::Graph` for guard verification).
-    #[arg(long)]
-    shard: Option<PathBuf>,
-    /// Multi-contract `deployment.json` manifest (selects exact `poc.hit_meta.contract` shard).
-    #[arg(long)]
-    manifest: Option<PathBuf>,
-    /// Optional prestate JSON overriding the prestate embedded in `poc.json`.
-    #[arg(long)]
-    prestate: Option<PathBuf>,
-    /// Override fork RPC URL.
-    #[arg(long)]
-    fork_url: Option<String>,
-    /// Override fork block number.
+    /// Fork block number to pin.
     #[arg(long)]
     fork_block: Option<u64>,
-    /// Explicit Bearer API key for fork RPC.
+    /// Fork RPC Bearer API key (falls back to `BLOCKMACHINE_API_KEY` env var).
     #[arg(long)]
     fork_api_key: Option<String>,
+    /// Persistent fork RPC disk cache directory.
+    #[arg(long)]
+    fork_cache_dir: Option<PathBuf>,
+    /// Automatically discover multi-contract on-chain protocol topology from `--contract-addr`.
+    #[arg(long)]
+    auto_topology: bool,
+    /// Maximum contracts discovered by `--auto-topology`.
+    #[arg(long, default_value_t = 16)]
+    max_topology_contracts: usize,
+    /// Maximum BFS depth for `--auto-topology`.
+    #[arg(long, default_value_t = 2)]
+    max_topology_depth: usize,
 }
 
-#[derive(clap::Args)]
-struct ExploitArgs {
-    /// Confirmed `poc.json` (`loom-fuzz-poc@2`).
-    poc: PathBuf,
-    /// Runtime bytecode hex file (optional if `--shard` or `--manifest` is provided).
+#[derive(Args, Debug)]
+struct RunArgs {
+    /// Required GPU `loom-synth` inference server URL (e.g. `http://127.0.0.1:8765`).
+    #[arg(long, required = true)]
+    model_url: String,
+    #[command(flatten)]
+    bundle: BundleArgs,
+    /// Verification goal kind (`econ` or `loom-hit`).
+    #[arg(long, value_enum, default_value_t = GoalArg::Econ)]
+    goal: GoalArg,
+    /// Minimum strictly positive net profit threshold in wei (for `--goal econ`).
+    #[arg(long, default_value = "10000000000000000")]
+    min_profit_wei: String,
+    /// Vulnerability family name (required when `--goal loom-hit`, e.g. `access_control`, `reentrancy`).
     #[arg(long)]
-    code: Option<PathBuf>,
-    /// `.lep` shard file (alternative to `--code`).
+    family: Option<String>,
+    /// Optional 4-byte selector filter (`0x...`) for `--goal loom-hit`.
     #[arg(long)]
-    shard: Option<PathBuf>,
-    /// Multi-contract `deployment.json` manifest (selects exact `poc.hit_meta.contract` shard).
+    selector: Option<String>,
+    /// Optional explicit target bytecode PC for `--goal loom-hit` (bypasses LoomQL pack query).
     #[arg(long)]
-    manifest: Option<PathBuf>,
-    /// Output directory for the generated Foundry project.
+    target_pc: Option<u32>,
+    /// Maximum CEGIS refinement rounds.
+    #[arg(long, default_value_t = 6)]
+    max_rounds: usize,
+    /// Number of candidate skeletons requested from GPU per round ($G$).
+    #[arg(long, default_value_t = 8)]
+    batch_g: usize,
+    /// GPU decoding sampling temperature.
+    #[arg(long, default_value_t = 0.7)]
+    temperature: f32,
+    /// Per-skeleton `QF_AUFBV` SMT timeout in milliseconds.
+    #[arg(long, default_value_t = 5000)]
+    smt_timeout_ms: u64,
+    /// Output directory for `poc.json`, `summary.json`, and optional Foundry PoC.
     #[arg(long)]
-    out: PathBuf,
-    /// Emit fork-direct project (`ProfitTest` + `run.sh`).
+    out: Option<PathBuf>,
+    /// Also synthesize a Foundry PoC project (and run `forge test` unless `--no-forge`).
     #[arg(long)]
-    fork: bool,
-    /// Synthesize project files without invoking `forge test`.
+    emit_poc: bool,
+    /// Skip `forge test` execution when `--emit-poc` is set.
     #[arg(long)]
     no_forge: bool,
 }
 
-#[derive(clap::Args)]
-struct BenchArgs {
-    /// Runtime bytecode hex file.
+#[derive(Args, Debug)]
+struct ExportGraphArgs {
+    #[command(flatten)]
+    bundle: BundleArgs,
+    /// Optional output path for `loom-graph@1` JSON (prints to stdout when omitted).
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct EvalCegisArgs {
+    #[command(flatten)]
+    bundle: BundleArgs,
+    /// Optional JSONL input file (reads from stdin when omitted).
+    #[arg(long)]
+    input: Option<PathBuf>,
+    /// Per-skeleton `QF_AUFBV` SMT timeout in milliseconds.
+    #[arg(long, default_value_t = 5000)]
+    smt_timeout_ms: u64,
+}
+
+#[derive(Args, Debug)]
+struct ReplayArgs {
+    /// Path to `loom-fuzz-poc@3` JSON file.
+    poc: PathBuf,
+    #[command(flatten)]
+    bundle: BundleArgs,
+}
+
+#[derive(Args, Debug)]
+struct ExploitArgs {
+    /// Path to `loom-fuzz-poc@3` JSON file.
+    poc: PathBuf,
+    /// Optional runtime bytecode hex file (for local non-fork synthesis).
     #[arg(long)]
     code: Option<PathBuf>,
-    /// `.lep` shard file (alternative to `--code`).
+    /// Optional `.lep` shard file (extracts runtime code automatically).
     #[arg(long)]
     shard: Option<PathBuf>,
-    /// Number of runs per worker configuration.
-    #[arg(long, default_value_t = 50_000)]
-    runs: u64,
-    /// Comma-separated thread counts to benchmark (e.g. `1,4`).
-    #[arg(long, default_value = "1,4")]
-    jobs: String,
-    /// Deterministic PRNG seed.
-    #[arg(long, default_value_t = 42)]
-    seed: u64,
+    /// Optional multi-contract deployment manifest JSON.
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+    /// Run Foundry verification in fork mode (`Profit.t.sol`). Auto-enabled if `poc.fork` is set and no local code/shard is provided.
+    #[arg(long)]
+    fork: bool,
+    /// Optional fork RPC URL override (defaults to `poc.fork.rpc_url` or `BLOCKMACHINE_RPC_URL`).
+    #[arg(long)]
+    fork_url: Option<String>,
+    /// Optional fork block number override (defaults to `poc.fork.block_number`).
+    #[arg(long)]
+    fork_block: Option<u64>,
+    /// Output directory for generated Foundry project.
+    #[arg(long)]
+    out: PathBuf,
+    /// Synthesize Foundry project without running `forge test`.
+    #[arg(long)]
+    no_forge: bool,
+}
+
+struct LoadedEnv {
+    bundle: AnalysisBundle,
+    fork: Option<Arc<ForkDb>>,
+    fork_meta: Option<PocFork>,
+    prestate: BTreeMap<[u8; 32], [u8; 32]>,
+    block_number: u64,
+    block_timestamp: u64,
+    bytecodes: Arc<BytecodeCache>,
 }
 
 fn main() -> ExitCode {
-    match dispatch() {
-        Ok(code) => code,
-        Err(e) => {
-            eprintln!("loom-fuzz: {e}");
-            ExitCode::from(2)
-        }
-    }
-}
-
-fn dispatch() -> Result<ExitCode, String> {
     let cli = Cli::parse();
-    match cli.cmd {
-        Cmd::Run(args) => cmd_run(args),
-        Cmd::Replay(args) => cmd_replay(args),
-        Cmd::Exploit(args) => cmd_exploit(args),
-        Cmd::Bench(args) => cmd_bench(args),
-    }
-}
-
-fn is_lep_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("lep"))
-}
-
-fn load_contract_input(path: &Path, addr: [u8; 20], role: &str) -> ContractInput {
-    let input = if is_lep_path(path) {
-        ContractInput::from_lep_path(path)
-    } else {
-        ContractInput::from_runtime_hex_path(path)
+    let res = match cli.command {
+        Commands::Run(args) => cmd_run(args),
+        Commands::ExportGraph(args) => cmd_export_graph(args),
+        Commands::EvalCegis(args) => cmd_eval_cegis(args),
+        Commands::Replay(args) => cmd_replay(args),
+        Commands::Exploit(args) => cmd_exploit(args),
     };
-    input.with_address(addr).with_role(role)
-}
-
-fn load_run_bundle(
-    args: &RunArgs,
-    contract_addr: [u8; 20],
-    impl_addr_override: Option<[u8; 20]>,
-) -> Result<AnalysisBundle, String> {
-    if let Some(manifest) = &args.manifest {
-        return AnalysisBundle::from_manifest_file(manifest)
-            .map_err(|e| format!("failed to load manifest {}: {e}", manifest.display()));
-    }
-
-    let mut inputs: Vec<ContractInput> = Vec::new();
-    let mut links: Vec<(u32, u32)> = Vec::new();
-
-    if let Some(code_path) = &args.code {
-        let role = if args.impl_file.is_some() {
-            "proxy"
-        } else {
-            "victim"
-        };
-        inputs.push(load_contract_input(code_path, contract_addr, role));
-    }
-
-    for (i, sp) in args.shard.iter().enumerate() {
-        let addr = if inputs.is_empty() && i == 0 {
-            contract_addr
-        } else {
-            let mut a = [0u8; 20];
-            a[19] = (i + 1) as u8;
-            a
-        };
-        let role = if inputs.is_empty() && i == 0 {
-            if args.impl_file.is_some() {
-                "proxy"
-            } else {
-                "victim"
-            }
-        } else {
-            "aux"
-        };
-        inputs.push(load_contract_input(sp, addr, role));
-    }
-
-    if let Some(impl_path) = &args.impl_file {
-        let impl_idx = inputs.len() as u32;
-        let impl_addr = impl_addr_override.unwrap_or_else(|| {
-            let mut a = [0u8; 20];
-            a[0] = 0x11;
-            a[19] = 0x11;
-            a
-        });
-        inputs.push(load_contract_input(impl_path, impl_addr, "implementation"));
-        if impl_idx > 0 {
-            links.push((0, impl_idx));
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
         }
     }
-
-    if inputs.is_empty() {
-        return Err(
-            "no target specified: pass --code <bytecode.hex>, --shard <file.lep>, or --manifest <file.json>"
-                .into(),
-        );
-    }
-
-    AnalysisBundle::load(inputs, links).map_err(|e| format!("failed to analyze contract bundle: {e}"))
 }
 
-/// Merges dynamically synthesized deployments (e.g. concolic return-value stubs) over base
-/// deployments, overriding any initial passive stub at the same address.
-fn merge_deployments(base: &[Deployment], synthesized: &[Deployment]) -> Vec<Deployment> {
-    let mut out: Vec<Deployment> = base.to_vec();
-    for syn in synthesized {
-        if let Some(existing) = out.iter_mut().find(|d| d.address == syn.address) {
-            existing.runtime = syn.runtime.clone();
-            if !syn.balance.is_zero() {
-                existing.balance = syn.balance;
-            }
-        } else {
-            out.push(syn.clone());
-        }
-    }
-    out
-}
+// ---------------------------------------------------------------------------
+// Bundle & Fork Loader
+// ---------------------------------------------------------------------------
 
-/// Returns `true` for internal helper hits (`selector.is_none()`) that cannot be invoked directly
-/// as an external entrypoint (e.g. `helper@0x...` or non-selector hits on contracts without fallback).
-fn is_uncallable_helper(hit: &Hit, unit: &ContractUnit) -> bool {
-    if hit.selector.is_some() {
-        return false;
-    }
-    if hit.func_display.starts_with("helper@") {
-        return true;
-    }
-    let has_fallback = unit.program.entries().keys().any(|k| {
-        k.eq_ignore_ascii_case("fallback") || k.eq_ignore_ascii_case("receive")
-    });
-    !has_fallback
-}
+fn load_env(args: &BundleArgs) -> Result<LoadedEnv, String> {
+    let bytecodes = Arc::new(BytecodeCache::new());
 
-fn parse_families(args: &RunArgs) -> Result<Vec<VulnFamily>, String> {
-    if args.all_families || args.family.iter().any(|f| f.eq_ignore_ascii_case("all")) {
-        return Ok(VulnFamily::all());
-    }
-    if args.family.is_empty() {
-        if !args.pack.is_empty() {
-            return Ok(Vec::new());
-        }
-        return Ok(vec![
-            VulnFamily::ArbitraryCall,
-            VulnFamily::ArbitraryDelegatecall,
-            VulnFamily::AccessControl,
-            VulnFamily::Reentrancy,
-            VulnFamily::UncheckedCall,
-        ]);
-    }
-    let mut out = Vec::with_capacity(args.family.len());
-    for raw in &args.family {
-        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let fam = VulnFamily::from_name(part).ok_or_else(|| {
-                format!("unknown --family {part:?} (use e.g. arbitrary_call, access_control, reentrancy, unchecked_call, own_funds_payment, slippage, all)")
+    let prestate = match &args.prestate {
+        Some(path) => parse_prestate_file(path)?,
+        None => BTreeMap::new(),
+    };
+
+    let (fork, fork_meta, block_number, block_timestamp) = if args.fork {
+        let rpc_url = args
+            .fork_url
+            .clone()
+            .or_else(|| std::env::var("BLOCKMACHINE_RPC_URL").ok())
+            .ok_or_else(|| {
+                "--fork requires --fork-url or BLOCKMACHINE_RPC_URL environment variable".to_string()
             })?;
-            if !out.contains(&fam) {
-                out.push(fam);
+        let block = args
+            .fork_block
+            .ok_or_else(|| "--fork requires --fork-block <block_number>".to_string())?;
+        let fcfg = ForkConfig {
+            rpc_url: rpc_url.clone(),
+            block_number: block,
+            api_key: args.fork_api_key.clone(),
+            disk_cache_dir: args.fork_cache_dir.clone(),
+        };
+        let fdb = ForkDb::shared(&fcfg, bytecodes.clone())?;
+        let pinned = fdb.pinned();
+        let meta = PocFork {
+            rpc_url,
+            block_number: pinned.number,
+            timestamp: pinned.timestamp,
+        };
+        (Some(fdb), Some(meta), pinned.number, pinned.timestamp)
+    } else {
+        (None, None, args.fork_block.unwrap_or(18_000_000), 1_700_000_000)
+    };
+
+    let bound_addr = match &args.contract_addr {
+        Some(s) => Some(hex_addr(s).map_err(|e| format!("invalid --contract-addr: {e}"))?),
+        None => None,
+    };
+
+    let mut bundle = if let Some(manifest) = &args.manifest {
+        AnalysisBundle::from_manifest_file(manifest).map_err(|e| e.to_string())?
+    } else if args.auto_topology {
+        let fdb = fork.as_ref().ok_or_else(|| {
+            "--auto-topology requires --fork --fork-block and --contract-addr".to_string()
+        })?;
+        let seed_addr = bound_addr
+            .ok_or_else(|| "--auto-topology requires --contract-addr <0x...>".to_string())?;
+        let tcfg = TopologyConfig {
+            max_depth: args.max_topology_depth,
+            max_contracts: args.max_topology_contracts,
+            ..TopologyConfig::default()
+        };
+        let closed = discover_topology(&[(seed_addr, "victim".to_string())], fdb.as_ref(), &tcfg)
+            .map_err(|e| e.to_string())?;
+        closed.bundle
+    } else if let Some(shard) = &args.shard {
+        AnalysisBundle::from_lep_file(shard).map_err(|e| e.to_string())?
+    } else if let Some(code) = &args.code {
+        AnalysisBundle::from_runtime_hex_file(code).map_err(|e| e.to_string())?
+    } else if let (Some(fdb), Some(seed_addr)) = (fork.as_ref(), bound_addr) {
+        // Fetch live runtime bytecode directly from pinned fork block.
+        use loom_fuzz_bridge::topology::StateFetcher;
+        let code = fdb.code_at(seed_addr).map_err(|e| e.to_string())?;
+        if code.is_empty() {
+            return Err(format!(
+                "no deployed runtime bytecode at {} on fork block {block_number}",
+                loom_fuzz_oracle::addr_hex(seed_addr)
+            ));
+        }
+        AnalysisBundle::load(
+            vec![ContractInput::from_runtime_bytes(code)
+                .with_address(seed_addr)
+                .with_role("victim")],
+            vec![],
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        return Err(
+            "provide one of --shard, --code, --manifest, or (--contract-addr --fork --fork-block)"
+                .to_string(),
+        );
+    };
+
+    // Ensure every contract has a non-zero address binding (required for revm & SMT grounding).
+    for (idx, unit) in bundle.contracts.iter_mut().enumerate() {
+        if idx == 0 {
+            if let Some(addr) = bound_addr {
+                unit.address = addr;
             }
         }
+        if unit.address == [0u8; 20] {
+            let mut synthetic = DEFAULT_VICTIM_ADDR;
+            synthetic[19] = synthetic[19].wrapping_add(idx as u8);
+            unit.address = synthetic;
+        }
+    }
+
+    Ok(LoadedEnv {
+        bundle,
+        fork,
+        fork_meta,
+        prestate,
+        block_number,
+        block_timestamp,
+        bytecodes,
+    })
+}
+
+fn parse_prestate_file(path: &Path) -> Result<BTreeMap<[u8; 32], [u8; 32]>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read prestate {}: {e}", path.display()))?;
+    let map: BTreeMap<String, String> = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid prestate JSON {}: {e}", path.display()))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        let slot = hex_word(&k).map_err(|e| format!("prestate key {k:?}: {e}"))?;
+        let val = hex_word(&v).map_err(|e| format!("prestate value {v:?}: {e}"))?;
+        out.insert(slot, val);
     }
     Ok(out)
 }
 
-fn cmd_run(args: RunArgs) -> Result<ExitCode, String> {
-    let total_started = Instant::now();
+struct PreparedBundle {
+    ops: Vec<BTreeMap<Option<[u8; 4]>, EntryOperators>>,
+    abis: BTreeMap<(u32, u32), FunctionAbi>,
+    base: Arc<BaseState>,
+    tracked_tokens: Vec<Address>,
+}
 
-    // 1. Resolve fork configuration if requested.
-    let fork_url = args.fork_url.clone().or_else(|| {
-        if args.fork {
-            std::env::var("BLOCKMACHINE_RPC_URL").ok()
-        } else {
-            None
+fn prepare_bundle(env: &LoadedEnv, attacker: Address) -> PreparedBundle {
+    let mut ops = Vec::with_capacity(env.bundle.contracts.len());
+    let mut abis: BTreeMap<(u32, u32), FunctionAbi> = BTreeMap::new();
+    let mut contract_codes: Vec<(Address, Vec<u8>)> = Vec::with_capacity(env.bundle.contracts.len());
+    let mut tracked_tokens: Vec<Address> = Vec::new();
+
+    for unit in &env.bundle.contracts {
+        ops.push(extract_contract_operators(unit.index, &unit.program));
+        let cabis = recover_contract_abis(&unit.program);
+        for (sel_opt, fabi) in cabis {
+            let sel_u32 = sel_opt.map(u32::from_be_bytes).unwrap_or(FALLBACK_SELECTOR);
+            abis.insert((unit.index, sel_u32), fabi);
         }
-    });
-    if args.fork && fork_url.is_none() {
-        return Err("--fork requires --fork-url or BLOCKMACHINE_RPC_URL env var".into());
-    }
-    let api_key = args
-        .fork_api_key
-        .clone()
-        .or_else(|| std::env::var("BLOCKMACHINE_API_KEY").ok())
-        .unwrap_or_default();
-
-    let (fork_cfg, fork_db_opt, pinned_block, pinned_ts) = if let Some(url) = fork_url {
-        let blk = resolve_fork_block(&url, &api_key, &args.fork_block)?;
-        let fc = ForkConfig {
-            rpc_url: url,
-            block_number: blk,
-            api_key: (!api_key.is_empty()).then_some(api_key.clone()),
-            disk_cache_dir: args.fork_cache_dir.clone(),
-        };
-        let fdb = ForkDb::shared(&fc, Arc::new(BytecodeCache::new()))?;
-        let p = fdb.pinned();
-        (Some(fc), Some(fdb), p.number, p.timestamp)
-    } else {
-        (None, None, 18_000_000, 1_700_000_000)
-    };
-
-    // 2. Contract address & bundle loading.
-    let contract_addr: [u8; 20] = match &args.contract_addr {
-        Some(s) => parse_address(s)?.into(),
-        None => {
-            if fork_cfg.is_some() && args.manifest.is_none() {
-                return Err(
-                    "fork mode requires --contract-addr <0x...> (or --manifest with addresses)".into(),
-                );
-            }
-            DEFAULT_CONTRACT_ADDR
+        let addr = Address::from(unit.address);
+        contract_codes.push((addr, unit.runtime_code().to_vec()));
+        if unit.role.to_ascii_lowercase().contains("token") && !tracked_tokens.contains(&addr) {
+            tracked_tokens.push(addr);
         }
-    };
-    let victim_addr = Address::from(contract_addr);
-
-    let impl_addr_override: Option<[u8; 20]> = if let Some(s) = &args.impl_addr {
-        Some(parse_address(s)?.into())
-    } else if args.impl_file.is_some() {
-        let hint_sel = args
-            .selector
-            .first()
-            .and_then(|s| parse_selector(s).ok())
-            .map(u32::from_be_bytes);
-        if let Some(fdb) = &fork_db_opt {
-            if let Some(resolved) = fdb.resolve_proxy_impl(victim_addr, hint_sel) {
-                let raw: [u8; 20] = resolved.into();
-                println!(
-                    "Resolved --impl address from on-chain proxy/beacon/diamond: {}",
-                    addr_hex(raw)
-                );
-                Some(raw)
-            } else if let Some(fc) = &fork_cfg {
-                match resolve_proxy_impl_addr(&fc.rpc_url, &api_key, pinned_block, contract_addr) {
-                    Ok(Some(resolved)) => {
-                        println!(
-                            "Resolved --impl address from proxy slot: {}",
-                            addr_hex(resolved)
-                        );
-                        Some(resolved)
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let bundle = load_run_bundle(&args, contract_addr, impl_addr_override)?;
-
-    // 3. Parse prestate, deployments, entry, dict words, selector filters.
-    let prestate = match &args.prestate {
-        Some(p) => read_prestate_json(p)?,
-        None => BTreeMap::new(),
-    };
-
-    let mut deployments: Vec<Deployment> = Vec::with_capacity(args.deploy.len());
-    for spec in &args.deploy {
-        deployments.push(parse_deploy_spec(spec, victim_addr)?);
     }
 
-    let entry_addr = match &args.entry {
-        Some(s) => {
-            let a = parse_address(s)?;
-            if a != victim_addr && !deployments.iter().any(|d| d.address == a) {
-                return Err(format!(
-                    "--entry {} is not in the contract table (must match --contract-addr or a --deploy address)",
-                    addr_hex(a.into())
-                ));
-            }
-            Some(a)
-        }
-        None => None,
-    };
-
-    let mut extra_dict: Vec<U256> = Vec::with_capacity(args.dict_word.len());
-    for w in &args.dict_word {
-        extra_dict.push(parse_u256(w)?);
+    let victim_addr = Address::from(env.bundle.contracts[0].address);
+    let mut prestate_map: BTreeMap<(Address, U256), U256> = BTreeMap::new();
+    for (&slot, &val) in &env.prestate {
+        prestate_map.insert(
+            (victim_addr, U256::from_be_bytes(slot)),
+            U256::from_be_bytes(val),
+        );
     }
 
-    let selector_filters: Vec<[u8; 4]> = args
-        .selector
+    let funded = vec![
+        (attacker, U256::from(100u64) * U256::from(10u64).pow(U256::from(18u64))),
+        (
+            DEFAULT_CALLBACK_ADDR,
+            U256::from(10u64) * U256::from(10u64).pow(U256::from(18u64)),
+        ),
+    ];
+
+    let base = BaseState::build(
+        &contract_codes,
+        &prestate_map,
+        &[],
+        &funded,
+        env.bytecodes.clone(),
+        env.fork.clone(),
+    );
+
+    PreparedBundle {
+        ops,
+        abis,
+        base,
+        tracked_tokens,
+    }
+}
+
+fn build_unroll_views<'a>(
+    bundle: &'a AnalysisBundle,
+    ops: &'a [BTreeMap<Option<[u8; 4]>, EntryOperators>],
+) -> Vec<ContractUnrollView<'a>> {
+    bundle
+        .contracts
         .iter()
-        .map(|s| parse_selector(s))
-        .collect::<Result<_, _>>()?;
+        .enumerate()
+        .map(|(i, unit)| ContractUnrollView {
+            contract_id: unit.index,
+            address: Address::from(unit.address),
+            operators: &ops[i],
+            terms: &unit.program.graph().terms,
+        })
+        .collect()
+}
 
-    // 4. Run lazy, pre-filtered in-process LoomQL detection + inter-contract CallGraphClosure +
-    //    fast RawDepGraph + pure-bytecode ABI decompilation + ReducedProduct seeding via `bridge`.
-    let families = parse_families(&args)?;
-    let detect_opts = DetectOptions {
-        packs_dir: args.packs_dir.clone().unwrap_or_else(default_packs_dir),
-        families: families.clone(),
-        custom_pack_paths: args.pack.clone(),
-        ..DetectOptions::default()
-    };
-    let hit_filter = HitFilter {
-        selectors: if selector_filters.is_empty() {
-            None
-        } else {
-            Some(selector_filters.iter().copied().collect())
+// ---------------------------------------------------------------------------
+// Subcommand 1: `loom-fuzz export-graph`
+// ---------------------------------------------------------------------------
+
+fn cmd_export_graph(args: ExportGraphArgs) -> Result<(), String> {
+    let env = load_env(&args.bundle)?;
+    let graph = export_bundle_graph(
+        &env.bundle,
+        GraphExportOptions {
+            fork_block: env.fork_meta.as_ref().map(|f| f.block_number).or(args.bundle.fork_block),
+            ..Default::default()
         },
-        families: if families.is_empty() {
-            None
-        } else {
-            Some(families.iter().cloned().collect())
-        },
-        deduplicate: true,
-        skip_uncallable_helpers: true,
-        call_graph_closure: true,
-    };
-    let analysis = FuzzAnalysis::analyze_filtered(bundle, &detect_opts, &hit_filter)
-        .map_err(|e| format!("static analysis failed: {e}"))?;
-
-    let caller_addr = Address::from(DEFAULT_CALLER_ADDR);
-    let callers = vec![caller_addr, Address::from([0x44; 20])];
-    let mut attacker_addrs: Vec<[u8; 20]> = vec![DEFAULT_CALLER_ADDR, [0x44; 20]];
-    for d in &deployments {
-        attacker_addrs.push(d.address.into());
-    }
-
-    // Parse manual seed calldata entries (if any).
-    let seed_target = entry_addr.unwrap_or(victim_addr);
-    let mut user_seeds: Vec<TxSequence> = Vec::with_capacity(args.seed_calldata.len());
-    for sc in &args.seed_calldata {
-        let st = parse_seed_calldata(sc, seed_target, caller_addr)?;
-        user_seeds.push(TxSequence::single(st));
-    }
-
-    // 5. Prepare feasible targets and fuzz with live oracle gating (UCB1 interleaved bandit when
-    //    multiple targets or `--total-time-budget > 0`, streaming confirmed `poc-*.json` immediately).
-    let mut hit_reports: Vec<HitReport> = Vec::new();
-    let mut hit_entries: Vec<HitEntry> = Vec::new();
-    let mut seen_hits: BTreeSet<(u32, VulnFamily, Option<[u8; 4]>, u32)> = BTreeSet::new();
-    let mut session_visited_pcs: BTreeSet<(u32, u32)> = BTreeSet::new();
-    let mut total_runs: u64 = 0;
-    let mut corpus_total: usize = 0;
-    let mut static_pruned: usize = 0;
-    let mut skipped_helpers: usize = 0;
-    let mut dedup_skipped: usize = 0;
-
-    std::fs::create_dir_all(&args.out)
-        .map_err(|e| format!("failed to create output dir {}: {e}", args.out.display()))?;
-
-    struct PreparedTarget {
-        hit_idx: usize,
-        eng_in: EngineInput,
-        seed: u64,
-    }
-
-    let mut prepared: Vec<PreparedTarget> = Vec::new();
-    let mut shared_deployments = deployments.clone();
-    let mut shared_attackers = attacker_addrs.clone();
-
-    let synthetic_impl = Address::from({
-        let mut a = [0u8; 20];
-        a[0] = 0x11;
-        a[19] = 0x11;
-        a
-    });
-
-    for (hit_idx, hit) in analysis.detection.hits.iter().enumerate() {
-        let unit = analysis
-            .bundle
-            .contract(hit.contract)
-            .ok_or("hit contract index out of range")?;
-        if is_uncallable_helper(hit, unit) {
-            skipped_helpers += 1;
-            continue;
+    );
+    let json = serde_json::to_string_pretty(&graph).map_err(|e| e.to_string())?;
+    if let Some(out) = args.out {
+        if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let dedup_key = (hit.contract, hit.family.clone(), hit.selector, hit.target.pc);
-        if seen_hits.contains(&dedup_key) {
-            dedup_skipped += 1;
-            continue;
-        }
-
-        let plan = &analysis.seed_plans[hit_idx];
-        if !plan.feasible {
-            static_pruned += 1;
-            let report = HitReport {
-                verdict: Verdict::Unreachable {
-                    reason: "statically pruned as UNSAT by ReducedProduct".into(),
-                },
-                hit: hit.clone(),
-                trace: None,
-            };
-            hit_entries.push(HitEntry::from_report(&report, 0, None));
-            hit_reports.push(report);
-            continue;
-        }
-        seen_hits.insert(dedup_key);
-
-        if args.max_hits > 0 && prepared.len() >= args.max_hits {
-            break;
-        }
-
-        let victim_storage_override = Some(victim_addr);
-        let Some(mut eng_in) =
-            from_bridge_hit(&analysis, hit_idx, callers.clone(), victim_storage_override)
-        else {
-            continue;
-        };
-
-        // In fork mode with multi-contract manifests/proxies, auto-resolve unset/synthetic
-        // implementation/facet addresses directly from on-chain EIP-1967/OZ/Beacon/Diamond state.
-        if let Some(fdb) = &fork_db_opt {
-            if hit.contract > 0
-                && (eng_in.target.victim_code_address == Address::ZERO
-                    || eng_in.target.victim_code_address == synthetic_impl)
-            {
-                if let Some(resolved) = fdb.resolve_proxy_impl(
-                    eng_in.target.victim_address,
-                    hit.selector.map(u32::from_be_bytes),
-                ) {
-                    eng_in.target.victim_code_address = resolved;
-                    if let Some(g) = Arc::get_mut(&mut eng_in.guidance) {
-                        g.victim_code_addr = resolved;
-                    }
-                }
-            }
-        }
-
-        // Merge CLI extra dict words and deployment addresses into static_dict.
-        for &w in &extra_dict {
-            if !eng_in.target.static_dict.contains(&w) {
-                eng_in.target.static_dict.push(w);
-            }
-        }
-        for d in &deployments {
-            let aw = U256::from_be_slice(d.address.as_slice());
-            if !eng_in.target.static_dict.contains(&aw) {
-                eng_in.target.static_dict.push(aw);
-            }
-        }
-
-        // Route deterministic seeds through `--entry` if set, and append manual user seeds.
-        if let Some(entry) = entry_addr {
-            for seq in &mut eng_in.initial_seeds {
-                for st in &mut seq.steps {
-                    if st.target == victim_addr {
-                        st.target = entry;
-                    }
-                }
-            }
-        }
-        eng_in.initial_seeds.extend(user_seeds.iter().cloned());
-
-        // Auto-deploy programmable reentrant callback driver for Reentrancy / ReadOnlyReentrancy
-        // (and callback-predicate hits) when no custom contract occupies DEFAULT_CALLBACK_DRIVER_ADDR.
-        let needs_callback = matches!(
-            hit.family,
-            VulnFamily::Reentrancy | VulnFamily::ReadOnlyReentrancy
-        ) || hit.predicate.contains("callback");
-        if needs_callback {
-            let cb_addr = Address::from(DEFAULT_CALLBACK_DRIVER_ADDR);
-            if !shared_deployments.iter().any(|d| d.address == cb_addr) {
-                let reenter_cd: Vec<u8> = eng_in
-                    .initial_seeds
-                    .first()
-                    .and_then(|s| s.steps.last())
-                    .map(|st| st.calldata.clone())
-                    .unwrap_or_else(|| {
-                        let mut cd = Vec::with_capacity(36);
-                        if let Some(sel) = hit.selector {
-                            cd.extend_from_slice(&sel);
-                            cd.extend_from_slice(&[0u8; 32]);
-                        }
-                        cd
-                    });
-                shared_deployments.push(Deployment {
-                    address: cb_addr,
-                    runtime: Bytes::from(callback_driver_runtime(
-                        eng_in.target.victim_address,
-                        &reenter_cd,
-                    )),
-                    balance: U256::from(u128::MAX),
-                });
-            }
-            if !eng_in.target.callers.contains(&cb_addr) {
-                eng_in.target.callers.push(cb_addr);
-            }
-            let cb_word = U256::from_be_slice(cb_addr.as_slice());
-            if !eng_in.target.static_dict.contains(&cb_word) {
-                eng_in.target.static_dict.push(cb_word);
-            }
-            if !shared_attackers.contains(&DEFAULT_CALLBACK_DRIVER_ADDR) {
-                shared_attackers.push(DEFAULT_CALLBACK_DRIVER_ADDR);
-            }
-        }
-
-        if eng_in.target.victim_code_address != eng_in.target.victim_address
-            && fork_cfg.is_none()
-        {
-            if let Some(proxy_unit) = analysis.bundle.contract(0) {
-                if proxy_unit.index != hit.contract
-                    && !shared_deployments
-                        .iter()
-                        .any(|d| d.address == eng_in.target.victim_address)
-                {
-                    shared_deployments.push(Deployment {
-                        address: eng_in.target.victim_address,
-                        runtime: Bytes::copy_from_slice(proxy_unit.runtime_code()),
-                        balance: U256::ZERO,
-                    });
-                }
-            }
-        }
-
-        prepared.push(PreparedTarget {
-            hit_idx,
-            eng_in,
-            seed: args.seed.wrapping_add(hit_idx as u64),
-        });
-    }
-
-    // In fork mode, automatically enable >= 2 steps so stateful RAW-slice chains &
-    // local-fork provisioned setup chains work without requiring manual `--max-steps 2`.
-    let effective_max_steps = if fork_cfg.is_some() {
-        args.max_steps.max(2)
+        fs::write(&out, &json).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
     } else {
-        args.max_steps.max(1)
+        println!("{json}");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand 2: `loom-fuzz run` (GPU-only Neural CEGIS)
+// ---------------------------------------------------------------------------
+
+fn cmd_run(args: RunArgs) -> Result<(), String> {
+    if args.model_url.trim().is_empty() {
+        return Err("v0.3 Neural CEGIS requires non-empty --model-url (zero CPU fallback)".into());
+    }
+
+    let env = load_env(&args.bundle)?;
+    let prep = prepare_bundle(&env, DEFAULT_ATTACKER_ADDR);
+    let views = build_unroll_views(&env.bundle, &prep.ops);
+
+    let graph = export_bundle_graph(
+        &env.bundle,
+        GraphExportOptions {
+            fork_block: env.fork_meta.as_ref().map(|f| f.block_number).or(args.bundle.fork_block),
+            ..Default::default()
+        },
+    );
+
+    let (goal, matched_hit): (GoalSpec, Option<Hit>) = match args.goal {
+        GoalArg::Econ => (
+            GoalSpec::Econ {
+                min_profit_wei: args.min_profit_wei.clone(),
+            },
+            None,
+        ),
+        GoalArg::LoomHit => {
+            let fam_str = args
+                .family
+                .as_deref()
+                .ok_or_else(|| "--goal loom-hit requires --family <family_name>".to_string())?;
+            let family = parse_vuln_family(fam_str)?;
+            if let Some(pc) = args.target_pc {
+                let sel = args.selector.clone().unwrap_or_else(|| "fallback".into());
+                (
+                    GoalSpec::LoomHit {
+                        contract: 0,
+                        selector: sel,
+                        target_pcs: vec![pc],
+                        family: fam_str.to_string(),
+                    },
+                    None,
+                )
+            } else {
+                let sel_filter = match &args.selector {
+                    Some(s) => {
+                        let parsed = parse_selector_hex(s)?;
+                        if parsed == FALLBACK_SELECTOR {
+                            None
+                        } else {
+                            Some([parsed.to_be_bytes()].into_iter().collect())
+                        }
+                    }
+                    None => None,
+                };
+                let opts = DetectOptions::with_families(vec![family.clone()]);
+                let filter = HitFilter {
+                    selectors: sel_filter,
+                    families: Some([family].into_iter().collect()),
+                    deduplicate: true,
+                    skip_uncallable_helpers: true,
+                    call_graph_closure: true,
+                };
+                let det = detect_bundle_filtered(&env.bundle, &opts, &filter)
+                    .map_err(|e| e.to_string())?;
+                let hit = det
+                    .hits
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| format!("no LoomQL hits found for family `{fam_str}`"))?;
+                let sel_str = hit
+                    .selector
+                    .map(|b| bytes_hex(&b))
+                    .unwrap_or_else(|| "fallback".to_string());
+                let g = GoalSpec::LoomHit {
+                    contract: hit.contract,
+                    selector: sel_str,
+                    target_pcs: vec![hit.target.pc],
+                    family: fam_str.to_string(),
+                };
+                (g, Some(hit))
+            }
+        }
     };
 
-    // Helper: judge one finished campaign report, persist synthesized concolic stubs into `poc.json`,
-    // stream confirmed PoCs immediately to disk, and optionally emit Foundry exploits.
-    let judge_and_emit = |hit_idx: usize,
-                          campaign: &EngineFuzzReport,
-                          seed_used: u64,
-                          already_emitted_poc: Option<&String>|
-     -> Result<(HitReport, Option<String>), String> {
-        let hit = &analysis.detection.hits[hit_idx];
-        let unit = analysis
-            .bundle
-            .contract(hit.contract)
-            .ok_or("hit contract index out of range")?;
-        let graph = unit.program.graph();
-        let unit_runtime = unit.runtime_code();
-        let effective_deployments =
-            merge_deployments(&shared_deployments, &campaign.synthesized_deployments);
+    let cegis_cfg = CegisConfig {
+        model_url: args.model_url.clone(),
+        batch_g: args.batch_g.max(1),
+        max_rounds: args.max_rounds.max(1),
+        temperature: args.temperature,
+        smt_timeout: Duration::from_millis(args.smt_timeout_ms.max(100)),
+        attacker: DEFAULT_ATTACKER_ADDR,
+        callback_addr: DEFAULT_CALLBACK_ADDR,
+        block_timestamp: env.block_timestamp,
+        block_number: env.block_number,
+        ..CegisConfig::default()
+    };
 
-        let report = match (&campaign.best_sequence, &campaign.best_trace) {
-            (Some(seq), Some(dtrace)) => {
-                let mut wt =
-                    diagnostic_to_witness(seq, dtrace, &prestate, pinned_block, pinned_ts);
-                attach_known_codes(&mut wt, unit_runtime, &effective_deployments);
-                let jctx = JudgeContext {
-                    graph: Some(graph),
-                    truncated: dtrace.truncated,
-                    attacker_addrs: &shared_attackers,
-                    privileged_addrs: &[],
-                    chain_id: 1,
-                    unknown_reads_missing: true,
-                };
-                judge_with(hit, &wt, &jctx)
+    let target_pcs_for_trace: Vec<u32> = match &goal {
+        GoalSpec::LoomHit { target_pcs, .. } => target_pcs.clone(),
+        GoalSpec::Econ { .. } => Vec::new(),
+    };
+
+    let report = run_cegis(
+        &graph,
+        &goal,
+        &views,
+        &prep.abis,
+        prep.base.clone(),
+        &prep.tracked_tokens,
+        &cegis_cfg,
+        |witness, trace, econ| {
+            verify_with_oracle(
+                &goal,
+                matched_hit.as_ref(),
+                &env,
+                witness,
+                trace,
+                econ,
+                &target_pcs_for_trace,
+            )
+        },
+    )?;
+
+    let mut poc_out_path: Option<PathBuf> = None;
+    let mut built_poc: Option<Poc> = None;
+
+    if report.confirmed {
+        if let (Some(skel), Some(win)) = (&report.winning_skeleton, &report.winning_eval) {
+            if let (Some(witness), Some(trace)) = (&win.witness, &win.trace) {
+                let poc = build_verified_poc(
+                    &goal,
+                    matched_hit.as_ref(),
+                    &env,
+                    skel,
+                    witness,
+                    trace,
+                    win.econ.as_ref(),
+                    &target_pcs_for_trace,
+                )?;
+                if let Some(out_dir) = &args.out {
+                    fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+                    let p = out_dir.join("poc.json");
+                    fs::write(&p, serde_json::to_string_pretty(&poc).unwrap())
+                        .map_err(|e| e.to_string())?;
+                    poc_out_path = Some(p);
+
+                    if args.emit_poc {
+                        let code_hex = bytes_hex(env.bundle.contracts[0].runtime_code());
+                        let forge_dir = out_dir.join("foundry-poc");
+                        let (_, forge_summary) = generate_exploit_with(
+                            &poc,
+                            &code_hex,
+                            &forge_dir,
+                            args.bundle.fork,
+                            &ExploitParams {
+                                run_forge: !args.no_forge,
+                                ..ExploitParams::default()
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                        eprintln!("[pocgen] {forge_summary}");
+                    }
+                }
+                built_poc = Some(poc);
             }
-            _ => HitReport {
-                verdict: Verdict::Unreachable {
-                    reason: format!(
-                        "budget exhausted without reaching target pc 0x{:x} ({} runs)",
-                        hit.target.pc, campaign.runs_completed
-                    ),
+        }
+    }
+
+    let summary = serde_json::json!({
+        "confirmed": report.confirmed,
+        "rounds_executed": report.rounds_executed,
+        "skeletons_evaluated": report.skeletons_evaluated,
+        "elapsed_ms": report.elapsed.as_secs_f64() * 1000.0,
+        "unsat_cores": report.unsat_history.len(),
+        "poc_path": poc_out_path.as_ref().map(|p| p.display().to_string()),
+        "poc_format": built_poc.as_ref().map(|p| p.format.clone()),
+        "econ_delta_wei": built_poc.as_ref().and_then(|p| p.econ_delta_wei.clone()),
+    });
+    if let Some(out_dir) = &args.out {
+        fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+        let _ = fs::write(
+            out_dir.join("summary.json"),
+            serde_json::to_string_pretty(&summary).unwrap(),
+        );
+    }
+    println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand 3: `loom-fuzz eval-cegis` (GRPO RLVR Batch JSONL Verifier)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SkeletonInput {
+    Structured(SkeletonProgram),
+    Source(String),
+}
+
+#[derive(Deserialize)]
+struct EvalCegisInputLine {
+    id: String,
+    skeleton: SkeletonInput,
+    goal: GoalSpec,
+}
+
+#[derive(Serialize)]
+struct EvalCegisOutputLine {
+    id: String,
+    verdict: EvalVerdict,
+    reward: f64,
+    unsat_core: Option<loom_fuzz_cegis::UnsatCore>,
+    econ_delta_wei: Option<String>,
+    poc: Option<Poc>,
+    smt_ms: f64,
+    revm_ms: f64,
+}
+
+fn cmd_eval_cegis(args: EvalCegisArgs) -> Result<(), String> {
+    let env = load_env(&args.bundle)?;
+    let prep = prepare_bundle(&env, DEFAULT_ATTACKER_ADDR);
+    let views = build_unroll_views(&env.bundle, &prep.ops);
+
+    let cegis_cfg = CegisConfig {
+        model_url: String::new(),
+        smt_timeout: Duration::from_millis(args.smt_timeout_ms.max(100)),
+        attacker: DEFAULT_ATTACKER_ADDR,
+        callback_addr: DEFAULT_CALLBACK_ADDR,
+        block_timestamp: env.block_timestamp,
+        block_number: env.block_number,
+        ..CegisConfig::default()
+    };
+
+    let mut solver = SmtSolver::new(cegis_cfg.smt_timeout)
+        .ok_or_else(|| "no SMT solver binary (`z3` or `yices-smt2`) found on PATH".to_string())?;
+
+    let reader: Box<dyn BufRead> = match &args.input {
+        Some(path) => {
+            let f = fs::File::open(path)
+                .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+            Box::new(BufReader::new(f))
+        }
+        None => Box::new(BufReader::new(io::stdin())),
+    };
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+
+    for (line_no, line_res) in reader.lines().enumerate() {
+        let line = line_res.map_err(|e| format!("read error at line {}: {e}", line_no + 1))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: EvalCegisInputLine = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(e) => {
+                let err_line = EvalCegisOutputLine {
+                    id: format!("line_{}", line_no + 1),
+                    verdict: EvalVerdict::Invalid,
+                    reward: 0.0,
+                    unsat_core: None,
+                    econ_delta_wei: None,
+                    poc: None,
+                    smt_ms: 0.0,
+                    revm_ms: 0.0,
+                };
+                eprintln!("eval-cegis line {} parse error: {e}", line_no + 1);
+                writeln!(out, "{}", serde_json::to_string(&err_line).unwrap())
+                    .map_err(|e| e.to_string())?;
+                out.flush().map_err(|e| e.to_string())?;
+                continue;
+            }
+        };
+
+        let prog = match req.skeleton {
+            SkeletonInput::Structured(mut p) => {
+                p.goal = req.goal.clone();
+                p
+            }
+            SkeletonInput::Source(src) => match parse_lambda_evm(&src) {
+                Ok(steps) => SkeletonProgram {
+                    goal: req.goal.clone(),
+                    steps,
                 },
-                hit: hit.clone(),
-                trace: None,
+                Err(_) => {
+                    let out_line = EvalCegisOutputLine {
+                        id: req.id,
+                        verdict: EvalVerdict::Invalid,
+                        reward: 0.0,
+                        unsat_core: None,
+                        econ_delta_wei: None,
+                        poc: None,
+                        smt_ms: 0.0,
+                        revm_ms: 0.0,
+                    };
+                    writeln!(out, "{}", serde_json::to_string(&out_line).unwrap())
+                        .map_err(|e| e.to_string())?;
+                    out.flush().map_err(|e| e.to_string())?;
+                    continue;
+                }
             },
         };
 
-        let runs_used = campaign.runs_to_confirm.unwrap_or(campaign.runs_completed);
-        let mut poc_file_opt = already_emitted_poc.cloned();
+        let target_pcs: Vec<u32> = match &req.goal {
+            GoalSpec::LoomHit { target_pcs, .. } => target_pcs.clone(),
+            GoalSpec::Econ { .. } => Vec::new(),
+        };
 
-        if report.verdict.is_confirmed() && poc_file_opt.is_none() {
-            let sel_tag = hit
-                .selector
-                .map(|s| format!("{:08x}", u32::from_be_bytes(s)))
-                .unwrap_or_else(|| "fallback".into());
-            let poc_name = format!("poc-c{}-{sel_tag}-{:x}.json", hit.contract, hit.target.pc);
-            let poc_opts = PocBuildOptions {
-                seed: seed_used,
-                max_runs: args.max_runs,
-                time_budget_secs: args.time_budget_secs,
-                fork: fork_cfg.as_ref().map(|f| PocFork {
-                    rpc_url: f.rpc_url.clone(),
-                    block_number: f.block_number,
-                    timestamp: pinned_ts,
-                }),
-                deployments: effective_deployments
-                    .iter()
-                    .map(|d| PocDeployment {
-                        address: addr_hex(d.address.into()),
-                        runtime_hex: bytes_hex(d.runtime.as_ref()),
-                    })
-                    .collect(),
-                entry: entry_addr.map(Into::into),
-                poc_filename: poc_name.clone(),
-            };
-            let poc = build_poc(&report, &poc_opts)
-                .map_err(|e| format!("failed to build poc artifact: {e}"))?;
-            let poc_json = serde_json::to_vec_pretty(&poc)
-                .map_err(|e| format!("failed to serialize poc: {e}"))?;
-            std::fs::write(args.out.join(&poc_name), poc_json)
-                .map_err(|e| format!("failed to write {poc_name}: {e}"))?;
+        let eval = eval_skeleton(
+            &req.id,
+            &prog,
+            &views,
+            &prep.abis,
+            prep.base.clone(),
+            &prep.tracked_tokens,
+            &cegis_cfg,
+            &mut solver,
+            &|witness, trace, econ| {
+                verify_with_oracle(&req.goal, None, &env, witness, trace, econ, &target_pcs)
+            },
+        );
 
-            println!(
-                "[CONFIRMED] {:?} {} @pc=0x{:x} ({runs_used} runs, {:.0} exec/s) -> {poc_name}",
-                hit.family, hit.func_display, hit.target.pc, campaign.execs_per_sec
-            );
-            let _ = std::io::stdout().flush();
-            poc_file_opt = Some(poc_name);
-
-            if let Some(emit_dir) = &args.emit_poc {
-                let code_hex = bytes_hex(unit.runtime_code());
-                let exploit_dir = emit_dir.join(format!("exploit-{sel_tag}-{:x}", hit.target.pc));
-                let params = ExploitParams::default();
-                match generate_exploit_with(
-                    &poc,
-                    &code_hex,
-                    &exploit_dir,
-                    fork_cfg.is_some(),
-                    &params,
-                ) {
-                    Ok((path, summary)) => {
-                        println!(
-                            "  [FORGE PASS] {} — {}",
-                            path.display(),
-                            summary.lines().last().unwrap_or("ok")
-                        );
-                    }
-                    Err(e) => {
-                        println!("  [POCGEN DEGRADED] {e}");
-                    }
-                }
-                let _ = std::io::stdout().flush();
+        let poc = if eval.verdict == EvalVerdict::SatConfirmed {
+            match (&eval.witness, &eval.trace) {
+                (Some(w), Some(t)) => build_verified_poc(
+                    &req.goal,
+                    None,
+                    &env,
+                    &prog,
+                    w,
+                    t,
+                    eval.econ.as_ref(),
+                    &target_pcs,
+                )
+                .ok(),
+                _ => None,
             }
-        } else if !report.verdict.is_confirmed() && already_emitted_poc.is_none() {
-            println!(
-                "[{}] {:?} {} @pc=0x{:x} ({runs_used} runs, {:.0} exec/s) — {}",
-                report.verdict.status_str().to_uppercase(),
-                hit.family,
-                hit.func_display,
-                hit.target.pc,
-                campaign.execs_per_sec,
-                report.verdict.reason()
-            );
-            let _ = std::io::stdout().flush();
-        }
-
-        Ok((report, poc_file_opt))
-    };
-
-    if prepared.len() > 1 || (prepared.len() == 1 && args.total_time_budget_secs > 0) {
-        let total_budget_secs = if args.total_time_budget_secs > 0 {
-            args.total_time_budget_secs
         } else {
-            args.time_budget_secs
-                .saturating_mul(prepared.len().max(1) as u64)
-        };
-        let hit_indices: Vec<usize> = prepared.iter().map(|p| p.hit_idx).collect();
-        let target_seeds: Vec<u64> = prepared.iter().map(|p| p.seed).collect();
-        let eng_inputs: Vec<EngineInput> = prepared.into_iter().map(|p| p.eng_in).collect();
-
-        let base_cfg = EngineConfig {
-            seed: args.seed,
-            max_runs: args.max_runs,
-            time_budget: Duration::from_secs(total_budget_secs),
-            gas_per_tx: args.gas_per_tx,
-            max_steps: effective_max_steps,
-            jobs: args.jobs.max(1),
-            block_timestamp: pinned_ts,
-            block_number: pinned_block,
-            prestate: prestate.clone(),
-            deployments: shared_deployments.clone(),
-            fork: fork_cfg.clone(),
-            ..EngineConfig::default()
-        };
-        let multi_cfg = MultiTargetConfig {
-            base_config: base_cfg,
-            total_time_budget: Duration::from_secs(total_budget_secs),
-            slice_duration: Duration::from_millis(args.slice_ms.max(20)),
-            max_runs_per_target: args.max_runs,
-            ucb_c: 1.2,
-            skip_infeasible: true,
+            None
         };
 
-        let target_oracle_ctx: Vec<(
-            &Hit,
-            &[u8],
-            &loom_fuzz_bridge::loom_evm::ep::graph::Graph,
-        )> = hit_indices
-            .iter()
-            .map(|&hi| {
-                let hit = &analysis.detection.hits[hi];
-                let unit = analysis
-                    .bundle
-                    .contract(hit.contract)
-                    .expect("hit contract index in range");
-                (hit, unit.runtime_code(), unit.program.graph())
-            })
-            .collect();
-
-        let mut streamed_pocs: Vec<Option<String>> = vec![None; hit_indices.len()];
-        let mut stream_err: Option<String> = None;
-
-        let reports = run_multi_target_campaign(
-            eng_inputs,
-            multi_cfg,
-            |t_idx, seq, dtrace| {
-                let (hit, unit_runtime, graph) = target_oracle_ctx[t_idx];
-                let mut wt =
-                    diagnostic_to_witness(seq, dtrace, &prestate, pinned_block, pinned_ts);
-                attach_known_codes(&mut wt, unit_runtime, &shared_deployments);
-                let jctx = JudgeContext {
-                    graph: Some(graph),
-                    truncated: dtrace.truncated,
-                    attacker_addrs: &shared_attackers,
-                    privileged_addrs: &[],
-                    chain_id: 1,
-                    unknown_reads_missing: true,
-                };
-                if quick_check_with(hit, &wt, &jctx) {
-                    OracleDecision::Confirmed
-                } else {
-                    OracleDecision::DegenerateArrival
-                }
-            },
-            |t_idx, rep| {
-                if stream_err.is_some() {
-                    return;
-                }
-                match judge_and_emit(hit_indices[t_idx], rep, target_seeds[t_idx], None) {
-                    Ok((_, poc_opt)) => {
-                        streamed_pocs[t_idx] = poc_opt;
-                    }
-                    Err(e) => {
-                        stream_err = Some(e);
-                    }
-                }
-            },
-        );
-        if let Some(e) = stream_err {
-            return Err(e);
-        }
-
-        for (t_idx, campaign) in reports.iter().enumerate() {
-            let hit_idx = hit_indices[t_idx];
-            let hit = &analysis.detection.hits[hit_idx];
-            total_runs += campaign.runs_completed;
-            corpus_total += campaign.snapshots_created;
-            for &pc in &campaign.visited_pcs {
-                session_visited_pcs.insert((hit.contract, pc));
-            }
-            if let Some(dtrace) = &campaign.best_trace {
-                for &pc in &dtrace.visited_pcs {
-                    session_visited_pcs.insert((hit.contract, pc));
-                }
-            }
-            let (report, poc_file_opt) = judge_and_emit(
-                hit_idx,
-                campaign,
-                target_seeds[t_idx],
-                streamed_pocs[t_idx].as_ref(),
-            )?;
-            let runs_used = campaign.runs_to_confirm.unwrap_or(campaign.runs_completed);
-            hit_entries.push(HitEntry::from_report(&report, runs_used, poc_file_opt));
-            hit_reports.push(report);
-        }
-    } else if let Some(item) = prepared.into_iter().next() {
-        let hit_idx = item.hit_idx;
-        let hit = &analysis.detection.hits[hit_idx];
-        let unit = analysis
-            .bundle
-            .contract(hit.contract)
-            .ok_or("hit contract index out of range")?;
-        let graph = unit.program.graph();
-        let unit_runtime = unit.runtime_code();
-
-        let eng_cfg = EngineConfig {
-            seed: item.seed,
-            max_runs: args.max_runs,
-            time_budget: Duration::from_secs(args.time_budget_secs),
-            gas_per_tx: args.gas_per_tx,
-            max_steps: effective_max_steps,
-            jobs: args.jobs.max(1),
-            block_timestamp: pinned_ts,
-            block_number: pinned_block,
-            prestate: prestate.clone(),
-            deployments: shared_deployments.clone(),
-            fork: fork_cfg.clone(),
-            ..EngineConfig::default()
+        let out_line = EvalCegisOutputLine {
+            id: eval.id,
+            verdict: eval.verdict,
+            reward: eval.reward,
+            unsat_core: eval.unsat_core,
+            econ_delta_wei: eval.econ.as_ref().map(|e| e.net_delta_wei.to_string()),
+            poc,
+            smt_ms: eval.smt_ms,
+            revm_ms: eval.revm_ms,
         };
-
-        let campaign = run_campaign(
-            &eng_cfg,
-            &item.eng_in.target,
-            Some(item.eng_in.guidance),
-            &item.eng_in.raw_graph,
-            &item.eng_in.guard_slots,
-            &item.eng_in.initial_seeds,
-            |seq, dtrace| {
-                let mut wt =
-                    diagnostic_to_witness(seq, dtrace, &prestate, pinned_block, pinned_ts);
-                attach_known_codes(&mut wt, unit_runtime, &shared_deployments);
-                let jctx = JudgeContext {
-                    graph: Some(graph),
-                    truncated: dtrace.truncated,
-                    attacker_addrs: &shared_attackers,
-                    privileged_addrs: &[],
-                    chain_id: 1,
-                    unknown_reads_missing: true,
-                };
-                if quick_check_with(hit, &wt, &jctx) {
-                    OracleDecision::Confirmed
-                } else {
-                    OracleDecision::DegenerateArrival
-                }
-            },
-        );
-
-        total_runs += campaign.runs_completed;
-        corpus_total += campaign.snapshots_created;
-        for &pc in &campaign.visited_pcs {
-            session_visited_pcs.insert((hit.contract, pc));
-        }
-        if let Some(dtrace) = &campaign.best_trace {
-            for &pc in &dtrace.visited_pcs {
-                session_visited_pcs.insert((hit.contract, pc));
-            }
-        }
-        let (report, poc_file_opt) = judge_and_emit(hit_idx, &campaign, item.seed, None)?;
-        let runs_used = campaign.runs_to_confirm.unwrap_or(campaign.runs_completed);
-        hit_entries.push(HitEntry::from_report(&report, runs_used, poc_file_opt));
-        hit_reports.push(report);
+        writeln!(out, "{}", serde_json::to_string(&out_line).unwrap())
+            .map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
     }
 
-    // 6. Write report.json.
-    for r in &hit_reports {
-        if let Some(trace) = &r.trace {
-            for step in &trace.steps {
-                for &pc in &step.hit_pcs_in_target_frame {
-                    session_visited_pcs.insert((r.hit.contract, pc));
-                }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand 4: `loom-fuzz replay <poc.json>`
+// ---------------------------------------------------------------------------
+
+fn cmd_replay(mut args: ReplayArgs) -> Result<(), String> {
+    let raw = fs::read_to_string(&args.poc)
+        .map_err(|e| format!("failed to read {}: {e}", args.poc.display()))?;
+    let poc: Poc = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid PoC JSON {}: {e}", args.poc.display()))?;
+
+    if poc.format != POC_FORMAT {
+        return Err(format!(
+            "unsupported PoC format {:?} (expected {POC_FORMAT:?})",
+            poc.format
+        ));
+    }
+    let oracle_steps = poc.decode_steps().map_err(|e| e.to_string())?;
+    let poc_prestate = poc.decode_prestate().map_err(|e| e.to_string())?;
+    let contract_addr = poc.decode_contract_addr().map_err(|e| e.to_string())?;
+    let victim_code_addr = poc.decode_victim_code_addr().map_err(|e| e.to_string())?;
+    let deployments = from_poc_deployments(&poc.deployments)?;
+
+    if args.bundle.contract_addr.is_none() {
+        args.bundle.contract_addr = Some(poc.contract_addr.clone());
+    }
+    // Always inherit `poc.fork` (`rpc_url`, `block_number`, and env `BLOCKMACHINE_API_KEY`) when
+    // present in `poc.json` — even when `--shard`/`--code`/`--manifest` is also supplied — so
+    // `loom-fuzz replay <poc.json> --shard <lep>` works with one command.
+    if let Some(f) = &poc.fork {
+        if f.block_number > 0 {
+            args.bundle.fork = true;
+            if args.bundle.fork_url.is_none() && !f.rpc_url.trim().is_empty() {
+                args.bundle.fork_url = Some(f.rpc_url.clone());
+            }
+            if args.bundle.fork_block.is_none() {
+                args.bundle.fork_block = Some(f.block_number);
+            }
+            if args.bundle.fork_api_key.is_none() {
+                args.bundle.fork_api_key = std::env::var("BLOCKMACHINE_API_KEY").ok();
             }
         }
     }
-    let total_pcs: usize = analysis
+
+    let env = load_env(&args.bundle)?;
+
+    let mut contract_codes: Vec<(Address, Vec<u8>)> = env
         .bundle
         .contracts
         .iter()
-        .map(|c| c.icfg.functions.values().map(|f| f.pcs.len()).sum::<usize>())
-        .sum();
-    let cov = coverage_from_counts(session_visited_pcs.len(), total_pcs);
-    let elapsed_ms = total_started.elapsed().as_millis() as u64;
-    let fuzz_report = build_report(
-        args.seed,
-        Budgets {
-            max_runs: args.max_runs,
-            time_budget_secs: args.time_budget_secs,
-            gas_per_tx: args.gas_per_tx,
-            max_steps: args.max_steps as u32,
-            jobs: args.jobs.max(1),
-        },
-        hit_entries,
-        cov,
-        ThroughputStats {
-            total_runs,
-            elapsed_ms,
-            execs_per_sec: 0.0,
-            corpus_size: corpus_total,
-            static_pruned_hits: static_pruned,
-        },
+        .map(|u| (Address::from(u.address), u.runtime_code().to_vec()))
+        .collect();
+    if !contract_codes.iter().any(|(a, _)| a.0 .0 == contract_addr) {
+        if let Some(first) = env.bundle.contracts.first() {
+            contract_codes.push((Address::from(contract_addr), first.runtime_code().to_vec()));
+        }
+    }
+
+    let mut prestate_map: BTreeMap<(Address, U256), U256> = BTreeMap::new();
+    for (&slot, &val) in &poc_prestate {
+        prestate_map.insert(
+            (Address::from(contract_addr), U256::from_be_bytes(slot)),
+            U256::from_be_bytes(val),
+        );
+    }
+
+    let mut funded: Vec<(Address, U256)> = Vec::new();
+    for s in &oracle_steps {
+        let caller = Address::from(s.caller);
+        let need = U256::from_be_bytes(s.value)
+            .saturating_add(U256::from(100u64) * U256::from(10u64).pow(U256::from(18u64)));
+        if !funded.iter().any(|(a, _)| *a == caller) {
+            funded.push((caller, need));
+        }
+    }
+
+    let base = BaseState::build(
+        &contract_codes,
+        &prestate_map,
+        &[],
+        &funded,
+        env.bytecodes.clone(),
+        env.fork.clone(),
     );
 
-    let report_json = serde_json::to_vec_pretty(&fuzz_report)
-        .map_err(|e| format!("failed to serialize report.json: {e}"))?;
-    std::fs::write(args.out.join("report.json"), report_json)
-        .map_err(|e| format!("failed to write report.json: {e}"))?;
-
-    println!(
-        "Summary: {} confirmed, {} unreachable, {} inconclusive ({} statically pruned, {} dupes skipped, {} helpers skipped) | {} total runs ({:.0} exec/s) -> {}",
-        fuzz_report.counts.confirmed,
-        fuzz_report.counts.unreachable,
-        fuzz_report.counts.inconclusive,
-        static_pruned,
-        dedup_skipped,
-        skipped_helpers,
-        total_runs,
-        fuzz_report.throughput.execs_per_sec,
-        args.out.join("report.json").display()
-    );
-
-    Ok(ExitCode::SUCCESS)
-}
-
-fn cmd_replay(args: ReplayArgs) -> Result<ExitCode, String> {
-    let text = std::fs::read_to_string(&args.poc)
-        .map_err(|e| format!("failed to read {}: {e}", args.poc.display()))?;
-    let poc: Poc = serde_json::from_str(&text)
-        .map_err(|e| format!("invalid poc.json {}: {e}", args.poc.display()))?;
-
-    let contract_addr = poc
-        .decode_contract_addr()
-        .map_err(|e| format!("poc contract_addr: {e}"))?;
-    let victim_code_addr = poc
-        .decode_victim_code_addr()
-        .map_err(|e| format!("poc victim_code_addr: {e}"))?;
-
-    // Load runtime bytecode (and optional ep::Graph when --manifest or --shard is given).
-    let (runtime_bytes, opt_bundle, unit_idx) = match (&args.manifest, &args.shard, &args.code) {
-        (Some(mp), _, _) => {
-            let b = AnalysisBundle::from_manifest_file(mp)
-                .map_err(|e| format!("failed to load manifest {}: {e}", mp.display()))?;
-            let idx = (poc.hit_meta.contract as usize).min(b.contracts.len().saturating_sub(1));
-            let bytes = b.contracts[idx].runtime_code().to_vec();
-            (bytes, Some(b), idx)
-        }
-        (None, Some(sp), _) => {
-            let b = AnalysisBundle::load(
-                vec![ContractInput::from_lep_path(sp).with_address(victim_code_addr)],
-                Vec::new(),
-            )
-            .map_err(|e| format!("failed to load shard {}: {e}", sp.display()))?;
-            let bytes = b.contracts[0].runtime_code().to_vec();
-            (bytes, Some(b), 0)
-        }
-        (None, None, Some(cp)) => {
-            let (_, bytes) = read_code_hex_file(cp)?;
-            (bytes, None, 0)
-        }
-        (None, None, None) => {
-            return Err(
-                "replay requires --code <bytecode.hex>, --shard <file.lep>, or --manifest <file.json>"
-                    .into(),
-            );
-        }
-    };
-
-    let prestate: BTreeMap<U256, U256> = match &args.prestate {
-        Some(p) => read_prestate_json(p)?,
-        None => poc
-            .decode_prestate()
-            .map_err(|e| format!("poc prestate: {e}"))?
-            .into_iter()
-            .map(|(k, v)| (U256::from_be_bytes(k), U256::from_be_bytes(v)))
-            .collect(),
-    };
-
-    let ora_steps = poc
-        .decode_steps()
-        .map_err(|e| format!("poc steps: {e}"))?;
     let seq = TxSequence {
-        steps: ora_steps
+        steps: oracle_steps
             .iter()
-            .map(|s| TxStep {
+            .map(|s| CegisTxStep {
                 target: Address::from(s.target),
                 caller: Address::from(s.caller),
                 value: U256::from_be_bytes(s.value),
                 calldata: s.calldata.clone(),
+                timestamp_delta: s.timestamp_delta,
+                block_delta: s.block_delta,
             })
             .collect(),
     };
 
-    let mut deployments = Vec::with_capacity(poc.deployments.len());
-    let mut attacker_addrs: Vec<[u8; 20]> = ora_steps.iter().map(|s| s.caller).collect();
-    for d in &poc.deployments {
-        let addr = parse_address(&d.address)?;
-        let rt = hex_bytes(&d.runtime_hex)?;
-        attacker_addrs.push(addr.into());
-        deployments.push(Deployment {
-            address: addr,
-            runtime: Bytes::from(rt),
-            balance: U256::from(u128::MAX),
-        });
-    }
+    let init_ts = poc
+        .fork
+        .as_ref()
+        .map(|f| f.timestamp)
+        .filter(|&t| t > 0)
+        .unwrap_or(env.block_timestamp);
+    let init_blk = poc
+        .fork
+        .as_ref()
+        .map(|f| f.block_number)
+        .filter(|&b| b > 0)
+        .unwrap_or(env.block_number);
 
-    let api_key = args
-        .fork_api_key
-        .clone()
-        .or_else(|| std::env::var("BLOCKMACHINE_API_KEY").ok())
+    let coalition: Vec<Address> = poc
+        .econ_valuation
+        .as_ref()
+        .filter(|v| !v.coalition.is_empty())
+        .map(|v| v.coalition.iter().copied().map(Address::from).collect())
+        .unwrap_or_else(|| vec![seq.steps[0].caller]);
+    let tracked_tokens: Vec<Address> = poc
+        .econ_valuation
+        .as_ref()
+        .map(|v| v.token_liquidations.iter().map(|q| Address::from(q.token)).collect())
         .unwrap_or_default();
-    let fork_cfg = match (&args.fork_url, &poc.fork) {
-        (Some(url), pf) => Some(ForkConfig {
-            rpc_url: url.clone(),
-            block_number: args
-                .fork_block
-                .or_else(|| pf.as_ref().map(|f| f.block_number))
-                .unwrap_or(18_000_000),
-            api_key: (!api_key.is_empty()).then_some(api_key.clone()),
-            disk_cache_dir: None,
-        }),
-        (None, Some(pf)) => Some(ForkConfig {
-            rpc_url: pf.rpc_url.clone(),
-            block_number: args.fork_block.unwrap_or(pf.block_number),
-            api_key: (!api_key.is_empty()).then_some(api_key.clone()),
-            disk_cache_dir: None,
-        }),
-        (None, None) => None,
-    };
 
-    let bytecodes = Arc::new(BytecodeCache::new());
-    let (fork_db, blk_num, blk_ts) = if let Some(fc) = &fork_cfg {
-        let fdb = ForkDb::shared(fc, bytecodes.clone())?;
-        let p = fdb.pinned();
-        (Some(fdb), p.number, p.timestamp)
-    } else {
-        (
-            None,
-            poc.fork.as_ref().map_or(18_000_000, |f| f.block_number),
-            poc.fork.as_ref().map_or(1_700_000_000, |f| f.timestamp),
-        )
-    };
+    let mut init_db = CegisDb::new(base.clone());
+    for d in &deployments {
+        init_db.install_deployment(d);
+    }
+    let init_eq = snapshot_initial_equity(&mut init_db, &coalition, &tracked_tokens, init_ts, init_blk);
 
-    let callers: Vec<Address> = seq.steps.iter().map(|s| s.caller).collect();
-    let base = BaseState::build(
-        Address::from(contract_addr),
-        Address::from(victim_code_addr),
-        &runtime_bytes,
-        &prestate,
-        &deployments,
-        &callers,
-        bytecodes,
-        fork_db,
-    );
-
-    let sel_bytes = poc
+    let hit_sel = poc
         .hit_meta
         .selector
         .as_deref()
-        .map(parse_selector)
-        .transpose()?;
-    let sel_u32 = sel_bytes.map(u32::from_be_bytes).unwrap_or(FALLBACK_SELECTOR);
-
-    let target = TargetSpec {
-        victim_address: Address::from(contract_addr),
-        victim_code_address: Address::from(victim_code_addr),
-        victim_code: Bytes::from(runtime_bytes),
-        selector: sel_u32,
-        target_pcs: vec![poc.hit_meta.target_pc],
-        static_dict: Vec::new(),
-        callers,
-        schemas: BTreeMap::new(),
-        guard_terms: Vec::new(),
-    };
-    let cfg = EngineConfig {
-        seed: poc.seed,
-        gas_per_tx: 10_000_000,
-        block_number: blk_num,
-        block_timestamp: blk_ts,
-        prestate: prestate.clone(),
-        deployments,
-        fork: fork_cfg,
-        ..EngineConfig::default()
-    };
-
-    let dtrace = exec_diagnostic_sequence(base, &cfg, &target, &seq);
-    let mut wt = diagnostic_to_witness(&seq, &dtrace, &prestate, blk_num, blk_ts);
-    attach_known_codes(&mut wt, target.victim_code.as_ref(), &cfg.deployments);
-
-    let mut effect_args: BTreeMap<String, Term> = BTreeMap::new();
-    if let Some(slot_hex) = &poc.evidence.convicting_write_slot {
-        if let Ok(slot) = hex_word(slot_hex) {
-            effect_args.insert("slot".into(), Term::Const { value: Word(slot) });
-        }
-    }
-    if let Some(target_hex) = &poc.evidence.evaluated_target {
-        if let Ok(addr) = hex_addr(target_hex) {
-            effect_args.insert(
-                "target".into(),
-                Term::Const {
-                    value: word_from_address(addr),
-                },
-            );
-        }
-    }
-
-    let hit = Hit {
-        contract: poc.hit_meta.contract,
-        address: victim_code_addr,
-        selector: sel_bytes,
-        func_display: poc.hit_meta.func_display.clone(),
-        family: poc.hit_meta.family.clone(),
-        predicate: poc.hit_meta.predicate.clone(),
-        target: TargetSite {
-            node_id: None,
-            raw_node: poc.hit_meta.target_node.clone(),
-            pc: poc.hit_meta.target_pc,
-            op: None,
-            effect_kind: None,
-            effect_args,
-        },
-        secondary_sites: Vec::new(),
-        dominating_guards: Vec::new(),
-        explain_guards: Vec::new(),
-        raw_row: Vec::new(),
-    };
-
-    let graph = opt_bundle.as_ref().map(|b| b.contracts[unit_idx].program.graph());
-    let jctx = JudgeContext {
-        graph,
-        truncated: dtrace.truncated,
-        attacker_addrs: &attacker_addrs,
-        privileged_addrs: &[],
-        chain_id: 1,
-        unknown_reads_missing: true,
-    };
-    let report = judge_with(&hit, &wt, &jctx);
-
-    let out = serde_json::json!({
-        "verdict": report.verdict.status_str(),
-        "poc_verdict": poc.verdict,
-        "reason": report.verdict.reason(),
-        "matches": report.verdict.status_str() == poc.verdict,
-    });
-    println!("{}", serde_json::to_string_pretty(&out).expect("json"));
-
-    if report.verdict.status_str() == poc.verdict {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::FAILURE)
-    }
-}
-
-fn cmd_exploit(args: ExploitArgs) -> Result<ExitCode, String> {
-    let text = std::fs::read_to_string(&args.poc)
-        .map_err(|e| format!("failed to read {}: {e}", args.poc.display()))?;
-    let poc: Poc = serde_json::from_str(&text)
-        .map_err(|e| format!("invalid poc.json {}: {e}", args.poc.display()))?;
-    let code_hex = match (&args.manifest, &args.shard, &args.code) {
-        (Some(mp), _, _) => {
-            let b = AnalysisBundle::from_manifest_file(mp)
-                .map_err(|e| format!("failed to load manifest {}: {e}", mp.display()))?;
-            let idx = (poc.hit_meta.contract as usize).min(b.contracts.len().saturating_sub(1));
-            bytes_hex(b.contracts[idx].runtime_code())
-        }
-        (None, Some(sp), _) => {
-            let b = AnalysisBundle::from_lep_file(sp)
-                .map_err(|e| format!("failed to load shard {}: {e}", sp.display()))?;
-            bytes_hex(b.contracts[0].runtime_code())
-        }
-        (None, None, Some(cp)) => read_code_hex_file(cp)?.0,
-        (None, None, None) => {
-            return Err(
-                "exploit requires --code <bytecode.hex>, --shard <file.lep>, or --manifest <file.json>"
-                    .into(),
-            );
-        }
-    };
-
-    let params = ExploitParams {
-        run_forge: !args.no_forge,
-        ..ExploitParams::default()
-    };
-
-    if args.no_forge {
-        let dir = synthesize_project(&poc, &code_hex, &args.out, args.fork, &params)
-            .map_err(|e| format!("exploit synthesis failed: {e}"))?;
-        println!("Synthesized Foundry project (forge skipped): {}", dir.display());
-    } else {
-        let (dir, summary) =
-            generate_exploit_with(&poc, &code_hex, &args.out, args.fork, &params)
-                .map_err(|e| format!("exploit generation / forge test failed: {e}"))?;
-        println!("forge test PASS: {}", dir.display());
-        println!("{summary}");
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn cmd_bench(args: BenchArgs) -> Result<ExitCode, String> {
-    let bundle = match (&args.shard, &args.code) {
-        (Some(sp), _) => AnalysisBundle::from_lep_file(sp)
-            .map_err(|e| format!("failed to load shard {}: {e}", sp.display()))?,
-        (None, Some(cp)) => AnalysisBundle::from_runtime_hex_file(cp)
-            .map_err(|e| format!("failed to load code {}: {e}", cp.display()))?,
-        (None, None) => {
-            return Err("bench requires --code <bytecode.hex> or --shard <file.lep>".into());
-        }
-    };
-
-    let unit = &bundle.contracts[0];
-    let victim = Address::from(DEFAULT_CONTRACT_ADDR);
-    let sel = unit
-        .program
-        .entries()
-        .keys()
-        .filter_map(|k| loom_fuzz_bridge::parse_selector_key(k).map(u32::from_be_bytes))
-        .next()
+        .and_then(|s| parse_selector_hex(s).ok())
         .unwrap_or(FALLBACK_SELECTOR);
-
-    let target_pcs = vec![u32::MAX - 1]; // unreachable target so full run budget executes!
-    let guidance = Arc::new(build_fast_guidance_from_cfg(
-        &unit.cfg,
-        unit.runtime_code(),
-        victim,
-        victim,
-        sel,
-        &target_pcs,
-    ));
-    let raw_graph = RawDepGraph::new();
-    let target = TargetSpec {
-        victim_address: victim,
-        victim_code_address: victim,
-        victim_code: Bytes::copy_from_slice(unit.runtime_code()),
-        selector: sel,
-        target_pcs,
-        static_dict: Vec::new(),
-        callers: vec![Address::from(DEFAULT_CALLER_ADDR)],
-        schemas: BTreeMap::new(),
-        guard_terms: Vec::new(),
+    let target_pcs = if poc.hit_meta.target_pc > 0 {
+        vec![poc.hit_meta.target_pc]
+    } else {
+        Vec::new()
     };
 
-    let job_counts: Vec<usize> = args
-        .jobs
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.parse::<usize>()
-                .map_err(|_| format!("invalid --jobs entry: {s:?}"))
-        })
-        .collect::<Result<_, _>>()?;
+    let (trace, mut term_db) = exec_concrete_sequence(
+        base,
+        &deployments,
+        &seq,
+        Address::from(victim_code_addr),
+        Address::from(contract_addr),
+        hit_sel,
+        &target_pcs,
+        10_000_000,
+        1_000_000,
+        init_ts,
+        init_blk,
+    );
+
+    let wtrace = to_witness_trace(&seq, &trace, &poc_prestate, &target_pcs, init_blk, init_ts);
+
+    let ok = if poc.goal_kind == GOAL_KIND_ECON {
+        let min_profit = poc
+            .econ_valuation
+            .as_ref()
+            .map(|v| v.min_profit_wei.as_str())
+            .unwrap_or("0");
+        let econ_rep = eval_terminal_econ_delta(
+            &mut term_db,
+            &coalition,
+            &init_eq,
+            &tracked_tokens,
+            trace.gas_used,
+            20_000_000_000,
+            init_ts,
+            init_blk,
+        );
+        let val = to_econ_valuation(&econ_rep, min_profit);
+        let verdict = judge_econ(&val, &wtrace);
+        if !verdict.is_confirmed() {
+            return Err(format!("replay econ verdict failed: {}", verdict.reason()));
+        }
+        true
+    } else {
+        // Non-reverting execution + target PC reached (when target_pc > 0).
+        let all_ok = !trace.step_outcomes.is_empty()
+            && trace.step_outcomes.iter().all(|o| o.is_success());
+        let reached = target_pcs.is_empty() || trace.arrival_pc.is_some();
+        if !all_ok || !reached {
+            return Err(format!(
+                "replay failed: outcomes={:?}, arrival_pc={:?}",
+                trace.step_outcomes, trace.arrival_pc
+            ));
+        }
+        true
+    };
+
+    if ok {
+        println!(
+            "{}",
+            serde_json::json!({
+                "status": "replay_ok",
+                "format": poc.format,
+                "goal_kind": poc.goal_kind,
+                "steps": seq.steps.len(),
+                "gas_used": trace.gas_used,
+            })
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand 5: `loom-fuzz exploit <poc.json>`
+// ---------------------------------------------------------------------------
+
+fn cmd_exploit(args: ExploitArgs) -> Result<(), String> {
+    let raw = fs::read_to_string(&args.poc)
+        .map_err(|e| format!("failed to read {}: {e}", args.poc.display()))?;
+    let mut poc: Poc = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid PoC JSON {}: {e}", args.poc.display()))?;
+
+    let use_fork = args.fork
+        || (poc.fork.is_some()
+            && args.code.is_none()
+            && args.shard.is_none()
+            && args.manifest.is_none());
+
+    // Inherit `poc.fork` cleanly and apply any explicit CLI `--fork-url` / `--fork-block` overrides.
+    if use_fork {
+        let existing = poc.fork.take();
+        let rpc_url = args
+            .fork_url
+            .clone()
+            .or_else(|| existing.as_ref().map(|f| f.rpc_url.clone()).filter(|s| !s.is_empty()))
+            .or_else(|| std::env::var("BLOCKMACHINE_RPC_URL").ok())
+            .unwrap_or_default();
+        let block_number = args
+            .fork_block
+            .or_else(|| existing.as_ref().map(|f| f.block_number))
+            .unwrap_or(0);
+        let timestamp = existing.as_ref().map(|f| f.timestamp).unwrap_or(0);
+        if !rpc_url.is_empty() || block_number > 0 {
+            poc.fork = Some(PocFork {
+                rpc_url,
+                block_number,
+                timestamp,
+            });
+        }
+    }
+
+    let code_hex = if let Some(code_path) = &args.code {
+        fs::read_to_string(code_path)
+            .map_err(|e| format!("read {}: {e}", code_path.display()))?
+            .trim()
+            .to_string()
+    } else if let Some(shard_path) = &args.shard {
+        let bundle = AnalysisBundle::from_lep_file(shard_path).map_err(|e| e.to_string())?;
+        bytes_hex(bundle.contracts[0].runtime_code())
+    } else if let Some(manifest_path) = &args.manifest {
+        let bundle = AnalysisBundle::from_manifest_file(manifest_path).map_err(|e| e.to_string())?;
+        let unit = bundle
+            .contract(poc.hit_meta.contract)
+            .unwrap_or(&bundle.contracts[0]);
+        bytes_hex(unit.runtime_code())
+    } else if use_fork {
+        String::new()
+    } else {
+        return Err("provide --code, --shard, --manifest, or --fork".to_string());
+    };
+
+    let (dir, summary) = generate_exploit_with(
+        &poc,
+        &code_hex,
+        &args.out,
+        use_fork,
+        &ExploitParams {
+            run_forge: !args.no_forge,
+            ..ExploitParams::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
 
     println!(
-        "Benchmarking {} bytes (selector 0x{sel:08x}, {} runs per config):",
-        unit.runtime_code().len(),
-        args.runs
+        "{}",
+        serde_json::json!({
+            "status": "ok",
+            "out_dir": dir.display().to_string(),
+            "summary": summary,
+        })
     );
-    for jobs in job_counts {
-        let cfg = EngineConfig {
-            seed: args.seed,
-            max_runs: args.runs,
-            time_budget: Duration::from_secs(60),
-            max_steps: 1,
-            jobs: jobs.max(1),
-            ..EngineConfig::default()
-        };
-        let rep = run_campaign(
-            &cfg,
-            &target,
-            Some(guidance.clone()),
-            &raw_graph,
-            &[],
-            &[],
-            |_, _| OracleDecision::DegenerateArrival,
-        );
-        println!(
-            "  jobs={:<2} | {:>8} runs in {:>7.2} ms | {:>10.0} exec/s",
-            jobs.max(1),
-            rep.runs_completed,
-            rep.elapsed.as_secs_f64() * 1000.0,
-            rep.execs_per_sec
-        );
-    }
+    Ok(())
+}
 
-    Ok(ExitCode::SUCCESS)
+// ---------------------------------------------------------------------------
+// Shared Oracle Verification & PoC@3 Construction
+// ---------------------------------------------------------------------------
+
+fn verify_with_oracle(
+    goal: &GoalSpec,
+    matched_hit: Option<&Hit>,
+    env: &LoadedEnv,
+    witness: &loom_fuzz_cegis::MaterializedWitness,
+    trace: &loom_fuzz_cegis::DiagnosticTrace,
+    econ: Option<&loom_fuzz_cegis::TerminalEconReport>,
+    target_pcs: &[u32],
+) -> bool {
+    let wtrace = to_witness_trace(
+        &witness.sequence,
+        trace,
+        &env.prestate,
+        target_pcs,
+        env.block_number,
+        env.block_timestamp,
+    );
+
+    match goal {
+        GoalSpec::Econ { min_profit_wei } => {
+            let Some(rep) = econ else {
+                return false;
+            };
+            let val = to_econ_valuation(rep, min_profit_wei);
+            judge_econ(&val, &wtrace).is_confirmed()
+        }
+        GoalSpec::LoomHit { target_pcs, .. } => {
+            if let Some(hit) = matched_hit {
+                let graph = env.bundle.contracts[hit.contract as usize].program.graph();
+                let ctx = JudgeContext {
+                    graph: Some(graph),
+                    truncated: trace.truncated,
+                    unknown_reads_missing: env.fork.is_some(),
+                    ..JudgeContext::default()
+                };
+                judge_with(hit, &wtrace, &ctx).verdict.is_confirmed()
+            } else {
+                // Direct PC goal (e.g. from eval-cegis or explicit --target-pc):
+                // require all steps non-reverting and target_pc reached (or non-empty success if target_pcs empty).
+                let all_ok = !trace.step_outcomes.is_empty()
+                    && trace.step_outcomes.iter().all(|o| o.is_success());
+                let reached = target_pcs.is_empty() || trace.arrival_pc.is_some();
+                all_ok && reached && !trace.truncated
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_verified_poc(
+    goal: &GoalSpec,
+    matched_hit: Option<&Hit>,
+    env: &LoadedEnv,
+    skel: &SkeletonProgram,
+    witness: &loom_fuzz_cegis::MaterializedWitness,
+    trace: &loom_fuzz_cegis::DiagnosticTrace,
+    econ: Option<&loom_fuzz_cegis::TerminalEconReport>,
+    target_pcs: &[u32],
+) -> Result<Poc, String> {
+    let wtrace = to_witness_trace(
+        &witness.sequence,
+        trace,
+        &env.prestate,
+        target_pcs,
+        env.block_number,
+        env.block_timestamp,
+    );
+    let deployments = to_poc_deployments(&witness.deployments);
+    let skel_text = render_lambda_evm(&skel.steps);
+
+    match goal {
+        GoalSpec::Econ { min_profit_wei } => {
+            let rep = econ.ok_or_else(|| "missing TerminalEconReport for econ goal".to_string())?;
+            let val = to_econ_valuation(rep, min_profit_wei);
+            build_econ_poc(
+                &val,
+                &wtrace,
+                &PocBuildOptions {
+                    fork: env.fork_meta.clone(),
+                    deployments,
+                    skeleton_lambda_evm: Some(skel_text),
+                    ..PocBuildOptions::default()
+                },
+            )
+            .map_err(|e| e.to_string())
+        }
+        GoalSpec::LoomHit {
+            contract,
+            selector,
+            target_pcs,
+            family,
+        } => {
+            if let Some(hit) = matched_hit {
+                let graph = env.bundle.contracts[hit.contract as usize].program.graph();
+                let ctx = JudgeContext {
+                    graph: Some(graph),
+                    truncated: trace.truncated,
+                    unknown_reads_missing: env.fork.is_some(),
+                    ..JudgeContext::default()
+                };
+                let hr = judge_with(hit, &wtrace, &ctx);
+                build_poc(
+                    &hr,
+                    &PocBuildOptions {
+                        fork: env.fork_meta.clone(),
+                        deployments,
+                        goal_kind: GOAL_KIND_LOOM_HIT.to_string(),
+                        skeleton_lambda_evm: Some(skel_text),
+                        econ_delta_wei: econ.map(|e| e.net_delta_wei.to_string()),
+                        ..PocBuildOptions::default()
+                    },
+                )
+                .map_err(|e| e.to_string())
+            } else {
+                // Direct LoomHit without LoomQL Hit record -> construct clean loom-fuzz-poc@3.
+                let fam = parse_vuln_family(family).unwrap_or_else(|_| VulnFamily::Custom(family.clone()));
+                let tpc = target_pcs.first().copied().unwrap_or(0);
+                let sel_bytes = parse_selector_hex(selector)
+                    .ok()
+                    .filter(|&s| s != FALLBACK_SELECTOR)
+                    .map(|s| s.to_be_bytes());
+                let synthetic_hit = Hit {
+                    contract: *contract,
+                    address: env.bundle.contracts[*contract as usize].address,
+                    selector: sel_bytes,
+                    func_display: selector.clone(),
+                    family: fam,
+                    predicate: format!("cegis_{family}"),
+                    target: loom_fuzz_bridge::TargetSite {
+                        node_id: None,
+                        raw_node: format!("n0@{tpc:#x}"),
+                        pc: tpc,
+                        op: None,
+                        effect_kind: None,
+                        effect_args: BTreeMap::new(),
+                    },
+                    secondary_sites: Vec::new(),
+                    dominating_guards: Vec::new(),
+                    explain_guards: Vec::new(),
+                    raw_row: Vec::new(),
+                };
+                let hr = loom_fuzz_oracle::HitReport {
+                    verdict: loom_fuzz_oracle::Verdict::Confirmed {
+                        evidence: Box::new(loom_fuzz_oracle::Evidence {
+                            trigger_step: wtrace.steps.len().saturating_sub(1),
+                            target_pc: tpc,
+                            summary: format!("CEGIS SMT + revm confirmed at pc={tpc:#x}"),
+                            convicting_call: None,
+                            convicting_write: None,
+                            evaluated_target: None,
+                            guards_verified: wtrace.steps.len(),
+                            guards_skipped: 0,
+                        }),
+                    },
+                    hit: synthetic_hit,
+                    trace: Some(wtrace),
+                };
+                build_poc(
+                    &hr,
+                    &PocBuildOptions {
+                        fork: env.fork_meta.clone(),
+                        deployments,
+                        goal_kind: GOAL_KIND_LOOM_HIT.to_string(),
+                        skeleton_lambda_evm: Some(skel_text),
+                        econ_delta_wei: econ.map(|e| e.net_delta_wei.to_string()),
+                        ..PocBuildOptions::default()
+                    },
+                )
+                .map_err(|e| e.to_string())
+            }
+        }
+    }
+}
+
+fn parse_vuln_family(name: &str) -> Result<VulnFamily, String> {
+    let key = name.trim().to_ascii_lowercase().replace('-', "_");
+    match key.as_str() {
+        "access_control" => Ok(VulnFamily::AccessControl),
+        "arbitrary_call" => Ok(VulnFamily::ArbitraryCall),
+        "arbitrary_delegatecall" => Ok(VulnFamily::ArbitraryDelegatecall),
+        "calldata_tail_sender" => Ok(VulnFamily::CalldataTailSender),
+        "credential_not_bound" => Ok(VulnFamily::CredentialNotBound),
+        "cross_contract_auth" => Ok(VulnFamily::CrossContractAuth),
+        "division_safety" => Ok(VulnFamily::DivisionSafety),
+        "double_state_update" => Ok(VulnFamily::DoubleStateUpdate),
+        "fixed_config_price" => Ok(VulnFamily::FixedConfigPrice),
+        "lock_expiry" => Ok(VulnFamily::LockExpiry),
+        "nominal_accounting" => Ok(VulnFamily::NominalAccounting),
+        "own_funds_payment" => Ok(VulnFamily::OwnFundsPayment),
+        "precision_loss" => Ok(VulnFamily::PrecisionLoss),
+        "predictable_randomness" => Ok(VulnFamily::PredictableRandomness),
+        "read_only_reentrancy" => Ok(VulnFamily::ReadOnlyReentrancy),
+        "reentrancy" => Ok(VulnFamily::Reentrancy),
+        "reward_checkpoint_transfer" => Ok(VulnFamily::RewardCheckpointTransfer),
+        "signature_validation" => Ok(VulnFamily::SignatureValidation),
+        "slippage" => Ok(VulnFamily::Slippage),
+        "spot_price" => Ok(VulnFamily::SpotPrice),
+        "stale_oracle" => Ok(VulnFamily::StaleOracle),
+        "token_hook_pair_sync" => Ok(VulnFamily::TokenHookPairSync),
+        "unchecked_call" => Ok(VulnFamily::UncheckedCall),
+        other => Err(format!("unknown vulnerability family: {other:?}")),
+    }
 }

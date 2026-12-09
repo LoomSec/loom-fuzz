@@ -1,19 +1,24 @@
-//! `loom-fuzz-bridge` — in-process static-to-dynamic facade over `loom-evm` v0.20.0.
+//! `loom-fuzz-bridge` — in-process static-to-dynamic facade over `loom-evm` v0.20 (zero-memory `.lep`).
 //!
-//! Exposes clean program-analysis layers to `engine`, `oracle`, `pocgen`, and `cli`:
+//! Exposes clean program-analysis layers to `cegis`, `oracle`, `pocgen`, and `cli`:
 //! 1. [`loader`]: Load `.lep` shards, raw runtime bytecode (bytes/hex), and multi-contract
 //!    `DeploymentManifest` bundles into an [`AnalysisBundle`].
-//! 2. [`icfg`]: Exact context-sensitive ICFG (`ExactIcfg`) with internal function boundaries,
+//! 2. [`operator`]: Closed symbolic transition operators (`\Phi_e(W, x)`) with exact
+//!    non-commutative `(pre, post)` callback splits (`\Phi_e = \Phi_e^{post} \circ \Phi_e^{pre}`).
+//! 3. [`topology`]: Automatic on-chain protocol topology closure (EIP-1967/1167/2535, OZ legacy,
+//!    storage slots, `PUSH20`, logs, codehash-cached `.lep` compilation).
+//! 4. [`graph_export`]: Heterogeneous `.lep` graph serializer ([`ExportedGraph`], `loom-graph@1`)
+//!    for the GPU `.lep` Graphormer (`python/loom_synth/`).
+//! 5. [`icfg`]: Exact context-sensitive ICFG (`ExactIcfg`) with internal function boundaries,
 //!    stack-disambiguated edges, call-site continuation tables, and natural loops.
-//! 3. [`detect`]: In-process LoomQL vulnerability detection across all 23 `packs/detect/*.lq`
+//! 6. [`detect`]: In-process LoomQL vulnerability detection across all 23 `packs/detect/*.lq`
 //!    packs (or selected families / custom packs), with pre-resolution [`HitFilter`] pruning.
-//! 4. [`callgraph`]: Formal inter-contract call-graph reachability closure (`DELEGATECALL`/`CALL`/`STATICCALL`).
-//! 5. [`raw_dep`]: Storage-slot Read-After-Write dependency graph ([`RawDepGraph`]) keyed by
+//! 7. [`callgraph`]: Formal inter-contract call-graph reachability closure (`DELEGATECALL`/`CALL`/`STATICCALL`).
+//! 8. [`raw_dep`]: Storage-slot Read-After-Write dependency graph ([`RawDepGraph`]) keyed by
 //!    compiler-faithful [`SlotRoot`] (`Scalar` / `FixedArray` / `Mapping`) for backward slicing.
-//! 6. [`abi_decompile`] & [`seed_facts`]: Pure static bytecode ABI grammar decompiler (zero `SigDb`
-//!    dependence), `ReducedProduct` static feasibility pruning & deterministic initial seed compilation
-//!    ([`TargetSeedPlan`]), and per-contract [`ContractDictionary`].
-//! 7. [`eval`]: Exact concrete [`Term`] evaluation ([`ConcreteEnv`] -> `loom_evm::term::eval::eval`).
+//! 9. [`abi_decompile`] & [`seed_facts`]: Pure static bytecode ABI grammar decompiler (zero `SigDb`
+//!    dependence), `ReducedProduct` static feasibility analysis, and per-contract dictionaries.
+//! 10. [`eval`]: Exact concrete [`Term`] evaluation ([`ConcreteEnv`] -> `loom_evm::term::eval::eval`).
 
 pub use loom_evm;
 
@@ -22,10 +27,13 @@ pub mod callgraph;
 pub mod detect;
 pub mod error;
 pub mod eval;
+pub mod graph_export;
 pub mod icfg;
 pub mod loader;
+pub mod operator;
 pub mod raw_dep;
 pub mod seed_facts;
+pub mod topology;
 
 pub use abi_decompile::{decompile_contract_abis, decompile_entry_abi, BaseExpr};
 pub use callgraph::{
@@ -41,6 +49,11 @@ pub use eval::{
     address_from_word, eval_bytes, eval_guard, eval_term, eval_word, word_from_address,
     ConcreteCallResponse, ConcreteEnv,
 };
+pub use graph_export::{
+    export_bundle_graph, format_abi_type, format_canonical_guard_id, ExportEdgeKind,
+    ExportNodeKind, ExportedContract, ExportedEntry, ExportedGraph, ExportedParam,
+    GraphEdgeExport, GraphExportOptions, GraphNodeExport, GRAPH_EXPORT_SCHEMA, NODE_FEATURE_DIM,
+};
 pub use icfg::{
     format_selector, parse_selector_key, CfgEdgeKind, ExactIcfg, FunctionIcfg, IcfgVertex,
     InternalCallEdge, LoopSummary,
@@ -48,11 +61,22 @@ pub use icfg::{
 pub use loader::{
     build_exact_cfg, AnalysisBundle, ContractInput, ContractSource, ContractUnit,
 };
+pub use operator::{
+    extract_contract_operators, extract_contract_operators_with_options, extract_entry_operators,
+    BranchOperator, EntryOperators, ExternalCallSite, OperatorExtractOptions, SymbolicRead,
+    SymbolicWrite,
+};
 pub use raw_dep::{extract_hit_guard_slots, FuncSlotAccess, RawDepGraph, RawEdge, SlotRoot};
 pub use seed_facts::{
     analyze_guards_with_reduced_product, analyze_hit_feasibility, extract_contract_dictionary,
     parse_abi_signature, recover_contract_abis, recover_contract_abis_filtered, AbiParam, AbiType,
     ContractDictionary, FunctionAbi, TargetSeedPlan, WordConstraint,
+};
+pub use topology::{
+    decode_abi_address_array, decode_abi_single_address, discover_topology, parse_eip1167_target,
+    ClosedTopology, DiscoveredContract, DiscoverySource, StateFetcher, TopologyConfig,
+    EIP1967_BEACON_SLOT, EIP1967_IMPL_SLOT, OZ_LEGACY_IMPL_SLOT, SEL_FACET_ADDRESSES,
+    SEL_IMPLEMENTATION,
 };
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use alloy_primitives::U256;
-use loom_fuzz_oracle::{hex_addr, hex_bytes, Poc, PocDeployment};
+use loom_fuzz_oracle::{hex_addr, hex_bytes, Poc, PocDeployment, TxStep};
 use tiny_keccak::{Hasher, Keccak};
 
 use crate::synth::PocgenError;
@@ -259,6 +259,23 @@ pub(crate) fn render_prestate_stores(target_expr: &str, prestate: &[(U256, U256)
             u256_hex64(slot),
             u256_hex64(val),
         );
+    }
+    out
+}
+
+/// Renders `vm.warp(block.timestamp + dt);` and `vm.roll(block.number + db);` for steps
+/// with non-zero `timestamp_delta` / `block_delta` (`\lambda_{EVM}` `warp`/`roll`).
+pub(crate) fn render_step_env_advances(indent: &str, step: &TxStep) -> String {
+    let mut out = String::new();
+    if step.timestamp_delta > 0 {
+        let _ = writeln!(
+            out,
+            "{indent}vm.warp(block.timestamp + {});",
+            step.timestamp_delta
+        );
+    }
+    if step.block_delta > 0 {
+        let _ = writeln!(out, "{indent}vm.roll(block.number + {});", step.block_delta);
     }
     out
 }

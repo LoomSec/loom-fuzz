@@ -27,7 +27,7 @@ pub enum CallEdgeKind {
 }
 
 impl CallEdgeKind {
-    fn from_effect_kind(kind: EffectKind) -> Option<Self> {
+    pub(crate) fn from_effect_kind(kind: EffectKind) -> Option<Self> {
         match kind {
             EffectKind::Call => Some(Self::Call),
             EffectKind::Staticcall => Some(Self::Staticcall),

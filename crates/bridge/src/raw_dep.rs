@@ -100,6 +100,40 @@ impl SlotRoot {
         None
     }
 
+    /// Formats this [`SlotRoot`] as a canonical LoomQL `slot_family` key string
+    /// (`s:0x...`, `a:0x...`, `h:<depth>:<off|*>:<word>`).
+    pub fn family_key(&self) -> String {
+        fn fmt_word_trim(bytes: &[u8; 32]) -> String {
+            let first = bytes.iter().position(|&b| b != 0);
+            match first {
+                None => "0x0".to_string(),
+                Some(idx) => {
+                    let mut s = format!("0x{:x}", bytes[idx]);
+                    for &b in &bytes[idx + 1..] {
+                        use std::fmt::Write as _;
+                        let _ = write!(&mut s, "{b:02x}");
+                    }
+                    s
+                }
+            }
+        }
+        match self {
+            Self::Scalar(w) => format!("s:{}", fmt_word_trim(w)),
+            Self::FixedArray(w) => format!("a:{}", fmt_word_trim(w)),
+            Self::Mapping {
+                root,
+                depth,
+                field_off,
+            } => {
+                let off = match field_off {
+                    Some(o) => o.to_string(),
+                    None => "*".to_string(),
+                };
+                format!("h:{depth}:{off}:{}", fmt_word_trim(root))
+            }
+        }
+    }
+
     /// Returns whether two storage layout roots may alias at runtime.
     pub fn may_alias(&self, other: &Self) -> bool {
         match (self, other) {

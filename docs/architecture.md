@@ -1,72 +1,67 @@
-# loom-fuzz 架构说明
+# `loom-fuzz` 架构说明（`v0.3` Neural CEGIS）
 
-`loom-fuzz` 是直接构建在 **[loom-evm](https://github.com/LoomSec/loom-evm)**（进程内 Rust 依赖，`v0.20`）之上的形式化程序分析制导 EVM 漏洞见证与 Foundry PoC 合成引擎。
+`loom-fuzz` 是直接构建在 **[loom-evm](https://github.com/LoomSec/loom-evm)**（零内存闭合 `.lep` 进程内 Rust 依赖）之上的 **GPU-Native Neural CEGIS（反例引导归纳合成）** EVM 漏洞验证与 Foundry PoC 合成系统。
 
-核心原则：**静态程序分析 → 确定性多核制导搜索与混合约束求解 → fail-closed 多族 oracle 三值判决 → 100% 确定性 `poc.json` 重放 → 自包含 `forge test` 漏洞验证**。无见证只降级不过滤，一切判决可独立重放。
+核心原则：**零启发式、两个数学正交核心、一个 CEGIS 闭环**——
+- **Core 1（精确 `.lep → QF_ABV` 符号展开与 SMT 内核，`crates/cegis`）**：将离散控制骨架 $\sigma \in \lambda_{\text{EVM}}$ 沿自动闭合的多合约 `.lep` 方程精确展开为单个 `QF_ABV` 公式（外部回调返回值自由符号化，DEX/池子行为直接来自其自身 `.lep`），由单一精确 SMT 求解器（`yices-smt2` / `z3`）产出 `Sat(x*, r*)` 或精确最小不可满足核 `MinimalUnsatCore`；
+- **Core 2（GPU 神经骨架策略 $\pi_\theta$，`python/loom_synth/`）**：置换等变 `.lep` 异构 Graphormer + 3B–7B Code/Reasoning LoRA 骨干，在 GPU 上按 `lambda_evm.ebnf` 文法掩码批解码 $G=8\text{–}16$ 条骨架，根据历史 UNSAT Core 迭代修复，经由合成 SFT + 纯二值 GRPO（RLVR，以精确 Rust `eval-cegis` 为零幻觉验证器）训练。
+
+完整数学公式、EBNF 语法与共享 JSON 协议契约详见 **[`docs/neural-cegis.md`](neural-cegis.md)**。
 
 ---
 
-## 1. 5-Crate 工作区（`v0.2.0` 当前实现）
+## 1. 5-Crate Rust + GPU 模块边界
 
-| Crate | 路径 | 核心职责 |
+`v0.3` 删除旧版多阶段启发式搜索引擎 `crates/engine/`，全系统保持极简正交结构：
+
+| 模块 | 路径 | 核心职责 |
 |---|---|---|
-| `loom-fuzz-bridge` | [`crates/bridge/`](../crates/bridge/) | 进程内直连 `loom-evm`：装载运行时字节码 hex、预编译 `.lep` shard 或多合约 `DeploymentManifest`；进程内运行全部 23 个内置 LoomQL 检测包（支持 `analyze_filtered` 懒预筛）；0% `SigDb` 依赖的纯静态字节码 ABI 文法反编译器（`abi_decompile.rs`）；跨合约调用图可达性闭合（`callgraph.rs`）；`ReducedProduct`（`TNum × Interval_256 × ModRange`）静态 UNSAT 剪枝与边界种子；`RawDepGraph`（`SlotRoot` 写后读依赖切片）；`term::eval` 具体求值器。 |
-| `loom-fuzz-engine` | [`crates/engine/`](../crates/engine/) | 基于 `revm 42`（`CANCUN`）的高吞吐执行与搜索引擎：持久化 `BytecodeCache`、线程局部 `WorkerDb` + `Arc` CoW 快照、多级 `ForkDb`（L1/L2/磁盘缓存、负缓存、`-32029` 退避重试、上下文存储与日志挖掘、EIP-1967/OZ/Beacon/Diamond 代理实现解析）；`(code_addr, pc)` 索引的 `FastInspector`（**双向 ICFG Reach-then-Exit 李雅普诺夫势能**）、`TaintInspector`、`DiagnosticInspector`；通用符号返回值桩合成（`concolic_stub_runtime`）；精确映射域求逆；按需本地 Fork 前置条件合成（UniV2/V3/approve）；三级混合约束求解器（Stage A 代数/Hensel/Keccak256 → Stage B 污点坐标下降 → Stage C 增量 `QF_BV` SMT `yices-smt2`/`z3`）；Solidity `>=0.8` 精确位宽嵌套 ABI 变异器；多目标交错 UCB1 Bandit 调度器。 |
-| `loom-fuzz-oracle` | [`crates/oracle/`](../crates/oracle/) | Fail-closed 三值判决引擎（`confirmed` / `unreachable` / `inconclusive`）：搜索期快速门控（`quick_check_with`）、全部 23 漏洞族具体检查器、精确 `(victim_code_addr, pc)` 调用帧对齐、revert 感知、`STATICCALL` 排除、非退化目标/载荷校验，以及确定性 `loom-fuzz-poc@2` / `loom-fuzz-report@2` 落盘契约。 |
-| `loom-fuzz-pocgen` | [`crates/pocgen/`](../crates/pocgen/) | 零外部依赖的 Foundry 工程机械合成器（`test/PoC.t.sol` / `test/Profit.t.sol`、`src/Attacker.sol`、`foundry.toml`、`run.sh`），覆盖 L1 见证重放、L2 ERC20/ETH 价值影响、L3 多步状态攻击及 Fork 直连利润验证（自动处理 `vm.prank(caller, caller)` 与带认证的 `anvil --fork-header` 代理）。 |
-| `loom-fuzz-cli` | [`crates/cli/`](../crates/cli/) | 薄 CLI 编排层（`run` / `replay` / `exploit` / `bench`），串联 `bridge` → `engine` → `oracle` → `pocgen`，支持实时流式写出 `poc-*.json`、多合约 `--manifest` 重放与 PoC 合成、以及真实 visited-PC 覆盖率报告。 |
+| `loom-fuzz-bridge` | [`crates/bridge/`](../crates/bridge/) | 进程内直连 `loom-evm` 零内存闭合 `.lep`：`operator.rs`（提取分段符号算子 `BranchOperator` 与基于 `ep::graph::views::before` 的非交换 `pre`/`post` 回调裂解）、`topology.rs`（自动链上协议拓扑闭合，支持 EIP-1967/OZ/Beacon/Diamond、存储/日志关联协议与按 `codehash` 去重编译）、`graph_export.rs`（导出异构 `ExportedGraph` JSON）、`abi_decompile.rs`（0% `SigDb` 纯静态字节码 ABI 反编译）、`callgraph.rs`、`raw_dep.rs`、`detect.rs`、`loader.rs`。 |
+| `loom-fuzz-cegis` | [`crates/cegis/`](../crates/cegis/) | Core 1 精确符号内核：`lambda.rs`（$\lambda_{\text{EVM}}$ AST 与校验）、`unroll.rs`（沿骨架 $\sigma$ 的 `.lep → QF_ABV` 精确符号展开与回调切分）、`smt.rs`（持久化增量 `yices-smt2`/`z3` 求解与 `:produce-unsat-cores` 最小核提取）、`materialize.rs`（从模型 $(x^*, r^*)$ 确定性物化 calldata 与最小回调分派字节码）、`vm/`（`ForkDb` + `revm 42` 具体验证执行器）、`client.rs`（对接 GPU `/propose` 的 CEGIS 闭环驱动）。 |
+| `loom-fuzz-oracle` | [`crates/oracle/`](../crates/oracle/) | Fail-closed 三值判决引擎（`confirmed` / `unreachable` / `inconclusive`）：支持主网主目标**经济守恒破坏 $\varphi_{\text{econ}}$**（终态链上真实 DEX 清算净值 $\Delta V_{\text{net}} > \tau$，防空气币与闪电贷幻觉）及可选 23 族 **`loom-evm` 静态命中见证 $\varphi_{\text{loom}}$**，输出 100% 确定性 `loom-fuzz-poc@2`。 |
+| `loom-fuzz-pocgen` | [`crates/pocgen/`](../crates/pocgen/) | 零外部依赖 Foundry 工程合成器：直接从确认 `poc.json` / 闭合 $\lambda_{\text{EVM}}$ 生成可读的 `src/Attacker.sol`（含任意深度 `splice` 回调状态机与精确分派表）、`test/PoC.t.sol` / `test/Profit.t.sol`、`foundry.toml` 与 `run.sh`，以 `forge test --fork` 绿灯作为最终可复现验证。 |
+| `loom-fuzz-cli` | [`crates/cli/`](../crates/cli/) | 统一命令行编排：`run`（GPU Neural CEGIS 主闭环）、`export-graph`（导出 `ExportedGraph` JSON）、`eval-cegis`（批量 JSONL 精确 SMT+`revm` 验证器，直接服务 GRPO 训练）、`replay`（不经过求解/AI 层的 100% 确定性独立重放）、`exploit`（Foundry PoC 合成与 `forge test`）。 |
+| `loom-synth` *(GPU)* | [`python/loom_synth/`](../python/loom_synth/) | Core 2 GPU 神经骨架策略与训练套件：`lambda_evm.ebnf` + `grammar.py`、`model.py`（`.lep` Graphormer + SwiGLU + 3B–7B LoRA）、`server.py`（`POST /propose` 批量解码与 KV-cache 前缀复用）、`synth_data.py`（零泄漏合成 `.lep → λ_EVM` 与 UNSAT 修复轨迹）、`train_sft.py`、`train_grpo.py`、`colab_train.ipynb`。 |
 
 ---
 
-## 2. 端到端闭环管线（`v0.2.0`）
+## 2. 端到端 Neural CEGIS 闭环管线
 
 ```
-输入：--code <hex> | --shard <.lep> | --manifest <deployment.json>
+输入：(victim_address, fork_block) + 目标 φ (φ_econ 经济守恒破坏 | φ_loom 静态命中)
   │
-  ▼  ① 静态桥梁（loom-fuzz-bridge，进程内调用 loom-evm）
-     • 懒预筛 analyze_filtered（selector/family 过滤 + 跨合约调用图可达性闭合）
-     • 纯静态 ABI 文法恢复（Tuple / Array / Bytes / 精确位宽）
-     • 支配守卫提取 + ReducedProduct 静态 UNSAT 剪枝 + 边界种子
-     • RawDepGraph（SlotRoot 读写依赖）+ 双向 ICFG 距离表（d_pre, d_post）
+  ▼  ① 自动拓扑闭合与算子提取（loom-fuzz-bridge，进程内调用 loom-evm）
+     • topology.rs：代理/Beacon/Diamond + 存储/日志/PUSH20 关联协议自动发现与 .lep 编译
+     • operator.rs：从零内存闭合 .lep 提取分段算子 Φ_e 与外部调用 pre/post 回调裂解点
+     • abi_decompile.rs + graph_export.rs：导出精确 FunctionAbi 与异构 ExportedGraph JSON
   │
-  ▼  ② 制导搜索与混合求解（loom-fuzz-engine）
-     • 多核 Worker 池 + 多目标 UCB1 Bandit 切片调度（--total-time-budget / --slice-ms）
-     • 双向 ICFG Reach-then-Exit 两阶段势能 F：
-         未到达：F = 1000 + d_pre + δ(b_pre)
-         已到达但 revert：F = d_post + δ(b_post) ∈ [1e-3, 999.999]
-         非 revert 确认见证：F = 0.0
-     • 三级求解器阶梯：
-         Stage A：ReducedProduct + Z/2^256Z Hensel 求逆 + Fork SLOAD 具化 + Keccak 映射求逆
-         Stage B：TaintInspector 引导的污点词离散坐标/割线求根
-         Stage C：增量 SMT-LIB2 QF_BV（yices-smt2 / z3，可选）
-     • 按需辅助机制：RETURNDATA 污点追踪 + 通用返回值桩合成、UniV2/V3/approve 前置步合成
+  ▼  ② Neural CEGIS 主循环（crates/cegis ↔ python/loom_synth GPU 服务）
+     ┌─► [GPU Core 2: POST /propose]
+     │     输入：ExportedGraph + GoalSpec + 历史 MinimalUnsatCore 列表
+     │     输出：单批并行文法掩码解码 G = 8–16 条离散骨架 σ ∈ λ_EVM
+     │           (call / splice / let ret|log / warp|roll，参数全用符号洞 ?x)
+     │
+     ├─► [Rust Core 1: crates/cegis 精确 .lep → QF_ABV 展开与 SMT]
+     │     • 沿 σ 展开所有被调合约（含池子/预言机）自身的 .lep 方程与自由回调返回字 r_k
+     │     • 单一增量 SMT (yices-smt2 / z3, :produce-unsat-cores true) 求解 Ψ_{σ,φ}(x, r)
+     │     ├─ Unsat(MinimalUnsatCore U) ──► 将精确矛盾守卫子集 U 回注 GPU 策略 ──┘
+     │     └─ Sat(model x*, r*)
+     │          • materialize.rs：确定性生成 calldata (x*) 与最小回调分派字节码 (r*)
+     │          • revm 42 + ForkDb 具体执行校验
+     ▼
+  ③ Fail-Closed 判决与确定性重放（loom-fuzz-oracle）
+     • 检验 φ_econ（终态可执行清算净值 ΔV_net > 0）或 φ_loom（23 族具体证据）
+     • 落盘 100% 确定性 loom-fuzz-poc@2（poc-*.json），loom-fuzz replay 独立验证一致
   │
-  ▼  ③ 三值判决与确定性落盘（loom-fuzz-oracle）
-     • 精确帧归属检查 + 23 族具体证据求值（fail-closed：无见证只降级不过滤）
-     • 输出 loom-fuzz-poc@2（poc-*.json，含 deployments/steps/prestate）与 loom-fuzz-report@2
-     • loom-fuzz replay 不经过搜索层，独立重建 revm 会话校验 verdict 100% 一致
-  │
-  ▼  ④ Foundry PoC 合成（loom-fuzz-pocgen）
-     • L1（见证重放）→ L2（ERC20/ETH 资产缴获）→ L3（多步 Attacker.sol）/ Fork ProfitTest
-     • forge test 绿灯作为最终可复现验证；不可机械合成时 fail-closed 诚实降级
+  ▼  ④ Foundry PoC 合成与终判（loom-fuzz-pocgen）
+     • 合成自包含 Attacker.sol + test/PoC.t.sol / test/Profit.t.sol
+     • 运行 forge test --fork 绿灯输出最终可复现攻击 PoC
 ```
 
 ---
 
-## 3. 下一代架构演进（`v0.3` 路线图：DETM + OMNS）
+## 3. Fail-Closed 验证与确定性重放铁律
 
-面向**多步状态布置、跨合约协议组合、回调重入与只读重入（Read-Only Reentrancy）**，下一代 `loom-fuzz` 将在保持上述 5-crate 边界与确定性重放契约不变的前提下，引入两项原生建立在 `.lep` 闭式代数结构之上的核心升级：
-
-1. **多合约拓扑输入**：无缝衔接 `loom-evm` 的协议拓扑发现（`loom topology`），自动展开代理/库/外部依赖与回调钩子为统一多合约 `.lep` 闭合体。
-2. **DETM（半代数守卫流形上的缺陷能量传输）+ OMNS（算子流形神经求解器）**：
-   - 将 `.lep` 入口建模为分段半代数算子半群，并对外部回调做**非交换裂解**（$\Phi_e = \Phi_e^{\text{post}} \circ \Phi_e^{\text{pre}}$），统一表达多步交易与单交易内重入/只读重入；
-   - 通过**半群同态潜算子** + **庞特里亚金伴随反向控制**在低维潜空间做跨步信用分配与骨架排序，并在每次真实 `revm` `StateDiff` 后执行微秒级**零预训练在线秩-1 校准**；
-   - 256 位精确 calldata 仍交由既有三级代数/SMT 求解器闭合，最终由 fail-closed Oracle（含经济净值目标）与 `forge test` 终判。
-
-完整数学定义、算法闭环与分阶段验收里程碑详见 **[`docs/detm-omns.md`](detm-omns.md)**。
-
----
-
-## 4. 历史注记（Legacy M0 / `.lst` 架构）
-
-早期 M0 原型采用 7-crate 独立结构（`shard`/`xlayer`/`seed`/`fuzz`/`oracle`/`pocgen`/`cli`），通过子进程调用 `loom query` 或独立读取 `.lst` 文件运行，仅覆盖 3 个漏洞族并使用 `loom-fuzz-poc@1`。自 `v0.2.0` 起已全面迁移为上述 5-crate 进程内 `loom-evm` + `.lep` 架构；旧版 `.lst` 二进制契约保留在 [`docs/shard-format.md`](shard-format.md) 作为历史参考。
+1. **绝不信任纯符号解**：SMT 返回 `Sat(x*, r*)` 后必须经过具体 `revm 42` 执行与 `loom-fuzz-oracle` 终判；若因任何底层抽象差异导致具体执行失败（`sat_spurious`），严禁标记为 `confirmed`。
+2. **独立确定性重放**：`loom-fuzz replay` 完全独立于 GPU 模型服务与 SMT 求解器，直接从 `poc.json` 重建 `revm` 状态与部署并复核 verdict，保证 100% 可复现。
+3. **零泄漏强化学习**：GRPO（RLVR）训练语料严格隔离 DeFiHackLabs 全部合约地址、部署者、运行时 `codehash` 与 1 跳关联协议，且奖励严格采用 `eval-cegis` 的二值可验证判决（`1.0` 仅当 `sat_confirmed`，其余 `0.0`）。

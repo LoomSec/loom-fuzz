@@ -1,29 +1,32 @@
-//! Foundry PoC project synthesizer over `loom-fuzz-oracle` (`loom-fuzz-poc@2`).
+//! Foundry PoC project synthesizer over `loom-fuzz-oracle` (`loom-fuzz-poc@3`).
 //!
-//! Dispatches confirmed witnesses across all 23 `VulnFamily` classes:
+//! Dispatches confirmed witnesses across both `goal_kind == "econ"` (terminal ETH/token profit
+//! delta verification) and `goal_kind == "loom_hit"` (all 23 `VulnFamily` classes):
+//! - Economic conservation violations (`goal_kind == "econ"`) -> fork `test/Profit.t.sol` or
+//!   local `test/PoC.t.sol` with coalition ETH/token profit checks, `vm.warp`/`vm.roll`, and
+//!   `vm.etch` for SMT-materialized callback deployments.
 //! - Single-step `ArbitraryCall` / `UncheckedCall` with ERC-20 `transfer`/`transferFrom`
 //!   or dynamic-tail call shape -> L2 `MockERC20` balance-impact verification (`test/PoC.t.sol`).
 //! - Multi-step witnesses (`steps.len() >= 2`) -> L3 `src/Attacker.sol` + `test/PoC.t.sol`
 //!   (or fork-direct `test/Profit.t.sol` when `fork == true`).
-//! - All remaining families (`ArbitraryDelegatecall`, `AccessControl`, `Reentrancy`,
-//!   `ReadOnlyReentrancy`, `OwnFundsPayment`, `Slippage`, `NominalAccounting`, `SpotPrice`,
-//!   `LockExpiry`, `DoubleStateUpdate`, `SignatureValidation`, etc.) -> self-contained
-//!   `test/PoC.t.sol` reproducing prestate, deployments, block context, and family assertions.
+//! - All remaining families -> self-contained `test/PoC.t.sol` reproducing prestate,
+//!   deployments, `vm.warp`/`vm.roll` advances, and family assertions.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use alloy_primitives::U256;
 use loom_fuzz_bridge::detect::VulnFamily;
-use loom_fuzz_oracle::{hex_addr, hex_bytes, hex_word, Poc, TxStep, POC_FORMAT};
+use loom_fuzz_oracle::{hex_addr, hex_bytes, hex_word, Poc, TxStep, GOAL_KIND_ECON, POC_FORMAT};
 
-use crate::l3::build_l3_artifacts;
+use crate::l3::{build_l3_artifacts, build_l3_general_artifacts};
 use crate::profit::build_fork_profit_artifacts;
 use crate::project::forge_test;
 use crate::sol::{
     addr_expr, foundry_toml, hex_literal, ierc20_sol, mapping_slot_addr, mock_erc20_sol,
-    nested_mapping_slot_addr, render_deploy_etches, render_prestate_stores, run_sh, selector_u32,
-    u256_hex64, vm_sol, write_project, ProjectArtifacts, VM_ADDRESS,
+    nested_mapping_slot_addr, render_deploy_etches, render_prestate_stores,
+    render_step_env_advances, run_sh, selector_u32, u256_hex64, vm_sol, write_project,
+    ProjectArtifacts, VM_ADDRESS,
 };
 
 /// Default fallback contract address when a witness does not bind an explicit on-chain address.
@@ -289,6 +292,14 @@ fn synthesize_artifacts(
         contract
     };
 
+    // Economic conservation goals (`goal_kind == "econ"`) always verify terminal ETH/token profit.
+    if poc.goal_kind == GOAL_KIND_ECON {
+        if fork {
+            return build_fork_profit_artifacts(poc, &steps, contract);
+        }
+        return build_l3_general_artifacts(poc, &steps, &runtime_code, &prestate, contract, params);
+    }
+
     // Multi-step witnesses dispatch to L3 Attacker.sol / Fork ProfitTest.
     if steps.len() >= 2 {
         return build_l3_artifacts(poc, &steps, &runtime_code, fork, &prestate, contract, params);
@@ -432,6 +443,7 @@ fn build_l2_erc20_drain_artifacts(
         sol,
         "        bytes memory request = abi.encodeCall(IERC20.transferFrom, (VICTIM, BENEFICIARY, BALANCE));"
     );
+    sol.push_str(&render_step_env_advances("        ", step));
     let _ = writeln!(sol, "        vm.prank(BENEFICIARY, BENEFICIARY);");
     if step_val == U256::ZERO {
         let _ = writeln!(sol, "        (bool ok, ) = VICTIM.call({encoded_call});");
@@ -545,6 +557,7 @@ fn build_l2_erc20_transfer_from_artifacts(
     let _ = writeln!(sol, "    }}\n");
     let _ = writeln!(sol, "    function testExploit() public {{");
     let _ = writeln!(sol, "        uint256 beforeBal = IERC20(TOKEN).balanceOf(RECIPIENT);");
+    sol.push_str(&render_step_env_advances("        ", step));
     let caller_expr = addr_expr(step.caller);
     let _ = writeln!(sol, "        vm.prank({caller_expr}, {caller_expr});");
     if step_val == U256::ZERO {
@@ -653,6 +666,7 @@ fn build_l2_erc20_transfer_artifacts(
     let _ = writeln!(sol, "    }}\n");
     let _ = writeln!(sol, "    function testExploit() public {{");
     let _ = writeln!(sol, "        uint256 beforeBal = IERC20(TOKEN).balanceOf(RECIPIENT);");
+    sol.push_str(&render_step_env_advances("        ", step));
     let caller_expr = addr_expr(step.caller);
     let _ = writeln!(sol, "        vm.prank({caller_expr}, {caller_expr});");
     if step_val == U256::ZERO {
@@ -782,6 +796,7 @@ fn build_single_step_general_artifacts(
             addr_expr(eth_to),
         );
     }
+    sol.push_str(&render_step_env_advances("        ", step));
     let _ = writeln!(sol, "        vm.prank(CALLER, CALLER);");
     if step_val == U256::ZERO {
         let _ = writeln!(

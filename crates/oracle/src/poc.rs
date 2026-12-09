@@ -11,14 +11,19 @@ use loom_fuzz_bridge::detect::VulnFamily;
 use serde::{Deserialize, Serialize};
 use tiny_keccak::{Hasher, Keccak};
 
+use crate::econ::{judge_econ, EconValuation};
 use crate::family::Evidence;
 use crate::trace::{
     addr_hex, bytes_hex, hex_addr, hex_bytes, hex_word, word_hex, CallKind, TxStep, WitnessTrace,
 };
 use crate::verdict::{HitReport, Verdict};
 
-/// Schema identifier for PoC JSON artifacts.
-pub const POC_FORMAT: &str = "loom-fuzz-poc@2";
+/// Schema identifier for v0.3 PoC JSON artifacts (strictly `loom-fuzz-poc@3`, no legacy compat).
+pub const POC_FORMAT: &str = "loom-fuzz-poc@3";
+
+/// Canonical `goal_kind` values for `loom-fuzz-poc@3`.
+pub const GOAL_KIND_ECON: &str = "econ";
+pub const GOAL_KIND_LOOM_HIT: &str = "loom_hit";
 
 /// Typed error for PoC construction and validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +60,10 @@ pub struct PocStep {
     pub caller: String,
     pub value: String,
     pub calldata: String,
+    #[serde(default)]
+    pub timestamp_delta: u64,
+    #[serde(default)]
+    pub block_delta: u64,
 }
 
 impl PocStep {
@@ -64,6 +73,8 @@ impl PocStep {
             caller: addr_hex(step.caller),
             value: word_hex(step.value),
             calldata: bytes_hex(&step.calldata),
+            timestamp_delta: step.timestamp_delta,
+            block_delta: step.block_delta,
         }
     }
 
@@ -85,6 +96,8 @@ impl PocStep {
                 field: "steps[].calldata",
                 reason,
             })?,
+            timestamp_delta: self.timestamp_delta,
+            block_delta: self.block_delta,
         })
     }
 }
@@ -148,7 +161,7 @@ pub struct PocEvidence {
     pub guards_skipped: usize,
 }
 
-/// Configuration passed into [`build_poc`].
+/// Configuration passed into [`build_poc`] / [`build_econ_poc`].
 #[derive(Clone, Debug, Default)]
 pub struct PocBuildOptions {
     pub seed: u64,
@@ -158,14 +171,30 @@ pub struct PocBuildOptions {
     pub deployments: Vec<PocDeployment>,
     pub entry: Option<[u8; 20]>,
     pub poc_filename: String,
+    /// `"econ"` or `"loom_hit"` (defaults to `"loom_hit"` for [`build_poc`], `"econ"` for [`build_econ_poc`]).
+    pub goal_kind: String,
+    /// Optional canonical `\lambda_{EVM}` witness skeleton source string.
+    pub skeleton_lambda_evm: Option<String>,
+    /// Optional net profit delta in wei (for `econ` or profit-enriched `loom_hit` witnesses).
+    pub econ_delta_wei: Option<String>,
+    /// Optional full liquidation-anchored [`EconValuation`] breakdown.
+    pub econ_valuation: Option<EconValuation>,
 }
 
-/// Deterministic, self-contained PoC JSON artifact (`loom-fuzz-poc@2`).
+/// Deterministic, self-contained v0.3 PoC JSON artifact (`loom-fuzz-poc@3`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Poc {
     pub format: String,
     pub digest: String,
     pub verdict: String,
+    /// Verification goal kind (`"econ"` | `"loom_hit"`).
+    pub goal_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skeleton_lambda_evm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub econ_delta_wei: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub econ_valuation: Option<EconValuation>,
     pub contract_addr: String,
     pub victim_code_addr: String,
     pub hit_meta: PocHitMeta,
@@ -246,6 +275,8 @@ pub fn witness_digest(target_pc: u32, trace: &WitnessTrace) -> String {
         hasher.update(&s.step.target);
         hasher.update(&s.step.caller);
         hasher.update(&s.step.value);
+        hasher.update(&s.step.timestamp_delta.to_be_bytes());
+        hasher.update(&s.step.block_delta.to_be_bytes());
         hasher.update(&(s.step.calldata.len() as u64).to_be_bytes());
         hasher.update(&s.step.calldata);
     }
@@ -344,10 +375,123 @@ pub fn build_poc(report: &HitReport, opts: &PocBuildOptions) -> Result<Poc, Orac
         format!("loom-fuzz replay {filename} --code <bytecode.hex> --prestate <slots.json>")
     };
 
+    let goal_kind = if opts.goal_kind.is_empty() {
+        GOAL_KIND_LOOM_HIT.to_string()
+    } else {
+        opts.goal_kind.clone()
+    };
+
     Ok(Poc {
         format: POC_FORMAT.to_string(),
         digest: witness_digest(report.hit.target.pc, trace),
         verdict: report.verdict.status_str().to_string(),
+        goal_kind,
+        skeleton_lambda_evm: opts.skeleton_lambda_evm.clone(),
+        econ_delta_wei: opts.econ_delta_wei.clone(),
+        econ_valuation: opts.econ_valuation.clone(),
+        contract_addr: addr_hex(trace.contract_addr),
+        victim_code_addr: addr_hex(trace.victim_code_addr),
+        hit_meta,
+        evidence: poc_evidence,
+        steps,
+        prestate,
+        fork: opts.fork.clone(),
+        deployments: opts.deployments.clone(),
+        entry: opts.entry.map(addr_hex),
+        trace_calls,
+        seed: opts.seed,
+        max_runs: opts.max_runs,
+        time_budget_secs: opts.time_budget_secs,
+        replay_cmd,
+    })
+}
+
+/// Builds a serializable `loom-fuzz-poc@3` artifact directly from a verified economic
+/// conservation violation (`goal_kind = "econ"`), fail-closed via [`judge_econ`].
+pub fn build_econ_poc(
+    val: &EconValuation,
+    trace: &WitnessTrace,
+    opts: &PocBuildOptions,
+) -> Result<Poc, OracleError> {
+    let verdict = judge_econ(val, trace);
+    let evidence = match &verdict {
+        Verdict::Confirmed { evidence } => evidence.as_ref(),
+        other => {
+            return Err(OracleError::NotConfirmed {
+                status: format!("{}: {}", other.status_str(), other.reason()),
+            });
+        }
+    };
+    if trace.steps.is_empty() {
+        return Err(OracleError::EmptySteps);
+    }
+
+    let steps: Vec<PocStep> = trace
+        .steps
+        .iter()
+        .map(|s| PocStep::from_tx_step(&s.step))
+        .collect();
+    let prestate: BTreeMap<String, String> = trace
+        .prestate
+        .iter()
+        .map(|(&k, &v)| (word_hex(k), word_hex(v)))
+        .collect();
+    let trace_calls: Vec<PocCall> = trace
+        .steps
+        .iter()
+        .flat_map(|s| s.calls.iter())
+        .map(|c| PocCall {
+            step_idx: c.step_idx,
+            kind: c.kind,
+            from: addr_hex(c.from),
+            to: addr_hex(c.to),
+            code_addr: addr_hex(c.code_addr),
+            pc: c.pc,
+            value: word_hex(c.value),
+            input: bytes_hex(&c.input),
+            success: c.success,
+        })
+        .collect();
+
+    let last_sel = trace.steps.last().and_then(|s| s.step.selector());
+    let hit_meta = PocHitMeta {
+        contract: 0,
+        family: VulnFamily::Custom("econ".to_string()),
+        predicate: "econ_conservation_violation".to_string(),
+        func_display: last_sel
+            .map(|s| bytes_hex(&s))
+            .unwrap_or_else(|| "fallback".to_string()),
+        selector: last_sel.map(|s| bytes_hex(&s)),
+        target_node: "econ@terminal".to_string(),
+        target_pc: 0,
+    };
+
+    let poc_evidence = PocEvidence {
+        trigger_step: evidence.trigger_step,
+        target_pc: 0,
+        summary: evidence.summary.clone(),
+        convicting_call: None,
+        convicting_write_slot: None,
+        evaluated_target: None,
+        guards_verified: evidence.guards_verified,
+        guards_skipped: 0,
+    };
+
+    let filename = if opts.poc_filename.is_empty() {
+        "poc-econ.json"
+    } else {
+        &opts.poc_filename
+    };
+    let replay_cmd = format!("loom-fuzz replay {filename}");
+
+    Ok(Poc {
+        format: POC_FORMAT.to_string(),
+        digest: witness_digest(0, trace),
+        verdict: verdict.status_str().to_string(),
+        goal_kind: GOAL_KIND_ECON.to_string(),
+        skeleton_lambda_evm: opts.skeleton_lambda_evm.clone(),
+        econ_delta_wei: Some(val.net_delta_wei.clone()),
+        econ_valuation: Some(val.clone()),
         contract_addr: addr_hex(trace.contract_addr),
         victim_code_addr: addr_hex(trace.victim_code_addr),
         hit_meta,

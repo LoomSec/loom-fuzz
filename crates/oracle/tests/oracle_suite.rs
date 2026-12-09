@@ -8,9 +8,10 @@ use loom_fuzz_bridge::loom_evm::term::model::{BinaryOp, Term};
 use loom_fuzz_bridge::loom_evm::term::InputKind;
 use loom_fuzz_bridge::loom_evm::word::Word;
 use loom_fuzz_oracle::{
-    build_poc, build_report, compute_coverage, judge, judge_with, quick_check, quick_check_with,
-    Budgets, CallEvent, CallKind, HitEntry, JudgeContext, OracleError, Poc, PocBuildOptions,
-    PocDeployment, PocFork, StepTrace, StorageWrite, ThroughputStats, TxStep, WitnessTrace,
+    build_econ_poc, build_poc, build_report, compute_coverage, judge, judge_econ, judge_with,
+    quick_check, quick_check_with, Budgets, CallEvent, CallKind, EconValuation, HitEntry,
+    JudgeContext, OracleError, Poc, PocBuildOptions, PocDeployment, PocFork, StepTrace,
+    StorageWrite, ThroughputStats, TokenLiquidation, TxStep, WitnessTrace, GOAL_KIND_ECON,
     POC_FORMAT, REPORT_FORMAT,
 };
 
@@ -62,6 +63,8 @@ fn base_step(calldata: Vec<u8>, target_pc: u32) -> StepTrace {
             caller: CALLER,
             value: [0u8; 32],
             calldata,
+            timestamp_delta: 0,
+            block_delta: 0,
         },
         success: true,
         reverted: false,
@@ -546,6 +549,7 @@ fn end_to_end_bridge_deputy_vault_hit_confirms_and_roundtrips_poc_and_report() {
             }],
             entry: Some(CONTRACT),
             poc_filename: "poc-deputy.json".into(),
+            ..PocBuildOptions::default()
         },
     )
     .expect("build_poc");
@@ -659,6 +663,8 @@ fn end_to_end_bridge_trv_like_unchecked_call_and_multistep_lock_expiry() {
             caller: CALLER,
             value: [0u8; 32],
             calldata: vec![0xaa, 0xaa, 0xaa, 0xaa],
+            timestamp_delta: 0,
+            block_delta: 0,
         },
         success: true,
         reverted: false,
@@ -753,5 +759,92 @@ fn bug1_unknown_reads_missing_skips_unpopulated_fork_guards_and_verifies_populat
     assert!(verified_rep.verdict.is_confirmed());
     assert_eq!(verified_rep.verdict.evidence().unwrap().guards_verified, 1);
     assert_eq!(verified_rep.verdict.evidence().unwrap().guards_skipped, 0);
+}
+
+#[test]
+fn econ_oracle_verifies_liquidated_profit_and_rejects_fake_tokens_or_reverts() {
+    let token = [0x61u8; 20];
+    let pool = [0x71u8; 20];
+
+    let mut step = base_step(vec![0xde, 0xad, 0xbe, 0xef], 0x40);
+    step.step = step.step.with_env_deltas(3600, 12);
+    let trace = base_trace(vec![step]);
+
+    // 1. Valid economic profit: initial 1 ETH, terminal 0.8 ETH, liquidated 0.5 ETH, gas 0.01 ETH => net = 0.29 ETH > 0.01 ETH.
+    let val = EconValuation {
+        coalition: vec![CALLER],
+        initial_eth_wei: "1000000000000000000".into(),
+        terminal_eth_wei: "800000000000000000".into(),
+        token_liquidations: vec![TokenLiquidation {
+            token,
+            amount: "500000000000000000000".into(),
+            eth_out_wei: "500000000000000000".into(),
+            pool,
+        }],
+        gas_cost_wei: "10000000000000000".into(),
+        net_delta_wei: "290000000000000000".into(),
+        min_profit_wei: "10000000000000000".into(),
+    };
+    let verdict = judge_econ(&val, &trace);
+    assert!(
+        verdict.is_confirmed(),
+        "valid liquidated profit must confirm: {verdict:?}"
+    );
+
+    // 2. Build loom-fuzz-poc@3 directly for econ goal, verify warp/roll & JSON roundtrip.
+    let poc = build_econ_poc(
+        &val,
+        &trace,
+        &PocBuildOptions {
+            skeleton_lambda_evm: Some("warp(3600); roll(12); call(c0, 0xdeadbeef, [], value=0)".into()),
+            deployments: vec![PocDeployment {
+                address: "0x000000000000000000000000000000000000c0de".into(),
+                runtime_hex: "0x604260005260206000f3".into(),
+            }],
+            ..PocBuildOptions::default()
+        },
+    )
+    .expect("build_econ_poc");
+    assert_eq!(poc.format, POC_FORMAT);
+    assert_eq!(poc.format, "loom-fuzz-poc@3");
+    assert_eq!(poc.goal_kind, GOAL_KIND_ECON);
+    assert_eq!(poc.econ_delta_wei.as_deref(), Some("290000000000000000"));
+    assert_eq!(poc.steps[0].timestamp_delta, 3600);
+    assert_eq!(poc.steps[0].block_delta, 12);
+
+    let json = serde_json::to_string(&poc).unwrap();
+    let mut roundtrip: Poc = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip, poc);
+    let decoded_steps = roundtrip.decode_steps().unwrap();
+    assert_eq!(decoded_steps[0].timestamp_delta, 3600);
+    assert_eq!(decoded_steps[0].block_delta, 12);
+
+    // 3. Strictly reject legacy loom-fuzz-poc@2 format (zero legacy compat shim!).
+    roundtrip.format = "loom-fuzz-poc@2".into();
+    assert!(matches!(
+        roundtrip.decode_steps(),
+        Err(OracleError::UnsupportedFormat { .. })
+    ));
+
+    // 4. Fail-closed: reverted step must be rejected.
+    let mut rev_trace = trace.clone();
+    rev_trace.steps[0].success = false;
+    rev_trace.steps[0].reverted = true;
+    assert!(judge_econ(&val, &rev_trace).is_unreachable());
+
+    // 5. Fail-closed: unliquidated / zero-pool fake token must be rejected.
+    let mut fake_pool = val.clone();
+    fake_pool.token_liquidations[0].pool = [0u8; 20];
+    assert!(judge_econ(&fake_pool, &trace).is_unreachable());
+
+    // 6. Fail-closed: forged net_delta_wei mismatch must be rejected.
+    let mut forged = val.clone();
+    forged.net_delta_wei = "9999999999999999999".into();
+    assert!(judge_econ(&forged, &trace).is_unreachable());
+
+    // 7. Fail-closed: profit <= min_profit_wei must be rejected.
+    let mut low = val.clone();
+    low.min_profit_wei = "290000000000000000".into();
+    assert!(judge_econ(&low, &trace).is_unreachable());
 }
 

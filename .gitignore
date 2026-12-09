@@ -1,4 +1,7 @@
-/target
+target/
 .env
 fuzz_report.json
 poc-*.json
+__pycache__/
+*.py[cod]
+.pytest_cache/

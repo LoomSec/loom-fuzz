@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use alloy_primitives::U256;
 use loom_fuzz_bridge::detect::VulnFamily;
 use loom_fuzz_oracle::{
-    addr_hex, bytes_hex, word_hex, CallKind, Poc, PocCall, PocEvidence, PocFork, PocHitMeta,
-    PocStep, POC_FORMAT,
+    addr_hex, build_econ_poc, bytes_hex, word_hex, CallKind, EconValuation, Poc, PocBuildOptions,
+    PocCall, PocDeployment, PocEvidence, PocFork, PocHitMeta, PocStep, StepTrace, TxStep,
+    WitnessTrace, GOAL_KIND_ECON, GOAL_KIND_LOOM_HIT, POC_FORMAT,
 };
 use loom_fuzz_pocgen::{
     generate_exploit, generate_exploit_with, select_action, synthesize_project, ExploitParams,
@@ -75,6 +76,10 @@ fn base_poc(
         format: POC_FORMAT.to_string(),
         digest: word_hex([0x11; 32]),
         verdict: "confirmed".to_string(),
+        goal_kind: GOAL_KIND_LOOM_HIT.to_string(),
+        skeleton_lambda_evm: None,
+        econ_delta_wei: None,
+        econ_valuation: None,
         contract_addr: addr_hex(contract),
         victim_code_addr: addr_hex(contract),
         hit_meta: PocHitMeta {
@@ -141,6 +146,8 @@ fn l2_erc20_drain_trv_like_passes_forge_test() {
             caller: addr_hex(caller),
             value: word_hex([0u8; 32]),
             calldata: bytes_hex(&calldata),
+            timestamp_delta: 0,
+            block_delta: 0,
         }],
         prestate,
         PocEvidence {
@@ -212,6 +219,8 @@ fn l2_guard_boundary_preserves_constrained_words_and_passes_forge() {
             caller: addr_hex(caller),
             value: word_hex([0u8; 32]),
             calldata: bytes_hex(&calldata),
+            timestamp_delta: 0,
+            block_delta: 0,
         }],
         prestate,
         PocEvidence {
@@ -290,6 +299,8 @@ fn l2_erc20_transfer_from_deputy_vault_passes_forge() {
             caller: addr_hex(operator),
             value: word_hex([0u8; 32]),
             calldata: bytes_hex(&calldata),
+            timestamp_delta: 0,
+            block_delta: 0,
         }],
         prestate,
         PocEvidence {
@@ -342,6 +353,8 @@ fn generalized_access_control_and_l3_multistep_pass_forge() {
             caller: addr_hex(admin),
             value: word_hex([0u8; 32]),
             calldata: bytes_hex(&reg_cd),
+            timestamp_delta: 0,
+            block_delta: 0,
         }],
         prestate.clone(),
         PocEvidence {
@@ -384,12 +397,16 @@ fn generalized_access_control_and_l3_multistep_pass_forge() {
                 caller: addr_hex(admin),
                 value: word_hex([0u8; 32]),
                 calldata: bytes_hex(&reg_cd),
+                timestamp_delta: 0,
+                block_delta: 0,
             },
             PocStep {
                 target: addr_hex(contract),
                 caller: addr_hex([0xcc; 20]),
                 value: word_hex([0u8; 32]),
                 calldata: bytes_hex(&fwd_cd),
+                timestamp_delta: 0,
+                block_delta: 0,
             },
         ],
         prestate,
@@ -428,6 +445,8 @@ fn fork_profit_test_renders_clean_run_sh_with_no_proxy_and_compiles() {
             caller: addr_hex(caller),
             value: word_hex([0u8; 32]),
             calldata: bytes_hex(&[0xde, 0xad, 0xbe, 0xef]),
+            timestamp_delta: 0,
+            block_delta: 0,
         }],
         BTreeMap::new(),
         PocEvidence {
@@ -539,10 +558,156 @@ fn fail_closed_on_unconfirmed_or_bad_format() {
     assert!(matches!(err, PocgenError::NotConfirmed { .. }));
 
     poc.verdict = "confirmed".into();
-    poc.format = "loom-fuzz-poc@1".into();
+    poc.format = "loom-fuzz-poc@2".into();
     let err2 = synthesize_project(&poc, "0x6000", &out, false, &ExploitParams::default())
         .unwrap_err();
     assert!(matches!(err2, PocgenError::BadPoc(_)));
 
     let _ = fs::remove_dir_all(&out);
+}
+
+#[test]
+fn v03_econ_poc_with_warp_roll_and_smt_callback_etch_passes_forge() {
+    // Vault bytecode requiring BOTH:
+    //   1. `block.timestamp >= 3600` (needs `vm.warp(block.timestamp + 3600)`)
+    //   2. `block.number >= 10` (needs `vm.roll(block.number + 10)`)
+    //   3. `STATICCALL(0x00..c0de)` returns `0x42` (needs `vm.etch(0x00..c0de, ...)`)
+    // Then transfers 1 ETH (`0x0de0b6b3a7640000`) to `msg.sender`!
+    //
+    // Disassembly:
+    //  0x00: 42             TIMESTAMP
+    //  0x01: 61 0e 10       PUSH2 3600
+    //  0x04: 10             LT                (timestamp < 3600)
+    //  0x05: 60 3b          PUSH1 0x3b        (revert label)
+    //  0x07: 57             JUMPI
+    //  0x08: 43             NUMBER
+    //  0x09: 60 0a          PUSH1 10
+    //  0x0b: 10             LT                (number < 10)
+    //  0x0c: 60 3b          PUSH1 0x3b
+    //  0x0e: 57             JUMPI
+    //  0x0f: 60 20          PUSH1 0x20        (retSize = 32)
+    //  0x11: 60 00          PUSH1 0x00        (retOff = 0)
+    //  0x13: 60 00          PUSH1 0x00        (argSize = 0)
+    //  0x15: 60 00          PUSH1 0x00        (argOff = 0)
+    //  0x17: 61 c0 de       PUSH2 0xc0de      (mock callback addr)
+    //  0x1a: 5a             GAS
+    //  0x1b: fa             STATICCALL
+    //  0x1c: 50             POP
+    //  0x1d: 60 00          PUSH1 0x00
+    //  0x1f: 51             MLOAD
+    //  0x20: 60 42          PUSH1 0x42
+    //  0x22: 14             EQ                (ret == 0x42)
+    //  0x23: 15             ISZERO
+    //  0x24: 60 3b          PUSH1 0x3b
+    //  0x26: 57             JUMPI
+    //  0x27: 60 00          PUSH1 0x00        (retSize)
+    //  0x29: 60 00          PUSH1 0x00        (retOff)
+    //  0x2b: 60 00          PUSH1 0x00        (argSize)
+    //  0x2d: 60 00          PUSH1 0x00        (argOff)
+    //  0x2f: 67 0d e0 b6 b3 a7 64 00 00  PUSH8 1e18 (1 ETH)
+    //  0x38: 33             CALLER
+    //  0x39: 5a             GAS
+    //  0x3a: f1             CALL
+    //  0x3b? Wait: 0x3a is CALL, next is 0x3b: POP, 0x3c: STOP, 0x3d: JUMPDEST REVERT!
+    let vault_code: Vec<u8> = vec![
+        0x61, 0x0e, 0x10, 0x42, 0x10, 0x60, 0x3d, 0x57, // revert if timestamp < 3600
+        0x60, 0x0a, 0x43, 0x10, 0x60, 0x3d, 0x57, // revert if block.number < 10
+        0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x61, 0xc0, 0xde, 0x5a, 0xfa, 0x50,
+        0x60, 0x00, 0x51, 0x60, 0x42, 0x14, 0x15, 0x60, 0x3d, 0x57, // revert if ret != 0x42
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, // call args
+        0x67, 0x0d, 0xe0, 0xb6, 0xb3, 0xa7, 0x64, 0x00, 0x00, // 1 ETH
+        0x33, 0x5a, 0xf1, 0x50, 0x00, // CALL, POP, STOP (0x3c = STOP)
+        0x5b, 0x60, 0x00, 0x80, 0xfd, // 0x3d: JUMPDEST, REVERT
+    ];
+    assert_eq!(vault_code[0x3d], 0x5b, "revert JUMPDEST must sit at 0x3d");
+
+    // SMT-materialized callback bytecode at 0x00..c0de returning uint256(0x42):
+    //   PUSH1 0x42, PUSH1 0x00, MSTORE, PUSH1 0x20, PUSH1 0x00, RETURN
+    let mock_hex = "0x604260005260206000f3";
+    let vault_addr = [0x44u8; 20];
+    let caller = [0x99u8; 20];
+
+    let trace = WitnessTrace {
+        contract_addr: vault_addr,
+        victim_code_addr: vault_addr,
+        steps: vec![StepTrace {
+            step: TxStep {
+                target: vault_addr,
+                caller,
+                value: [0u8; 32],
+                calldata: vec![0xde, 0xad, 0xbe, 0xef],
+                timestamp_delta: 3600,
+                block_delta: 10,
+            },
+            success: true,
+            reverted: false,
+            gas_used: 45_000,
+            ..StepTrace::default()
+        }],
+        ..WitnessTrace::default()
+    };
+
+    let val = EconValuation {
+        coalition: vec![caller],
+        initial_eth_wei: "0".into(),
+        terminal_eth_wei: "1000000000000000000".into(),
+        token_liquidations: Vec::new(),
+        gas_cost_wei: "1000000000000000".into(),
+        net_delta_wei: "999000000000000000".into(),
+        min_profit_wei: "10000000000000000".into(),
+    };
+
+    let poc = build_econ_poc(
+        &val,
+        &trace,
+        &PocBuildOptions {
+            skeleton_lambda_evm: Some("warp(3600); roll(10); call(c0, 0xdeadbeef, [], value=0)".into()),
+            deployments: vec![PocDeployment {
+                address: "0x000000000000000000000000000000000000c0de".into(),
+                runtime_hex: mock_hex.into(),
+            }],
+            ..PocBuildOptions::default()
+        },
+    )
+    .expect("build_econ_poc");
+    assert_eq!(poc.format, "loom-fuzz-poc@3");
+    assert_eq!(poc.goal_kind, GOAL_KIND_ECON);
+
+    // 1. Local mode: synthesize + execute REAL `forge test`!
+    let out = temp_out_dir("v03_econ_warp_roll_etch");
+    let (_, summary) = generate_exploit(&poc, &bytes_hex(&vault_code), &out, false)
+        .expect("v0.3 econ PoC with warp/roll/etch must PASS forge test");
+    let sol = fs::read_to_string(out.join("test/PoC.t.sol")).unwrap();
+    assert!(sol.contains("vm.warp(block.timestamp + 3600);"));
+    assert!(sol.contains("vm.roll(block.number + 10);"));
+    assert!(sol.contains("vm.etch(address(uint160(0x00000000000000000000000000000000000000c0de))"));
+    assert!(sol.contains("require(econProfited"));
+    assert!(summary.contains("PASS") || summary.contains("passed"));
+    let _ = fs::remove_dir_all(&out);
+
+    // 2. Fork Profit.t.sol synthesis for econ goal + compile check.
+    let out_fork = temp_out_dir("v03_econ_fork_compile");
+    synthesize_project(
+        &poc,
+        "",
+        &out_fork,
+        true,
+        &ExploitParams {
+            run_forge: false,
+            ..ExploitParams::default()
+        },
+    )
+    .expect("synthesize fork econ ProfitTest");
+    let profit_sol = fs::read_to_string(out_fork.join("test/Profit.t.sol")).unwrap();
+    assert!(profit_sol.contains("vm.warp(block.timestamp + 3600);"));
+    assert!(profit_sol.contains("vm.roll(block.number + 10);"));
+    assert!(profit_sol.contains("require(econProfited"));
+    let status = std::process::Command::new("forge")
+        .arg("build")
+        .current_dir(&out_fork)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .status()
+        .expect("forge build fork econ");
+    assert!(status.success(), "fork econ Profit.t.sol must compile cleanly");
+    let _ = fs::remove_dir_all(&out_fork);
 }

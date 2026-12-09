@@ -7,11 +7,15 @@ use loom_evm::term::model::{BinaryOp, CopySource, MemoryChain, StorageChain, Ter
 use loom_evm::word::Word;
 use loom_fuzz_bridge::{
     analyze_guards_with_reduced_product, analyze_hit_feasibility, build_intercontract_callgraph,
-    decompile_entry_abi, detect_bundle, eval_bytes, eval_guard, eval_word,
-    extract_contract_dictionary, extract_hit_guard_slots, parse_abi_signature, reachable_entries,
-    recover_contract_abis, word_from_address, AbiType, AnalysisBundle, CallEdgeKind,
-    ConcreteCallResponse, ConcreteEnv, ContractInput, DetectOptions, FuzzAnalysis,
-    GuardConstraint, HitFilter, RawDepGraph, SlotRoot, VulnFamily,
+    decompile_entry_abi, detect_bundle, discover_topology, eval_bytes, eval_guard, eval_word,
+    export_bundle_graph, extract_contract_dictionary, extract_contract_operators,
+    extract_hit_guard_slots, parse_abi_signature, parse_eip1167_target, reachable_entries,
+    recover_contract_abis, word_from_address, AbiType, AnalysisBundle, BridgeError, CallEdgeKind,
+    ConcreteCallResponse, ConcreteEnv, ContractInput, DetectOptions, DiscoverySource,
+    ExportEdgeKind, ExportNodeKind, FuzzAnalysis, GraphExportOptions, GuardConstraint, HitFilter,
+    RawDepGraph, SlotRoot, StateFetcher, TopologyConfig, VulnFamily, EIP1967_BEACON_SLOT,
+    EIP1967_IMPL_SLOT, GRAPH_EXPORT_SCHEMA, NODE_FEATURE_DIM, SEL_FACET_ADDRESSES,
+    SEL_IMPLEMENTATION,
 };
 use tiny_keccak::{Hasher, Keccak};
 
@@ -831,4 +835,357 @@ fn intercontract_callgraph_closure_proxy_delegatecall_and_router_call() {
         rv_closure.contains(1, Some([0xde, 0xad, 0xbe, 0xef])),
         "closure must propagate constant selector 0xdeadbeef from router to vault"
     );
+}
+
+/// Builds minimal EVM bytecode exhibiting an exact CEI callback split:
+///   - Pre-guard: `SLOAD(0) != 0` (else revert)
+///   - Pre-write: `SSTORE(1, 1)`
+///   - External call: `CALL(gas, CALLER, 0, 0, 0, 0, 0)`
+///   - Post-guard: `callsuccess != 0` (else revert)
+///   - Post-write: `SSTORE(0, 0)`
+///   - Normal exit: `STOP`
+fn build_cei_reentrancy_bytecode() -> Vec<u8> {
+    // Bytecode layout (verified byte-by-byte):
+    // 0x00: 60 00       PUSH1 0x00
+    // 0x02: 54          SLOAD
+    // 0x03: 60 0a       PUSH1 0x0a  (jump to ok1 if SLOAD(0) != 0)
+    // 0x05: 57          JUMPI
+    // 0x06: 60 00       PUSH1 0x00
+    // 0x08: 80          DUP1
+    // 0x09: fd          REVERT
+    // 0x0a: 5b          JUMPDEST    (ok1)
+    // 0x0b: 60 01       PUSH1 0x01  (val = 1)
+    // 0x0d: 60 01       PUSH1 0x01  (slot = 1)
+    // 0x0f: 55          SSTORE      (PRE-CALL WRITE to slot 1)
+    // 0x10: 60 00       PUSH1 0x00  (retSize)
+    // 0x12: 60 00       PUSH1 0x00  (retOff)
+    // 0x14: 60 00       PUSH1 0x00  (argSize)
+    // 0x16: 60 00       PUSH1 0x00  (argOff)
+    // 0x18: 60 00       PUSH1 0x00  (value)
+    // 0x1a: 33          CALLER      (target = msg.sender)
+    // 0x1b: 5a          GAS
+    // 0x1c: f1          CALL
+    // 0x1d: 60 24       PUSH1 0x24  (jump to ok2 if call succeeded)
+    // 0x1f: 57          JUMPI
+    // 0x20: 60 00       PUSH1 0x00
+    // 0x22: 80          DUP1
+    // 0x23: fd          REVERT
+    // 0x24: 5b          JUMPDEST    (ok2)
+    // 0x25: 60 00       PUSH1 0x00  (val = 0)
+    // 0x27: 60 00       PUSH1 0x00  (slot = 0)
+    // 0x29: 55          SSTORE      (POST-CALL WRITE to slot 0)
+    // 0x2a: 00          STOP
+    vec![
+        0x60, 0x00, 0x54, 0x60, 0x0a, 0x57, 0x60, 0x00, 0x80, 0xfd, 0x5b, 0x60, 0x01, 0x60, 0x01,
+        0x55, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x33, 0x5a, 0xf1, 0x60,
+        0x24, 0x57, 0x60, 0x00, 0x80, 0xfd, 0x5b, 0x60, 0x00, 0x60, 0x00, 0x55, 0x00,
+    ]
+}
+
+#[test]
+fn operator_extracts_non_commutative_callback_split_pre_vs_post() {
+    let code = build_cei_reentrancy_bytecode();
+    let bundle = AnalysisBundle::load(
+        vec![ContractInput::from_runtime_bytes(code)
+            .with_address([0xaa; 20])
+            .with_role("victim")],
+        vec![],
+    )
+    .expect("load CEI bytecode");
+
+    let ops = extract_contract_operators(0, &bundle.contracts[0].program);
+    let fallback_ops = ops.get(&None).expect("fallback entry operators");
+    let normal_br = fallback_ops
+        .branches
+        .iter()
+        .find(|b| b.halts_normal)
+        .expect("normal halt branch");
+
+    assert_eq!(
+        normal_br.storage_writes.len(),
+        2,
+        "expected 2 SSTORE writes (slot 1 pre, slot 0 post), got: {:?}",
+        normal_br.storage_writes
+    );
+    assert_eq!(
+        normal_br.external_calls.len(),
+        1,
+        "expected 1 CALL site, got: {:?}",
+        normal_br.external_calls
+    );
+
+    let cs = &normal_br.external_calls[0];
+    assert_eq!(cs.kind, CallEdgeKind::Call);
+    assert_eq!(cs.pc, 0x1c);
+
+    // Exact non-commutative split: slot 1 MUST be in pre_writes, slot 0 MUST be in post_writes!
+    let slot_0 = SlotRoot::Scalar(Word::from_u64(0).0);
+    let slot_1 = SlotRoot::Scalar(Word::from_u64(1).0);
+    assert!(
+        cs.pre_writes.iter().any(|w| w.slot_root == Some(slot_1)),
+        "pre_writes must contain slot 1 write, got: {:?}",
+        cs.pre_writes
+    );
+    assert!(
+        !cs.pre_writes.iter().any(|w| w.slot_root == Some(slot_0)),
+        "pre_writes must NOT contain post-call slot 0 write"
+    );
+    assert!(
+        cs.post_writes.iter().any(|w| w.slot_root == Some(slot_0)),
+        "post_writes must contain slot 0 write, got: {:?}",
+        cs.post_writes
+    );
+    assert!(
+        !cs.post_writes.iter().any(|w| w.slot_root == Some(slot_1)),
+        "post_writes must NOT contain pre-call slot 1 write"
+    );
+
+    // Pre-guards must contain the SLOAD(0) check; post-guards must contain the callsuccess check!
+    assert!(
+        !cs.pre_guards.is_empty(),
+        "pre_guards should capture SLOAD(0) guard before CALL"
+    );
+    assert!(
+        !cs.post_guards.is_empty(),
+        "post_guards should capture callsuccess guard after CALL"
+    );
+    // Pre-guards and post-guards must be disjoint and cover all branch path_guards!
+    let pre_keys: BTreeSet<(u32, bool)> = cs
+        .pre_guards
+        .iter()
+        .map(|g| (g.guard_id, g.polarity))
+        .collect();
+    let post_keys: BTreeSet<(u32, bool)> = cs
+        .post_guards
+        .iter()
+        .map(|g| (g.guard_id, g.polarity))
+        .collect();
+    assert!(
+        pre_keys.is_disjoint(&post_keys),
+        "pre_guards and post_guards must be disjoint"
+    );
+    for g in &normal_br.path_guards {
+        assert!(
+            pre_keys.contains(&(g.guard_id, g.polarity))
+                || post_keys.contains(&(g.guard_id, g.polarity)),
+            "path_guard {g:?} must be covered by pre_guards U post_guards"
+        );
+    }
+}
+
+#[test]
+fn topology_discovers_proxy_beacon_diamond_storage_push20_logs_and_dedups_codehash() {
+    struct MockFetcher {
+        codes: BTreeMap<[u8; 20], Vec<u8>>,
+        storage: BTreeMap<([u8; 20], [u8; 32]), [u8; 32]>,
+        calls: BTreeMap<([u8; 20], Vec<u8>), Vec<u8>>,
+        logs: BTreeMap<[u8; 20], Vec<[u8; 20]>>,
+    }
+    impl StateFetcher for MockFetcher {
+        fn code_at(&self, address: [u8; 20]) -> Result<Vec<u8>, BridgeError> {
+            Ok(self.codes.get(&address).cloned().unwrap_or_default())
+        }
+        fn storage_at(&self, address: [u8; 20], slot: [u8; 32]) -> Result<[u8; 32], BridgeError> {
+            Ok(self.storage.get(&(address, slot)).copied().unwrap_or([0u8; 32]))
+        }
+        fn static_call(&self, to: [u8; 20], calldata: &[u8]) -> Result<Vec<u8>, BridgeError> {
+            Ok(self.calls.get(&(to, calldata.to_vec())).cloned().unwrap_or_default())
+        }
+        fn recent_log_addresses(&self, address: [u8; 20]) -> Result<Vec<[u8; 20]>, BridgeError> {
+            Ok(self.logs.get(&address).cloned().unwrap_or_default())
+        }
+    }
+
+    let seed_proxy = [0x10u8; 20];
+    let impl_addr = [0x20u8; 20];
+    let beacon_addr = [0x30u8; 20];
+    let beacon_impl = [0x31u8; 20];
+    let facet_addr = [0x40u8; 20];
+    let dep_storage = [0x50u8; 20];
+    let eoa_addr = [0x60u8; 20]; // no code -> must be skipped!
+    let log_peer = [0x70u8; 20]; // identical runtime code to dep_storage -> tests codehash dedup!
+    let push20_target = [0x80u8; 20]; // embedded inside impl_addr -> depth 2 discovery!
+
+    let simple_stop = vec![0x00]; // STOP
+    let mut impl_with_push20 = vec![0x73];
+    impl_with_push20.extend_from_slice(&push20_target);
+    impl_with_push20.extend_from_slice(&[0x50, 0x00]); // POP, STOP
+    let shared_peer_code = build_cei_reentrancy_bytecode();
+
+    let mut codes = BTreeMap::new();
+    codes.insert(seed_proxy, simple_stop.clone());
+    codes.insert(impl_addr, impl_with_push20);
+    codes.insert(beacon_impl, vec![0x60, 0x01, 0x50, 0x00]);
+    codes.insert(facet_addr, vec![0x60, 0x02, 0x50, 0x00]);
+    codes.insert(dep_storage, shared_peer_code.clone());
+    codes.insert(log_peer, shared_peer_code); // same codehash as dep_storage!
+    codes.insert(push20_target, vec![0x60, 0x03, 0x50, 0x00]);
+
+    let mut storage = BTreeMap::new();
+    storage.insert((seed_proxy, EIP1967_IMPL_SLOT), word_from_address(impl_addr).0);
+    storage.insert((seed_proxy, EIP1967_BEACON_SLOT), word_from_address(beacon_addr).0);
+    storage.insert((seed_proxy, Word::from_u64(0).0), word_from_address(dep_storage).0);
+    storage.insert((seed_proxy, Word::from_u64(1).0), word_from_address(eoa_addr).0);
+
+    // Beacon.implementation() -> beacon_impl; Diamond.facetAddresses() -> [facet_addr].
+    let mut calls = BTreeMap::new();
+    calls.insert(
+        (beacon_addr, SEL_IMPLEMENTATION.to_vec()),
+        word_from_address(beacon_impl).0.to_vec(),
+    );
+    let mut facet_abi = Vec::new();
+    facet_abi.extend_from_slice(&Word::from_u64(32).0); // offset = 32
+    facet_abi.extend_from_slice(&Word::from_u64(1).0); // len = 1
+    facet_abi.extend_from_slice(&word_from_address(facet_addr).0);
+    calls.insert((seed_proxy, SEL_FACET_ADDRESSES.to_vec()), facet_abi);
+
+    let mut logs = BTreeMap::new();
+    logs.insert(seed_proxy, vec![log_peer]);
+
+    let fetcher = MockFetcher {
+        codes,
+        storage,
+        calls,
+        logs,
+    };
+
+    let closed = discover_topology(
+        &[(seed_proxy, "proxy".to_string())],
+        &fetcher,
+        &TopologyConfig::default(),
+    )
+    .expect("discover_topology");
+
+    let found_addrs: BTreeSet<[u8; 20]> =
+        closed.bundle.contracts.iter().map(|c| c.address).collect();
+    for expected in [
+        seed_proxy,
+        impl_addr,
+        beacon_impl,
+        facet_addr,
+        dep_storage,
+        log_peer,
+        push20_target,
+    ] {
+        assert!(
+            found_addrs.contains(&expected),
+            "expected {expected:02x?} to be discovered, got: {found_addrs:02x?}"
+        );
+    }
+    assert!(
+        !found_addrs.contains(&eoa_addr),
+        "EOA with empty bytecode must not enter closed bundle"
+    );
+    assert!(
+        closed.unique_codehashes_compiled < closed.bundle.contracts.len(),
+        "duplicate runtime codehash ({} unique vs {} contracts) must compile once",
+        closed.unique_codehashes_compiled,
+        closed.bundle.contracts.len()
+    );
+    assert!(
+        closed.bundle.links.len() >= 3,
+        "expected proxy->impl, proxy->beacon_impl, proxy->facet links, got: {:?}",
+        closed.bundle.links
+    );
+    assert!(closed
+        .discovered
+        .iter()
+        .any(|d| matches!(d.source, DiscoverySource::Push20Literal { .. })));
+
+    // Verify EIP-1167 minimal proxy parser independently.
+    let mut eip1167 = vec![0x36, 0x3d, 0x3d, 0x37, 0x3d, 0x3d, 0x3d, 0x36, 0x3d, 0x73];
+    eip1167.extend_from_slice(&impl_addr);
+    eip1167.extend_from_slice(&[
+        0x5a, 0xf4, 0x3d, 0x82, 0x80, 0x3e, 0x90, 0x3d, 0x91, 0x60, 0x2b, 0x57, 0xfd, 0x5b, 0xf3,
+    ]);
+    assert_eq!(parse_eip1167_target(&eip1167), Some(impl_addr));
+}
+
+#[test]
+fn graph_export_emits_canonical_loom_graph_v1_schema() {
+    // Combine CEI reentrancy victim + a router calling it so ALL 6 node kinds & ALL 7 edge kinds appear!
+    let cei_code = build_cei_reentrancy_bytecode();
+    let mut router_code = vec![
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73,
+    ];
+    router_code.extend_from_slice(&[0xaa; 20]);
+    router_code.extend_from_slice(&[0x5a, 0xf1, 0x50, 0x00]);
+
+    let bundle = AnalysisBundle::load(
+        vec![
+            ContractInput::from_runtime_bytes(cei_code)
+                .with_address([0xaa; 20])
+                .with_role("victim"),
+            ContractInput::from_runtime_bytes(router_code)
+                .with_address([0xbb; 20])
+                .with_role("router"),
+        ],
+        vec![],
+    )
+    .expect("load cei+router bundle");
+
+    let opts = GraphExportOptions {
+        fork_block: Some(17_366_979),
+        ..Default::default()
+    };
+    let g1 = export_bundle_graph(&bundle, opts);
+    let g2 = export_bundle_graph(&bundle, opts);
+
+    // Determinism / permutation-canonical check.
+    let j1 = serde_json::to_string(&g1).expect("serialize g1");
+    let j2 = serde_json::to_string(&g2).expect("serialize g2");
+    assert_eq!(j1, j2, "export_bundle_graph must be byte-for-byte deterministic");
+
+    // Verify exact §7.1 JSON contract fields.
+    let val: serde_json::Value = serde_json::from_str(&j1).expect("parse json");
+    assert_eq!(val["schema"], GRAPH_EXPORT_SCHEMA);
+    assert_eq!(val["fork_block"], 17_366_979);
+    assert_eq!(g1.contracts.len(), 2);
+    assert!(!g1.contracts[0].entries.is_empty());
+    assert!(g1.contracts[0].entries[0].compact_lep_ir.contains("fn fallback"));
+
+    // Verify all 6 node kinds & fixed feature dim with no NaNs.
+    let node_kinds: BTreeSet<ExportNodeKind> = g1.nodes.iter().map(|n| n.kind).collect();
+    for k in [
+        ExportNodeKind::Contract,
+        ExportNodeKind::Entry,
+        ExportNodeKind::Branch,
+        ExportNodeKind::SlotRoot,
+        ExportNodeKind::Guard,
+        ExportNodeKind::CallSite,
+    ] {
+        assert!(
+            node_kinds.contains(&k),
+            "expected node kind {k:?} in exported graph, got: {node_kinds:?}"
+        );
+    }
+    for n in &g1.nodes {
+        assert_eq!(n.features.len(), NODE_FEATURE_DIM);
+        assert!(n.features.iter().all(|f| f.is_finite()));
+        if n.kind == ExportNodeKind::Guard {
+            let gid = n.guard_id.as_deref().expect("Guard node must carry guard_id");
+            let expected_prefix = format!("c{}_", n.contract);
+            assert!(
+                gid.starts_with(&expected_prefix) && gid.contains("_pc"),
+                "unexpected guard_id format: {gid}"
+            );
+        }
+    }
+
+    // Verify all 7 edge kinds (including CallbackSplitPre, CallbackSplitPost, InterContractCall)!
+    let edge_kinds: BTreeSet<ExportEdgeKind> = g1.edges.iter().map(|e| e.kind).collect();
+    for k in [
+        ExportEdgeKind::Contains,
+        ExportEdgeKind::RawRead,
+        ExportEdgeKind::RawWrite,
+        ExportEdgeKind::GuardOf,
+        ExportEdgeKind::CallbackSplitPre,
+        ExportEdgeKind::CallbackSplitPost,
+        ExportEdgeKind::InterContractCall,
+    ] {
+        assert!(
+            edge_kinds.contains(&k),
+            "expected edge kind {k:?} in exported graph, got: {edge_kinds:?}"
+        );
+    }
 }
