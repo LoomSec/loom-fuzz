@@ -23,6 +23,8 @@ if _PY_ROOT not in sys.path:
 from loom_synth.grammar import parse_skeleton, validate_against_graph
 from loom_synth.harvest_archive import (
     CHECKPOINT_SCHEMA,
+    DEFAULT_ATTACKER_ADDR,
+    DEFAULT_CALLBACK_ADDR,
     ECRECOVER_PRECOMPILE,
     LEP_VERSION,
     MAX_APPROVE_UINT,
@@ -38,10 +40,13 @@ from loom_synth.harvest_archive import (
     WETH_MAINNET,
     CallFrame,
     RpcClient,
+    StructuralComplexity,
     TxTrace,
     abstract_call_tree_to_lambda_evm,
     analyze_tx_value_extraction,
+    build_concrete_steps_from_trace,
     collect_step_selectors,
+    compute_call_graph_complexity,
     compute_topology_key,
     decompose_independent_cycles,
     detect_attacker_coalition,
@@ -54,6 +59,7 @@ from loom_synth.harvest_archive import (
     parse_geth_call_tracer_block,
     parse_parity_trace_block,
     probe_archive_node,
+    rank_and_filter_p1_candidates,
     trace_uses_ecrecover,
 )
 from loom_synth.sample_mainnet_rl import QuarantineIndex
@@ -123,8 +129,10 @@ def _write_mock_loom_fuzz_bin(
     clean_graph: dict[str, Any],
     poison_addr: str | None = None,
     poison_graph: dict[str, Any] | None = None,
+    concrete_reject_substrings: Sequence[str] = (),
 ) -> Path:
-    """Writes an executable mock `loom-fuzz` binary writing `<keccak256>.lep` shards from manifests."""
+    """Writes an executable mock `loom-fuzz` binary supporting `concrete-check`, `export-graph`, and `eval-cegis`."""
+    reject_list = list(concrete_reject_substrings)
     mock_bin.write_text(
         f"""#!{sys.executable}
 import json, pathlib, sys
@@ -134,20 +142,40 @@ from loom_synth.harvest_archive import keccak256
 sub = sys.argv[1]
 assert "--manifest" in sys.argv, f"missing --manifest: {{sys.argv}}"
 assert "--auto-topology" not in sys.argv, f"unexpected --auto-topology: {{sys.argv}}"
-assert "--lep-cache-dir" in sys.argv, f"missing --lep-cache-dir: {{sys.argv}}"
 
 mf_path = pathlib.Path(sys.argv[sys.argv.index("--manifest") + 1])
 mf = json.loads(mf_path.read_text(encoding="utf-8"))
-lcache = pathlib.Path(sys.argv[sys.argv.index("--lep-cache-dir") + 1])
-lcache.mkdir(parents=True, exist_ok=True)
-
 fblk = int(sys.argv[sys.argv.index("--fork-block") + 1]) if "--fork-block" in sys.argv else 0
+
 if "--fork-cache-dir" in sys.argv and fblk > 0:
     fcache = pathlib.Path(sys.argv[sys.argv.index("--fork-cache-dir") + 1])
     fcache.mkdir(parents=True, exist_ok=True)
     fc_file = fcache / f"block_{{fblk}}.json"
     if not fc_file.is_file():
         fc_file.write_text(json.dumps({{"pinned_block": fblk, "accounts": [], "storage": []}}), encoding="utf-8")
+
+if sub == "concrete-check":
+    assert "--lep-cache-dir" not in sys.argv, f"concrete-check must never touch .lep cache: {{sys.argv}}"
+    reqs = [json.loads(line) for line in sys.stdin if line.strip()]
+    reject_subs = {reject_list!r}
+    with open({str(invocations_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"sub": sub, "fblk": fblk, "ids": [r["id"] for r in reqs], "steps": [r["steps"] for r in reqs]}}) + "\\n")
+    for req in reqs:
+        rid = str(req["id"])
+        is_rej = any(s in rid for s in reject_subs)
+        out = {{
+            "id": rid,
+            "profitable": not is_rej,
+            "econ_delta_wei": "0" if is_rej else "2000000000000000000",
+            "revm_ms": 12.5,
+            "reverted": is_rej,
+        }}
+        print(json.dumps(out))
+    sys.exit(0)
+
+assert "--lep-cache-dir" in sys.argv, f"missing --lep-cache-dir: {{sys.argv}}"
+lcache = pathlib.Path(sys.argv[sys.argv.index("--lep-cache-dir") + 1])
+lcache.mkdir(parents=True, exist_ok=True)
 
 for c in mf["contracts"]:
     shard_ref = c["shard"]
@@ -719,6 +747,11 @@ def test_v04_pillar1_compact_schema_topology_cap_resume_and_o1_lep_cache(tmp_pat
         assert rec["fork_block"] == rec["block_number"] - 1
         assert rec["era_tag"] in ("19M", "21M")
         assert rec["topology_key"].startswith("0x") and len(rec["topology_key"]) == 66
+        sc = rec["structural_complexity"]
+        assert sc["has_splice"] is True
+        assert sc["num_contracts"] == 3
+        assert sc["num_calls"] >= 4
+        assert sc["call_depth"] >= 2
         assert rec["coalition"] == sorted([eoa, atk])
         assert rec["net_profit_wei"] == "2000000000000000000"
         assert (out_dir / rec["manifest_relpath"]).is_file()
@@ -735,10 +768,13 @@ def test_v04_pillar1_compact_schema_topology_cap_resume_and_o1_lep_cache(tmp_pat
     assert ckpt["schema"] == CHECKPOINT_SCHEMA
     assert sorted(ckpt["topology_counts"].values()) == [1, 2]
 
-    # Verify `eval-cegis` ran ONLY for the 3 non-skipped candidates (topology-capped clones never invoked Z3!),
-    # and each `eval-cegis` call had `batch_len == 1` (`ids == ["gt"]`, zero v0.3 `cegis_repair` waste).
+    # Verify `concrete-check`, `export-graph`, and `eval-cegis` NEVER ran for topology-capped clones!
+    # (`pre_topo_key` skipped blocks 19_000_003 and 21_000_001 clone BEFORE `concrete-check`!)
     invs = [json.loads(l) for l in invocations_log.read_text(encoding="utf-8").splitlines()]
+    cc_invs = [i for i in invs if i["sub"] == "concrete-check"]
     eval_invs = [i for i in invs if i["sub"] == "eval-cegis"]
+    # 4 concrete-checks: 1 poison_entry (rejected post-export) + 3 verified clean (2 topology-capped clones skipped pre-revm!)
+    assert len(cc_invs) == 4
     assert len(eval_invs) == 3
     assert all(i["batch_len"] == 1 and i["ids"] == ["gt"] for i in eval_invs)
 
@@ -1357,6 +1393,437 @@ def test_proxy_abi_inheritance_and_trace_derived_approve_and_weth_closure() -> N
     assert sk_cap_dict["steps"][0]["value"]["kind"] == "hole"
     assert sk_cap_dict["steps"][1]["contract"] == 2 and len(sk_cap_dict["steps"][1]["args"]) == 2
     assert "callback" not in sk_cap_src
+
+
+# =========================================================================
+# 9. Systemic Speedup & Complex Capture: `block.coinbase` PBS Bribe Accounting,
+#    Zero-`.lep` `concrete-check` Fast-Reject, and Pure Call-Graph Complexity
+# =========================================================================
+
+
+def test_coinbase_bribe_accounting_captures_pbs_arbitrage_without_false_positives() -> None:
+    eoa = "0x1111111111111111111111111111111111111111"
+    bot = "0x2222222222222222222222222222222222222222"
+    pool1 = "0x3333333333333333333333333333333333333333"
+    pool2 = "0x4444444444444444444444444444444444444444"
+    pool3 = "0x5555555555555555555555555555555555555555"
+    builder_coinbase = "0x95222290dd7278aa3ddd389cc1e1d165cc4bafe5"
+
+    # Complex 3-contract arb earning 1.0 ETH and paying 99.8% (0.998 ETH) to `block.coinbase`!
+    pbs_arb_tx = TxTrace(
+        tx_hash="0x" + "91" * 32,
+        block_number=21_500_000,
+        tx_sender=eoa,
+        root=CallFrame(
+            "CALL", eoa, bot, "0xdeadbeef", "0xdeadbeef", 0, False,
+            children=[
+                CallFrame("CALL", bot, pool1, "0x022c0d9f", "0x022c0d9f", 0, False),
+                CallFrame("CALL", bot, pool2, "0x128acb08", "0x128acb08", 0, False),
+                CallFrame(
+                    "CALL", bot, pool3, "0x2e1a7d4d", "0x2e1a7d4d", 0, False,
+                    children=[
+                        CallFrame("CALL", pool3, bot, None, "0x", 10**18, False),
+                    ],
+                ),
+                # 99.8% PBS builder bribe paid directly to `block.coinbase`!
+                CallFrame("CALL", bot, builder_coinbase, None, "0x", 998 * 10**15, False),
+            ],
+        ),
+    )
+    receipt = {
+        "gasUsed": hex(200_000),
+        "effectiveGasPrice": hex(20 * 10**9),  # 0.004 ETH gas
+        "logs": [],
+    }
+
+    # Without `block_coinbase`, the 0.998 ETH bribe is subtracted -> net = 0.002 - 0.004 = -0.002 ETH -> REJECTED!
+    res_no_cb = analyze_tx_value_extraction(pbs_arb_tx, receipt=receipt, block_coinbase=None)
+    assert res_no_cb.is_multi_contract_value_extracting is False
+    assert res_no_cb.eth_delta_wei < 0
+
+    # With EVM-universal `block_coinbase`, the bribe is accounted as retained profit -> ACCEPTED!
+    res_with_cb = analyze_tx_value_extraction(pbs_arb_tx, receipt=receipt, block_coinbase=builder_coinbase)
+    assert res_with_cb.is_multi_contract_value_extracting is True
+    assert res_with_cb.coinbase_bribe_wei == 998 * 10**15
+    assert res_with_cb.eth_delta_wei == 10**18 - (200_000 * 20 * 10**9)
+
+    # Zero-false-positive invariant: a non-profitable tx that simply tips `block.coinbase` 0.5 ETH
+    # WITHOUT extracting value from protocols MUST still be rejected!
+    tip_only_tx = TxTrace(
+        tx_hash="0x" + "92" * 32,
+        block_number=21_500_000,
+        tx_sender=eoa,
+        root=CallFrame(
+            "CALL", eoa, bot, "0xdeadbeef", "0xdeadbeef", 5 * 10**17, False,
+            children=[
+                CallFrame("CALL", bot, pool1, "0x022c0d9f", "0x022c0d9f", 0, False),
+                CallFrame("CALL", bot, pool2, "0x128acb08", "0x128acb08", 0, False),
+                CallFrame("CALL", bot, builder_coinbase, None, "0x", 5 * 10**17, False),
+            ],
+        ),
+    )
+    res_tip_only = analyze_tx_value_extraction(tip_only_tx, receipt=receipt, block_coinbase=builder_coinbase)
+    assert res_tip_only.is_multi_contract_value_extracting is False
+    assert res_tip_only.coinbase_bribe_wei == 5 * 10**17
+    assert res_tip_only.eth_delta_wei < 0
+
+
+def test_concrete_check_fast_reject_skips_export_graph_and_eval_cegis(tmp_path: Path) -> None:
+    sample = generate_random_multicontract_system(
+        seed=7171, min_contracts=3, max_contracts=3, mechanism_hint="dag_callback_splice"
+    )
+    clean_graph = sample.graph.model_dump(by_alias=True, mode="json")
+
+    c0_addr = sample.graph.contracts[0].address.lower()
+    c1_addr = sample.graph.contracts[1].address.lower()
+    c2_addr = sample.graph.contracts[2].address.lower()
+    s_c0_arm = sample.graph.contracts[0].entries[0].selector
+    s_c0_sink = sample.graph.contracts[0].entries[1].selector
+    s_c1_step = sample.graph.contracts[1].entries[0].selector
+    s_c1_hook = sample.graph.contracts[1].entries[2].selector
+
+    eoa = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    atk = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    builder_coinbase = "0x95222290dd7278aa3ddd389cc1e1d165cc4bafe5"
+
+    tx_reject_hash = "0x" + "11" * 32  # concrete-check returns profitable=False!
+    tx_pass_hash = "0x" + "22" * 32    # concrete-check returns profitable=True!
+
+    invocations_log = tmp_path / "cc_invocations.jsonl"
+    mock_bin = _write_mock_loom_fuzz_bin(
+        tmp_path / "mock_loom_fuzz_cc.py",
+        invocations_log,
+        clean_graph,
+        concrete_reject_substrings=[tx_reject_hash[2:14]],
+    )
+
+    code_by_addr = {
+        c0_addr: "0x6080604052600100",
+        c1_addr: "0x6080604052600200",
+        c2_addr: "0x6080604052600300",
+    }
+
+    def make_pbs_splice_tx(tx_hash: str) -> dict[str, Any]:
+        return {
+            "txHash": tx_hash,
+            "result": {
+                "type": "CALL",
+                "from": eoa,
+                "to": atk,
+                "input": "0x11223344",
+                "value": "0x0",
+                "calls": [
+                    {
+                        "type": "CALL",
+                        "from": atk,
+                        "to": c1_addr,
+                        "input": s_c1_step + _pad_word_addr(atk) + _pad_word_u256(10),
+                        "value": "0x0",
+                        "calls": [
+                            {"type": "DELEGATECALL", "from": c1_addr, "to": c2_addr, "input": "0xaabbccdd", "value": "0x0"}
+                        ],
+                    },
+                    {"type": "CALL", "from": atk, "to": c0_addr, "input": s_c0_arm + _pad_word_addr(atk), "value": "0x0"},
+                    {
+                        "type": "CALL",
+                        "from": atk,
+                        "to": c1_addr,
+                        "input": s_c1_hook + _pad_word_u256(5),
+                        "value": "0x0",
+                        "calls": [
+                            {
+                                "type": "CALL",
+                                "from": c1_addr,
+                                "to": atk,
+                                "input": "0x",
+                                "value": hex(2 * 10**18),
+                                "calls": [
+                                    {"type": "CALL", "from": atk, "to": c0_addr, "input": s_c0_sink + _pad_word_u256(1) + _pad_word_addr(atk) + _pad_word_u256(0x60), "value": "0x0"}
+                                ],
+                            }
+                        ],
+                    },
+                    # 95% profit bribed to block.coinbase!
+                    {"type": "CALL", "from": atk, "to": builder_coinbase, "input": "0x", "value": hex(19 * 10**17)},
+                ],
+            },
+        }
+
+    blocks_data = {
+        22_000_001: [make_pbs_splice_tx(tx_reject_hash), make_pbs_splice_tx(tx_pass_hash)],
+    }
+
+    def rpc_fn(method: str, params: list[Any], _headers: dict[str, str]) -> Any:
+        if method == "eth_getBlockByNumber":
+            return {"number": params[0], "miner": builder_coinbase, "transactions": []}
+        if method == "debug_traceBlockByNumber":
+            return blocks_data.get(int(params[0], 16), [])
+        if method == "eth_getTransactionReceipt":
+            return {"gasUsed": "0x5208", "effectiveGasPrice": "0x3b9aca00", "logs": []}
+        if method == "eth_getCode":
+            return code_by_addr.get(params[0].lower(), "0x608060405200")
+        raise ValueError(f"unexpected {method}")
+
+    out_dir = tmp_path / "cc_out"
+    with _MockRpcServer(rpc_fn) as srv:
+        stats = harvest_archive_range(
+            RpcClient(srv.url),
+            start_block=22_000_001,
+            end_block=22_000_001,
+            out_dir=out_dir,
+            pillar="1",
+            loom_fuzz_bin=mock_bin,
+            tracer="geth",
+            max_samples=10,
+            workers=1,
+        )
+
+    assert stats.concrete_rejected == 1
+    assert stats.verified_samples == 1
+    assert stats.eval_rejected == 0
+
+    ckpt = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+    assert ckpt["concrete_rejected"] == 1
+
+    invs = [json.loads(l) for l in invocations_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+    cc_invs = [i for i in invs if i["sub"] == "concrete-check"]
+    eg_invs = [i for i in invs if i["sub"] == "export-graph"]
+    ev_invs = [i for i in invs if i["sub"] == "eval-cegis"]
+
+    # Both candidates ran zero-.lep `concrete-check`, ONLY the passing one invoked `export-graph` + `eval-cegis`!
+    assert len(cc_invs) == 2
+    assert len(eg_invs) == 1
+    assert len(ev_invs) == 1
+
+    # Verify concrete steps rewrote coalition address `atk` -> `DEFAULT_CALLBACK_ADDR` and built recursive `splice`!
+    first_steps = cc_invs[0]["steps"][0]
+    assert any(st["kind"] == "splice" and st["body"] for st in first_steps)
+    assert DEFAULT_CALLBACK_ADDR.removeprefix("0x") in first_steps[0]["calldata_hex"]
+    assert atk.removeprefix("0x") not in first_steps[0]["calldata_hex"]
+
+    # Rejected candidate's manifest was unlinked; only passing manifest remains!
+    manifests = list((out_dir / "manifests").glob("*.json"))
+    assert len(manifests) == 1
+    assert tx_pass_hash[2:14] in manifests[0].name
+
+    p1_rows = [json.loads(l) for l in (out_dir / "pillar1_trajectories.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(p1_rows) == 1
+    assert p1_rows[0]["structural_complexity"]["has_splice"] is True
+    assert p1_rows[0]["structural_complexity"]["num_contracts"] == 3
+
+
+def test_structural_complexity_ranking_and_complex_mode_filter(tmp_path: Path) -> None:
+    eoa = "0x1111111111111111111111111111111111111111"
+    bot = "0x2222222222222222222222222222222222222222"
+    c0 = "0x3333333333333333333333333333333333333333"
+    c1 = "0x4444444444444444444444444444444444444444"
+    c2 = "0x5555555555555555555555555555555555555555"
+
+    rcpt_huge = {"gasUsed": "0x5208", "effectiveGasPrice": "0x3b9aca00", "logs": []}
+
+    # 1. Trivial 1-call 2-contract swap (`eoa -> c0 -> c1 -> eoa`) with HUGE 100 ETH profit -> NOT complex!
+    tx_trivial = TxTrace(
+        tx_hash="0x" + "01" * 32,
+        block_number=22_000_010,
+        tx_sender=eoa,
+        root=CallFrame(
+            "CALL", eoa, c0, "0x38ed1739", "0x38ed1739", 0, False,
+            children=[
+                CallFrame(
+                    "CALL", c0, c1, "0x022c0d9f", "0x022c0d9f", 0, False,
+                    children=[
+                        CallFrame("CALL", c1, eoa, None, "0x", 100 * 10**18, False),
+                    ],
+                ),
+            ],
+        ),
+    )
+    val_trivial = analyze_tx_value_extraction(tx_trivial, receipt=rcpt_huge, min_contracts=2)
+    assert val_trivial.is_multi_contract_value_extracting is True
+    comp_trivial = compute_call_graph_complexity(tx_trivial, val_trivial.coalition)
+    assert comp_trivial.has_splice is False
+    assert comp_trivial.num_contracts == 2
+    assert comp_trivial.num_calls == 1
+    assert comp_trivial.is_complex is False
+
+    # 2. 2-contract 3-effectful-call sequence (`bot -> c0, c1, c0`) -> COMPLEX (`num_calls >= 3`)!
+    tx_3call = TxTrace(
+        tx_hash="0x" + "02" * 32,
+        block_number=22_000_010,
+        tx_sender=eoa,
+        root=CallFrame(
+            "CALL", eoa, bot, "0xdeadbeef", "0xdeadbeef", 0, False,
+            children=[
+                CallFrame("CALL", bot, c0, "0xaaaaaaaa", "0xaaaaaaaa", 0, False),
+                CallFrame("CALL", bot, c1, "0xbbbbbbbb", "0xbbbbbbbb", 0, False),
+                CallFrame("CALL", bot, c0, "0xcccccccc", "0xcccccccc", 0, False, children=[
+                    CallFrame("CALL", c0, bot, None, "0x", 2 * 10**18, False),
+                ]),
+            ],
+        ),
+    )
+    val_3call = analyze_tx_value_extraction(tx_3call, receipt=rcpt_huge, min_contracts=2)
+    comp_3call = compute_call_graph_complexity(tx_3call, val_3call.coalition)
+    assert comp_3call.has_splice is False
+    assert comp_3call.num_contracts == 2
+    assert comp_3call.num_calls == 3
+    assert comp_3call.is_complex is True
+
+    # 3. 3-contract cycle (`bot -> c0, c1, c2`) -> COMPLEX (`num_contracts >= 3`)!
+    tx_3contract = TxTrace(
+        tx_hash="0x" + "03" * 32,
+        block_number=22_000_010,
+        tx_sender=eoa,
+        root=CallFrame(
+            "CALL", eoa, bot, "0xdeadbeef", "0xdeadbeef", 0, False,
+            children=[
+                CallFrame("CALL", bot, c0, "0x11111111", "0x11111111", 0, False),
+                CallFrame("CALL", bot, c1, "0x22222222", "0x22222222", 0, False),
+                CallFrame("CALL", bot, c2, "0x33333333", "0x33333333", 0, False, children=[
+                    CallFrame("CALL", c2, bot, None, "0x", 1 * 10**18, False),
+                ]),
+            ],
+        ),
+    )
+    val_3contract = analyze_tx_value_extraction(tx_3contract, receipt=rcpt_huge, min_contracts=2)
+    comp_3contract = compute_call_graph_complexity(tx_3contract, val_3contract.coalition)
+    assert comp_3contract.has_splice is False
+    assert comp_3contract.num_contracts == 3
+    assert comp_3contract.is_complex is True
+
+    # 4. 2-contract callback splice (`bot -> c0 -> bot -> c1`) -> COMPLEX (`has_splice == True`) & ranks #1!
+    tx_splice = TxTrace(
+        tx_hash="0x" + "04" * 32,
+        block_number=22_000_010,
+        tx_sender=eoa,
+        root=CallFrame(
+            "CALL", eoa, bot, "0xdeadbeef", "0xdeadbeef", 0, False,
+            children=[
+                CallFrame(
+                    "CALL", bot, c0, "0x128acb08", "0x128acb08", 0, False,
+                    children=[
+                        CallFrame(
+                            "CALL", c0, bot, "0xfa461e33", "0xfa461e33", 5 * 10**17, False,
+                            children=[
+                                CallFrame("CALL", bot, c1, "0xa515366a", "0xa515366a", 0, False),
+                            ],
+                        )
+                    ],
+                )
+            ],
+        ),
+    )
+    val_splice = analyze_tx_value_extraction(tx_splice, receipt=rcpt_huge, min_contracts=2)
+    comp_splice = compute_call_graph_complexity(tx_splice, val_splice.coalition)
+    assert comp_splice.has_splice is True
+    assert comp_splice.is_complex is True
+
+    cands = [
+        (tx_trivial, val_trivial),
+        (tx_3call, val_3call),
+        (tx_3contract, val_3contract),
+        (tx_splice, val_splice),
+    ]
+
+    # In `complex` mode: trivial 1-call 2-contract swap is FILTERED OUT despite 100 ETH profit;
+    # splice ranks #1, 3-contract cycle #2, 3-call 2-contract #3!
+    ranked_complex = rank_and_filter_p1_candidates(cands, min_complexity="complex")
+    assert [tx.tx_hash for tx, _ in ranked_complex] == [
+        tx_splice.tx_hash,
+        tx_3contract.tx_hash,
+        tx_3call.tx_hash,
+    ]
+    # Slicing `top_k=1` picks callback splice!
+    top1 = rank_and_filter_p1_candidates(cands, min_complexity="complex", top_k=1)
+    assert [tx.tx_hash for tx, _ in top1] == [tx_splice.tx_hash]
+
+    # In `any` mode: all 4 kept, with trivial swap ranked LAST!
+    ranked_any = rank_and_filter_p1_candidates(cands, min_complexity="any")
+    assert [tx.tx_hash for tx, _ in ranked_any] == [
+        tx_splice.tx_hash,
+        tx_3contract.tx_hash,
+        tx_3call.tx_hash,
+        tx_trivial.tx_hash,
+    ]
+
+    # End-to-end check: `harvest_archive_range(..., min_p1_complexity="complex")` filters trivial swap
+    # BEFORE even calling `eth_getTransactionReceipt` or `concrete-check`!
+    sample = generate_random_multicontract_system(seed=8080, min_contracts=2, max_contracts=2)
+    clean_graph = sample.graph.model_dump(by_alias=True, mode="json")
+    inv_log = tmp_path / "comp_inv.jsonl"
+    mock_bin = _write_mock_loom_fuzz_bin(tmp_path / "mock_comp.py", inv_log, clean_graph)
+
+    trivial_raw = [
+        {
+            "txHash": tx_trivial.tx_hash,
+            "result": {
+                "type": "CALL",
+                "from": eoa,
+                "to": c0,
+                "input": "0x38ed1739",
+                "value": "0x0",
+                "calls": [
+                    {
+                        "type": "CALL",
+                        "from": c0,
+                        "to": c1,
+                        "input": "0x022c0d9f",
+                        "value": "0x0",
+                        "calls": [
+                            {"type": "CALL", "from": c1, "to": eoa, "input": "0x", "value": hex(100 * 10**18)},
+                        ],
+                    },
+                ],
+            },
+        }
+    ]
+    receipt_calls: list[str] = []
+
+    def rpc_trivial(method: str, params: list[Any], _headers: dict[str, str]) -> Any:
+        if method == "eth_getBlockByNumber":
+            return {"number": params[0], "miner": "0x" + "0" * 40, "transactions": []}
+        if method == "debug_traceBlockByNumber":
+            return trivial_raw
+        if method == "eth_getTransactionReceipt":
+            receipt_calls.append(params[0])
+            return rcpt_huge
+        if method == "eth_getCode":
+            return "0x608060405200"
+        raise ValueError(f"unexpected {method}")
+
+    with _MockRpcServer(rpc_trivial) as srv:
+        stats_complex = harvest_archive_range(
+            RpcClient(srv.url),
+            start_block=22_000_010,
+            end_block=22_000_010,
+            out_dir=tmp_path / "out_complex",
+            pillar="1",
+            loom_fuzz_bin=mock_bin,
+            tracer="geth",
+            min_p1_complexity="complex",
+            workers=1,
+        )
+    assert stats_complex.candidate_txs == 0
+    assert stats_complex.verified_samples == 0
+    assert receipt_calls == []
+    assert not inv_log.exists()
+
+    # Contrasted with `min_p1_complexity="any"`, which admits the trivial swap into candidate evaluation!
+    with _MockRpcServer(rpc_trivial) as srv:
+        stats_any = harvest_archive_range(
+            RpcClient(srv.url),
+            start_block=22_000_010,
+            end_block=22_000_010,
+            out_dir=tmp_path / "out_any",
+            pillar="1",
+            loom_fuzz_bin=mock_bin,
+            tracer="geth",
+            min_p1_complexity="any",
+            workers=1,
+        )
+    assert stats_any.candidate_txs == 1
+    assert receipt_calls == [tx_trivial.tx_hash]
+    assert inv_log.exists()
 
 
 class HarvestArchiveUnitSuite(unittest.TestCase):

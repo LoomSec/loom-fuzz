@@ -14,7 +14,7 @@ For the formal mathematical specification and single-binary Rust architecture, s
 
 | Machine | Hardware & Network Role | Jump To | Primary Inputs | Required Outputs & Pass/Fail Gate |
 |---|---|---|---|---|
-| **Machine A** | **Internal Archive Node Server** *(Linux x86_64, EPYC 7713, internal `ARCHIVE_RPC_URL`, 0 GPU required)* | [§3. Machine A Pre-Harvest Gate & Execution Runbook](#3-machine-a-archive-node-server--pre-harvest-gate--execution-runbook) | Sibling `loom-evm v0.21.0` (`5fa1e964`+) + `loom-fuzz`, `z3`, local archive RPC, `defihacklabs_quarantine*.json`, reusable `phase0_1k` caches | `dataset_bundle_v04.tar.gz` containing compact `~1.5 KB/row` `pillar1_trajectories.jsonl` (15k–25k deduplicated bundles), `pillar2_clusters.jsonl` (2k–5k unlabeled protocol clusters), `phase0_1k_v04.jsonl`, `manifests/`, `code_cache/`, `v0.21.0` `lep_cache/`, `fork_cache/`, and `bin/loom-fuzz`. Gate: `loom-evm >= v0.21.0`, `0` quarantine address/codehash leaks, `100%` air-gapped offline replay. |
+| **Machine A** | **Internal Archive Node Server** *(Linux x86_64, EPYC 7713, internal `ARCHIVE_RPC_URL`, 0 GPU required)* | [§3. Machine A Pre-Harvest Gate & Execution Runbook](#3-machine-a-archive-node-server--pre-harvest-gate--execution-runbook) | Sibling `loom-evm v0.21.0` (`5fa1e964`+) + `loom-fuzz`, `z3`, local archive RPC, `defihacklabs_quarantine*.json`, reusable `phase0_1k` caches | `dataset_bundle_v04.tar.gz` containing compact `< 4 KB/row` `pillar1_trajectories.jsonl` (**`4,000` complex topology-deduplicated trajectories** across 5 eras), `pillar2_clusters.jsonl` (**`4,000` unlabeled $\ge 3$-contract high-TVL protocol clusters** across 5 eras), `manifests/`, `code_cache/`, `v0.21.0` `lep_cache/`, `fork_cache/`, and `bin/loom-fuzz`. Gate: `loom-evm >= v0.21.0`, `0` quarantine address/codehash leaks, `100%` air-gapped offline replay. |
 | **Machine C** | **Internal Single RTX 4090 (24 GB) Server** *(All training, closed-loop self-play, and blind exploit evaluation — 0 Colab CU)* | [§4. Machine C Single RTX 4090 Training & Evaluation Runbook](#4-machine-c-single-rtx-4090-24-gb-server--training--evaluation-runbook) | `dataset_bundle_v04.tar.gz` unpacked onto local NVMe SSD, `z3`, Foundry (`forge`) for final PoC reproduction | Stage C.0 Day-0 parameter-free baseline (`\ell_{\theta_0} \equiv 0`), Stage C.1 Pillar-1 warm-started `~1.5M` `.lep` Hypergraph MPNN checkpoint, Stage C.2 online Gumbel-PUCT + Depth-`>= 2` Causal-Cone HER checkpoint, and Stage C.3 blind quarantined evaluation + Foundry PoC report (`0%` `sat_spurious`). |
 
 > **Air-Gap Rule**: Machine C never requires live archive RPC access during training or self-play. Every Pillar-1 trajectory and Pillar-2 protocol cluster executes 100% offline in-process against pinned `fork_cache/block_<B-1>.json` state snapshots and precompiled `loom-evm v0.21.0` `lep_cache/<codehash>.lep` shards transferred via `dataset_bundle_v04.tar.gz`.
@@ -41,7 +41,7 @@ In the superseded `v0.3` design, training required a third cloud hop (**Machine 
 | **Machine B (2,583-CU Colab A100 4-Phase 7B Qwen + LoRA + Soft-Token SFT/GRPO)** | Lexical priors fail on unverified bytecode; 12h Colab disconnects; 350–900 ms/step HTTP `/propose` bottleneck | **Machine C single local RTX 4090 (24 GB, 0 Colab CU)** training the in-process `~1.5M` `.lep` Quotiented Hypergraph MPNN |
 | **Open-Loop Stateless GRPO/MRPO & Magic Reward Weights** | Discards intermediate states (`TSTORE`, flash-loan frames); scalar shaping constants invite reward farming | **Closed-loop Gumbel-PUCT (`N=16–32`) + Depth-`>= 2` Causal-Cone HER** trained purely with `BCE + KL` (`z in {0, 1}`, zero magic weights) |
 | **`synth_data.py` Toy Synthetic Scaffolding** | Synthetic grammar templates distort real mainnet proxy/storage/callback distributions | **100% real Ethereum mainnet bytecode & `B - 1` states** across Pillar 1 (verified trajectories) + Pillar 2 (unlabeled high-TVL protocol clusters) |
-| **`1.1 MB/row` Inline `ExportedGraph` Text-IR JSONL Bloat** | Embeds redundant 200+ KB JSON graph dumps in every JSONL line (`977 MB` for 893 bundles; `22+ GB` at 20k scale) | **Compact `~1.5 KB/row` representation-independent JSONL** referencing shared `manifests/`, `code_cache/`, `lep_cache/` (`v0.21.0`), and `fork_cache/` (`~30 MB` for 20k tasks) |
+| **`1.1 MB/row` Inline `ExportedGraph` Text-IR JSONL Bloat** | Embeds redundant 200+ KB JSON graph dumps in every JSONL line (`977 MB` for 893 bundles; `4.4+ GB` at 4k scale) | **Compact `< 4 KB/row` representation-independent JSONL** referencing shared `manifests/`, `code_cache/`, `lep_cache/` (`v0.21.0`), and `fork_cache/` (`~14 MB` for 4k Pillar-1 + `~9 MB` for 4k Pillar-2) |
 
 ---
 
@@ -81,23 +81,26 @@ The physical blockchain artifacts inside `/home/stl/loom/harvest/` are **100% re
 
 | Dataset Tier | Target Scale & Block Eras | Harvest-Time Solver Cost | Primary Role in `loom-fuzz v0.4` |
 |---|---|---|---|
-| **Pillar 1 — Verified Mainnet Multi-Contract Value-Extraction Trajectories** | **15,000 – 25,000** `(codehash_set, selector_multiset)`-deduplicated bundles balanced across `13M–22M` | Concrete `revm` conservation replay ($\Delta\mathcal{V}_{\text{net}} - C_{\text{gas}} > 0$) | **(a)** Fast behavior-cloning warm-start of $f_\theta$ over typed `.lep` arena morphisms (`Step`/`Splice`/`CommitTx`); **(b)** Verified solvable RL environments ($W_0$ guaranteed solvable) |
-| **Pillar 2 — Unlabeled Multi-Contract Protocol Cluster Gym** | **2,000 – 5,000** high-TVL protocol clusters (`>= 3` contracts via `topology.rs`) across `13M–22M` | **Zero Z3 / SMT solve at harvest time** (ultra-fast archive state + bytecode extraction) | Powers closed-loop **Gumbel-PUCT (`N=16–32`)** + **Depth-`>= 2` Cross-Morphism Causal-Cone HER** (`BCE + KL`, `z in {0, 1}`, zero magic weights) |
+| **Pillar 1 — Verified Mainnet Complex Value-Extraction Trajectories** | **`4,000`** complex `(codehash_set, selector_multiset)`-deduplicated bundles balanced across **5 eras** (`13M`, `16M`, `19M`, `21M`, `22M`; right-sized for the `~1.5M` MPNN) | Zero-`.lep` `loom-fuzz concrete-check` pre-screen (`~15 ms` raw `revm 42`, rejects `~95%` intra-block backruns) followed by `v0.21.0` `.lep` + `eval-cegis` ($\Delta\mathcal{V}_{\text{net}} - C_{\text{gas}} > 0$) | **(a)** Fast behavior-cloning warm-start of $f_\theta$ over typed `.lep` arena morphisms (`Step`/`Splice`/`CommitTx`); **(b)** Verified solvable complex RL environments ($W_0$ guaranteed solvable) |
+| **Pillar 2 — Unlabeled Multi-Contract Protocol Cluster Gym** | **`4,000`** high-TVL protocol clusters (`>= 3` contracts via `topology.rs`) balanced across **5 eras** (`800`/era across `13M`, `16M`, `19M`, `21M`, `22M`) | **Zero Z3 / SMT solve at harvest time** (ultra-fast archive state + bytecode extraction; decoupled Phase A sweep completes in ~45–60 min) | Powers closed-loop **Gumbel-PUCT (`N=16–32`)** + **Depth-`>= 2` Cross-Morphism Causal-Cone HER** (`BCE + KL`, `z in {0, 1}`, zero magic weights) |
 | **Held-Out Quarantined Benchmark (`DeFiHackLabs`)** | Blind mainnet exploit cohort (`defihacklabs_quarantine*.json`; **`0%` address & victim `codehash` overlap**) | Never touched during harvesting or training | Blind out-of-distribution exploit discovery & ablation: Day-0 parameter-free structural prior ($-d_{\mathcal{H}_{\text{lep}}}(a, g)$) vs. trained $f_\theta$ |
 
-### Pillar 1 — Verified Mainnet Multi-Contract Value-Extraction Trajectories (`15,000–25,000` Bundles)
+### Pillar 1 — Verified Mainnet Complex Value-Extraction Trajectories (`4,000` Bundles, Right-Sized for `~1.5M` MPNN)
 
-- **Source & Oracle Gate**: Historical Ethereum mainnet transactions snapped strictly to pre-state $W_0$ at `fork_block = B - 1`, involving `>= 2` interacting non-EOA contracts, replayed concretely in `revm 42` under the universal liquidation-anchored conservation oracle $\varphi_{\text{econ}}$:
+- **Why `4,000` Complex Trajectories (`800`/era × 5 Eras) Is Optimal for `~1.5M` MPNN**: Unlike a `7B` text LLM that needs tens of thousands of lexical examples, a `~1.5M`-parameter Quotiented `.lep` Hypergraph MPNN operates over typed `v0.21.0` symbolic morphisms where intra-contract semantics are already closed by `.lep`. At `~3–7` typed transitions per complex bundle, **`4,000` topology-deduplicated complex trajectories** yield `~16k–28k` high-signal multi-contract warm-start transitions (with `4,000` Pillar-2 clusters providing unlimited closed-loop online RL transitions in Stage C.2).
+- **Source, EVM-Universal `block.coinbase` Bribe Accounting & Oracle Gate**: Historical Ethereum mainnet transactions snapped strictly to pre-state $W_0$ at `fork_block = B - 1`, involving `>= 2` interacting non-EOA contracts, replayed concretely in `revm 42` under the universal liquidation-anchored conservation oracle $\varphi_{\text{econ}}$:
   $$\Delta\mathcal{V}_{\text{net}}(W_0 \to W_T) - C_{\text{gas}} > 0$$
-  with strict zero-unaccounted-altcoin-spend filtering (`net_delta[token] >= 0` across every touched ERC-20 `Transfer`).
-- **Topology + Selector-Multiset Deduplication Law**: As demonstrated by `phase0_1k` (`737 / 893 = 82.5%` samples landing in era `13M`), uncapped block scanning lets 2021 high-frequency AMM arbitrage bots flood the corpus with identical 2-pool swap templates. Pillar 1 enforces a canonical deduplication key:
+  with strict zero-unaccounted-altcoin-spend filtering (`net_delta[token] >= 0` across every touched ERC-20 `Transfer`) and **EVM-universal `block.coinbase` PBS builder-bribe accounting**: in post-Merge Ethereum (`16M–22M`), complex arbitrages and MEV exploits routinely forward 80%–99% of extracted ETH to `block.coinbase` (`miner`), so `coalition -> block.coinbase` ETH transfers are retained as extracted attacker value rather than subtracted as spent principal (zero protocol heuristics; `COINBASE` is part of the EVM spec).
+- **Zero-`.lep` `loom-fuzz concrete-check` Pre-Screen (`~15 ms` vs. `~30 s`)**: Before compiling any `.lep` shard, running `export-graph`, or invoking Z3 (`eval-cegis`), every candidate is screened directly at `fork_block = B - 1` via `loom-fuzz concrete-check` in raw `revm 42` (supporting both flat `call` sequences and recursive `splice` callback bodies with exact `eval-cegis` parity). The `~95%` intra-block PBS backruns that depend on earlier transactions in block `B` are rejected in `~3–15 ms` with **zero wasted `.lep` compiles**, while genuine standalone `B - 1` arbitrages, flash-loan callbacks, and exploits pass straight into `v0.21.0` `.lep` compilation + `eval-cegis` confirmation.
+- **Pure Call-Graph Structural Complexity Ranking & `--min-p1-complexity complex` Filter (Zero Case-by-Case)**: Per-block Pillar-1 candidates are ranked strictly by pure call-graph topology — `(has_splice, num_contracts >= 3, num_contracts, num_calls, call_depth, extracted_value_wei)` — before slicing `--top-k`, and formal harvesting enforces `--min-p1-complexity complex` (`has_splice OR num_contracts >= 3 OR num_calls >= 3`, recording `structural_complexity` in each compact JSONL row) so flash-loan callback splices and multi-contract arbitrages/exploits always supersede trivial 2-contract swaps without a single protocol or selector heuristic.
+- **Topology + Selector-Multiset Deduplication Law**: As demonstrated by `phase0_1k` (`737 / 893 = 82.5%` samples landing in era `13M`), uncapped block scanning lets 2021 high-frequency AMM arbitrage bots flood the corpus with identical 2-pool swap templates. Pillar 1 enforces a canonical deduplication key checked **prior to `revm` and `.lep` execution**:
   $$\text{topo\_sig}(\tau) = \big(\text{sort}(\{\text{codehash}(c) : c \in \mathcal{C}_\tau\}),\; \text{multiset}(\{\text{selector}(e) : e \in \tau\})\big)$$
-  capping any identical `(contract_codehash_set, selector_multiset)` tuple at **`<= 3` distinct `B - 1` reserve snapshots** and enforcing balanced era quotas across `13M–15M`, `15M–17.5M`, `17.5M–20M`, and `20M–22M`.
+  capping any identical `(contract_codehash_set, selector_multiset)` tuple at **`<= 3` distinct `B - 1` reserve snapshots** and enforcing balanced 5-era quotas (`800`/era across `13M`, `16M`, `19M`, `21M`, and `22M`).
 - **Dual Training Utility**:
   1. **Behavior-Cloning Warm-Start (Stage C.1)**: Maps each verified historical call tree onto typed `.lep` arena actions (`Step(ContractId, RegionId, ChainId)`, `Splice(ContractId, CallInstanceId, \tau_{cb})`, `CommitTx`) to warm-start $\ell_\theta(a \mid s, g)$ and $V_\theta(s, g)$ in minutes on a single RTX 4090.
   2. **Solvable RL Curriculum (Stage C.2)**: Provides pinned `B - 1` environments known to admit $\varphi_{\text{econ}}$-positive trajectories when searched from scratch under Gumbel-PUCT without trace hints.
 
-### Pillar 2 — Unlabeled Multi-Contract Protocol Cluster Gym (`2,000–5,000` High-TVL Clusters)
+### Pillar 2 — Unlabeled Multi-Contract Protocol Cluster Gym (`4,000` High-TVL Clusters Across 5 Eras)
 
 - **Source & Topology Closure**: Pinned `B - 1` snapshots of multi-contract protocol clusters (`>= 3` contracts closed automatically via `topology.rs` across `EIP-1167` minimal proxies, `EIP-1967` transparent/UUPS proxies, `Beacon` proxies, `EIP-2535` Diamonds, storage-slot address pointers, and bounded call-target discovery) holding non-trivial ETH or blue-chip ERC-20 reserves (`WETH`, `USDC`, `USDT`, `DAI`, `WBTC`, vault/lending pools). Deduplicated by `contract_codehash_set` (`<= 2` block snapshots per unique cluster topology).
 - **Zero Harvest-Time Solver Overhead**: Extracting a Pillar-2 cluster requires **zero Z3/SMT solving and zero historical profit trace** — only `eth_getCode`, `topology.rs` closure, reserve slot/balance hydration into `fork_cache/block_<B-1>.json`, and offline `loom-evm v0.21.0` `.lep` compilation.
@@ -115,7 +118,7 @@ The physical blockchain artifacts inside `/home/stl/loom/harvest/` are **100% re
 
 ## 3. Machine A (Archive Node Server) — Pre-Harvest Gate & Execution Runbook
 
-**Executing Agent Objective**: Upgrade sibling `loom-evm` to **`v0.21.0` (`5fa1e964`+)**, recompile `phase0_1k` bytecodes into `v0.21.0` `.lep` shards, harvest balanced multi-era Pillar-1 trajectories (`15k–25k`) and Pillar-2 protocol clusters (`2k–5k`) using the compact `~1.5 KB/row` JSONL schema with proxy-bypassed local RPC, enforce `0` quarantine overlap and `100%` offline replay, and package `dataset_bundle_v04.tar.gz` for Machine C.
+**Executing Agent Objective**: Upgrade sibling `loom-evm` to **`v0.21.0` (`5fa1e964`+)**, recompile `phase0_1k` bytecodes into `v0.21.0` `.lep` shards, harvest balanced 5-era Pillar-2 protocol clusters (**`4,000`**, decoupled fast sweep) and complex Pillar-1 trajectories (**`4,000`**, accelerated by `loom-fuzz concrete-check` + `block.coinbase` bribe accounting + pure call-graph complexity ranking) using the compact `< 4 KB/row` JSONL schema with proxy-bypassed local RPC, enforce `0` quarantine overlap and `100%` offline replay, and package `dataset_bundle_v04.tar.gz` for Machine C.
 
 ### Mandatory Pre-Harvest Step A.1 — Upgrade Sibling `loom-evm` to `v0.21.0` (`5fa1e964`+) & Rebuild `loom-fuzz`
 
@@ -147,13 +150,13 @@ mkdir -p "$LEP_CACHE_V021"
 - `git -C /home/stl/loom/loom-evm merge-base --is-ancestor 5fa1e964 HEAD` exits `0`.
 - `cargo test --release` in `/home/stl/loom/loom-fuzz` passes with `0` warnings and loads `v0.21.0` `.lep` shards cleanly.
 
-### Mandatory Pre-Harvest Step A.2 — Compact `~1.5 KB/row` Schema, Topology Dedup Cap, Proxy-Bypass & Pillar-2 Sampler
+### Mandatory Pre-Harvest Step A.2 — Compact `< 4 KB/row` Schema, Zero-`.lep` `concrete-check` Pre-Screen, Topology Dedup Cap, Proxy-Bypass & Decoupled Pillar-2 Sampler
 
-Before launching full-scale archive scans, enforce four mandatory harvesting invariants:
+Before launching full-scale archive scans, enforce five mandatory harvesting invariants:
 
-#### 1. Compact Representation-Independent JSONL Schema (`~1.5 KB/row`, Zero Inline `ExportedGraph`)
+#### 1. Compact Representation-Independent JSONL Schema (`< 4 KB/row`, Zero Inline `ExportedGraph`)
 
-Never serialize `ExportedGraph` or text IR into JSONL rows. At `~1.5 KB/row`, **20,000 Pillar-1 trajectories fit in `~30 MB` JSONL** (compared to `22+ GB` at `v0.3`'s `1.1 MB/row`):
+Never serialize `ExportedGraph` or text IR into JSONL rows. At `~3.1–3.9 KB/row` for Pillar 1 and `~2.1–2.4 KB/row` for Pillar 2, **`4,000` complex Pillar-1 trajectories fit in `~14 MB` JSONL** and **`4,000` Pillar-2 clusters fit in `~9 MB` JSONL** (compared to `4.4+ GB` at `v0.3`'s `1.1 MB/row`):
 
 ```json
 {
@@ -209,70 +212,71 @@ env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u al
   ./target/release/loom-fuzz harvest-probe --rpc-url "$ARCHIVE_RPC_URL"
 ```
 
-#### 4. Pillar-2 Protocol Cluster Sampler Configuration
+#### 4. Zero-`.lep` `loom-fuzz concrete-check` Pre-Screen & Pure Call-Graph Complexity Ranking
 
-- Seed candidate root addresses from multi-contract DeFi events/calls in each era window (`Swap`, `Mint`, `Deposit`, `Borrow`, `FlashLoan`, vault share hooks), run `topology.rs` proxy + storage-pointer + call-target closure, keep clusters with **`>= 3` sharded non-token/peer contracts** and **`>= 10 ETH`-equivalent** pinned reserves in `{ETH, WETH, USDC, USDT, DAI, WBTC}`, hydrate `fork_cache/block_<B-1>.json`, compile `v0.21.0` `.lep` shards, and emit `pillar2_clusters.jsonl` with **zero SMT solver invocation**.
+- **Pre-Screen (`~3–15 ms` raw `revm 42`, Zero `.lep`, Zero Z3)**: `harvest_archive.py` builds concrete `call`/`splice` steps directly from the archive call trace (`build_concrete_steps_from_trace` with `block.coinbase` PBS bribe accounting) and invokes `loom-fuzz concrete-check --manifest <m> --fork --fork-block <B-1> --fork-cache-dir <dir>` BEFORE `export-graph` or `.lep` compilation. Non-profitable intra-block backruns (`~95%` of candidates) are rejected immediately (`concrete_rejected`) with zero `.lep` overhead.
+- **Pure Call-Graph Structural Complexity (`--min-p1-complexity complex`)**: Per-block Pillar-1 candidates are sorted descending by `(has_splice, num_contracts >= 3, num_contracts, num_calls, call_depth, extracted_value_wei)` and filtered by `has_splice OR num_contracts >= 3 OR num_calls >= 3`, recording `structural_complexity: {"has_splice", "num_contracts", "num_calls", "call_depth"}` in every compact Pillar-1 row.
 
-### Step A.3 — Re-Index `phase0_1k` & Harvest Balanced Multi-Era Pillar-1 + Pillar-2 Corpora (`13M–22M`)
+#### 5. Decoupled Pillar-2 Protocol Cluster Sampler Configuration
 
-1. **Migrate `phase0_1k` Physical Assets to `v0.4` Compact Index (`~1.3 MB` JSONL vs. `977 MB` Legacy)**:
-   Convert the 893 verified `phase0_1k` manifests + call-tree trajectories into `$HARVEST_ROOT/v04/phase0_1k_v04.jsonl` referencing shared `manifests/`, `code_cache/`, `fork_cache/`, and newly compiled `lep_cache_v021/*.lep`.
-2. **Balanced 4-Era Pillar-1 Harvest (`15,000–25,000` Topology-Deduplicated Trajectories)**:
-   Sweep four balanced block eras (`5,000` deduplicated cap per window = `20,000` target):
-   - **Era W1 (`13,000,000 – 15,000,000`)**: Classic DeFi v2/v3, early lending/yield vaults (`target: 5,000`, `max_per_topo_sig: 3`).
-   - **Era W2 (`15,000,001 – 17,500,000`)**: Post-Merge staking derivatives, concentrated liquidity hooks, algorithmic vaults (`target: 5,000`, `max_per_topo_sig: 3`).
-   - **Era W3 (`17,500,001 – 20,000,000`)**: Restaking, meta-routers, Diamond/Beacon modular protocols, EIP-1153 `TSTORE` adoption (`target: 5,000`, `max_per_topo_sig: 3`).
-   - **Era W4 (`20,000,001 – 22,200,000`)**: Modern hook/singleton architectures, intent/solver routers, latest Solidity `0.8.2x` / Vyper externals (`target: 5,000`, `max_per_topo_sig: 3`).
+- Seed candidate root addresses from multi-contract DeFi events/calls in each era window, run `topology.rs` proxy + storage-pointer + call-target closure, keep clusters with **`>= 3` sharded non-token/peer contracts** and **`>= 5 ETH`-equivalent** pinned reserves in `{ETH, WETH, USDC, USDT, DAI, WBTC}`, hydrate `fork_cache/block_<B-1>.json`, compile `v0.21.0` `.lep` shards, and emit `pillar2_clusters.jsonl` with **zero SMT solver invocation**. Running Pillar 2 first as a decoupled Phase A sweep completes all `4,000` clusters in ~45–60 minutes without waiting on Pillar-1 symbolic confirmation.
+
+### Step A.3 — Re-Index `phase0_1k` & Harvest Balanced 5-Era Decoupled Pillar-2 (`4,000`) + Complex Pillar-1 (`4,000`) Corpora (`13M–22M`)
+
+1. **Migrate `phase0_1k` Physical Assets to `v0.4` Compact Index (`~2.5 MB` JSONL vs. `977 MB` Legacy)**:
+   Convert the verified `phase0_1k` manifests + call-tree trajectories into `$HARVEST_ROOT/v04_corpus/pillar1_trajectories.jsonl` (778 deduplicated seed rows across `13M–21M`, `0` quarantine leaks, `3.12 KB/row`) referencing shared `manifests/`, `code_cache/`, `fork_cache/`, and `v0.21.0` `lep_cache/*.lep`.
+2. **Decoupled 2-Phase 5-Era Harvest (`4,000` Pillar 2 + `4,000` Complex Pillar 1 across `13M`, `16M`, `19M`, `21M`, `22M`)**:
+   - **Phase A — Fast Pillar-2 Sweep (`4,000` clusters = `800`/era × 5 eras, ~45–60 min, ZERO Z3)**: Runs `--pillar 2 --max-per-topology-p2 2 --workers 16 --resume` across `22M`, `21M`, `19M`, `16M`, `13M` so the complete 5-era `4,000`-cluster RL gym finishes up front without blocking on Pillar 1.
+   - **Phase B — Interleaved 5-Era Complex Pillar-1 Harvest (`4,000` trajectories = `200`/era × 4 waves × 5 eras)**: Runs `--pillar 1 --min-p1-complexity complex --max-per-topology 3 --workers 16 --resume` across `22M`, `21M`, `19M`, `16M`, `13M` powered by `block.coinbase` PBS bribe accounting, pure call-graph complexity ranking, and `~15 ms` zero-`.lep` `loom-fuzz concrete-check` pre-screening.
 
 ```bash
-export OUT_V04="$HARVEST_ROOT/v04"
-export FORK_CACHE="$HARVEST_ROOT/fork_cache"
-export CODE_CACHE="$HARVEST_ROOT/code_cache_v04"
-export QUARANTINE_FULL="$HARVEST_ROOT/defihacklabs_quarantine.json"
-mkdir -p "$OUT_V04/manifests" "$FORK_CACHE" "$CODE_CACHE" "$LEP_CACHE_V021"
+export OUT_V04="$HARVEST_ROOT/v04_corpus"
+export QUARANTINE="$HARVEST_ROOT/defihacklabs_quarantine_2024_2026.json"
+export HARVESTER="/home/stl/loom/loom-fuzz/python/loom_synth/harvest_archive.py"
+export LOOM_FUZZ_BIN="/home/stl/loom/loom-fuzz/target/release/loom-fuzz"
 
-for WINDOW in \
-  "13000000:15000000:5000:1000" \
-  "15000001:17500000:5000:1000" \
-  "17500001:20000000:5000:1000" \
-  "20000001:22200000:5000:1000"; do
-  IFS=":" read -r START END P1_MAX P2_MAX <<< "$WINDOW"
-  TAG="${START}_${END}"
-
-  # Pillar 1: Verified multi-contract value-extraction trajectories (~1.5 KB/row)
+# Phase A: Fast decoupled Pillar-2 sweep (800 clusters/era x 5 eras = 4,000 total; ZERO Z3)
+for SPEC in \
+  "22M:22000000:22250000:800" \
+  "21M:21040000:21999999:800" \
+  "19M:19150000:19999999:800" \
+  "16M:16150000:16999999:800" \
+  "13M:13030000:13999999:800"; do
+  IFS=":" read -r ERA START END P2_MAX <<< "$SPEC"
   env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
     NO_PROXY=127.0.0.1,localhost \
-    ./target/release/loom-fuzz harvest-pillar1 \
+    python3 "$HARVESTER" \
       --rpc-url "$ARCHIVE_RPC_URL" \
+      --pillar 2 \
       --start-block "$START" --end-block "$END" \
-      --out "$OUT_V04/p1_${TAG}.jsonl" \
-      --manifests-dir "$OUT_V04/manifests" \
-      --code-cache-dir "$CODE_CACHE" \
-      --lep-cache-dir "$LEP_CACHE_V021" \
-      --fork-cache-dir "$FORK_CACHE" \
-      --quarantine-manifest "$QUARANTINE_FULL" \
-      --max-per-topo-sig 3 --max-per-codehash-set 8 \
-      --max-samples "$P1_MAX" --workers 8 --resume
-
-  # Pillar 2: Unlabeled high-TVL multi-contract protocol clusters (>= 3 contracts, 0 Z3 solve)
-  env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
-    NO_PROXY=127.0.0.1,localhost \
-    ./target/release/loom-fuzz harvest-pillar2 \
-      --rpc-url "$ARCHIVE_RPC_URL" \
-      --start-block "$START" --end-block "$END" \
-      --out "$OUT_V04/p2_${TAG}.jsonl" \
-      --manifests-dir "$OUT_V04/manifests" \
-      --code-cache-dir "$CODE_CACHE" \
-      --lep-cache-dir "$LEP_CACHE_V021" \
-      --fork-cache-dir "$FORK_CACHE" \
-      --quarantine-manifest "$QUARANTINE_FULL" \
-      --min-contracts 3 --min-reserve-eth 10.0 \
-      --max-per-codehash-set 2 \
-      --max-clusters "$P2_MAX" --workers 8 --resume
+      --out-dir "$OUT_V04" \
+      --loom-fuzz-bin "$LOOM_FUZZ_BIN" \
+      --quarantine-manifest "$QUARANTINE" \
+      --tracer parity --workers 16 \
+      --max-clusters "$P2_MAX" --max-per-topology-p2 2 --resume
 done
 
-cat "$OUT_V04"/p1_*.jsonl > "$OUT_V04/pillar1_trajectories.jsonl"
-cat "$OUT_V04"/p2_*.jsonl > "$OUT_V04/pillar2_clusters.jsonl"
+# Phase B: Interleaved 5-era complex Pillar-1 harvest (200/era x 4 waves = 4,000 complex trajectories)
+# Uses ~15 ms zero-.lep concrete-check pre-screen + block.coinbase bribe accounting + complexity ranking.
+for SPEC in \
+  "22M:22004219:22250000:200" "21M:21040000:21290000:200" "19M:19150000:19400000:200" "16M:16150000:16400000:200" "13M:13030000:13280000:200" \
+  "22M:22250001:22500000:200" "21M:21290001:21540000:200" "19M:19400001:19650000:200" "16M:16400001:16650000:200" "13M:13280001:13530000:200" \
+  "22M:22500001:22750000:200" "21M:21540001:21790000:200" "19M:19650001:19900000:200" "16M:16650001:16900000:200" "13M:13530001:13780000:200" \
+  "22M:22750001:22999999:200" "21M:21790001:21999999:200" "19M:19900001:19999999:200" "16M:16900001:16999999:200" "13M:13780001:13999999:200"; do
+  IFS=":" read -r ERA START END P1_MAX <<< "$SPEC"
+  env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+    NO_PROXY=127.0.0.1,localhost \
+    python3 "$HARVESTER" \
+      --rpc-url "$ARCHIVE_RPC_URL" \
+      --pillar 1 --min-p1-complexity complex \
+      --start-block "$START" --end-block "$END" \
+      --out-dir "$OUT_V04" \
+      --loom-fuzz-bin "$LOOM_FUZZ_BIN" \
+      --quarantine-manifest "$QUARANTINE" \
+      --tracer parity --top-k 8 --workers 16 \
+      --max-samples "$P1_MAX" --max-per-topology 3 --resume
+done
+
 ls -lh "$OUT_V04/pillar1_trajectories.jsonl" "$OUT_V04/pillar2_clusters.jsonl"
 ```
 
@@ -327,7 +331,7 @@ PY
 
 **Gate A.4 (STOP if failed)**:
 1. `quarantine_leaks == 0` across `phase0_1k_v04.jsonl`, `pillar1_trajectories.jsonl`, and `pillar2_clusters.jsonl`.
-2. Average JSONL row size is `<= 2.5 KB/row` (`"graph"` key absent from 100% of rows).
+2. Average JSONL row size is `<= 4.0 KB/row` (`"graph"` key absent from 100% of rows).
 3. `verify-corpus --offline-only` achieves **`64 / 64` (`100%`)** exact `revm 42` state hydration + Pillar-1 $\varphi_{\text{econ}}$ reproduction (`0%` `sat_spurious`, `0` network sockets opened).
 
 ### Step A.5 — Package `dataset_bundle_v04.tar.gz` for Machine C
@@ -407,7 +411,7 @@ tar -xf /path/to/dataset_bundle_v04.tar.zst -C "$DATA_DIR"
 
 ### Stage C.1 — Pillar-1 Trajectory Warm-Start of the `~1.5M` `.lep` Hypergraph MPNN (Minutes on RTX 4090)
 
-Warm-start the residual logits $\ell_\theta(a \mid s, g)$ and value head $V_\theta(s, g) \in (0, 1)$ over `pillar1_trajectories.jsonl` (`15k–25k` topology-deduplicated mainnet trajectories):
+Warm-start the residual logits $\ell_\theta(a \mid s, g)$ and value head $V_\theta(s, g) \in (0, 1)$ over `pillar1_trajectories.jsonl` (`4,000` complex topology-deduplicated 5-era mainnet trajectories):
 - Precompiles static hypergraph embeddings $E_{\text{static}}$ once per unique `.lep` bundle (`RegionMorphism`, `SlotFamily`, `CallSite`, `FrontierGuard` nodes; `RoundingDir` polarities; `reentrant_feasible`/`torn_return` edges; `ReducedProduct` invariants).
 - Trains $f_\theta$ on `(state s, goal g = \varphi_econ, target morphism a*, z in {0, 1})` transitions replayed directly through `revm 42` on `fork_cache/`.
 
@@ -432,7 +436,7 @@ mkdir -p /data/runs/stage_c1
 
 ### Stage C.2 — Closed-Loop Online Gumbel-PUCT + Depth-`>= 2` Causal-Cone HER Self-Play
 
-Launch closed-loop stateful RL across the combined **Pillar-1 (`15k–25k`) + Pillar-2 (`2k–5k`)** air-gapped `fork_cache` environments on Machine C:
+Launch closed-loop stateful RL across the combined **Pillar-1 (`4,000` complex trajectories) + Pillar-2 (`4,000` unlabeled protocol clusters)** air-gapped `fork_cache` environments on Machine C:
 
 1. **Parallel Rust CoW Actors**: Expand the 3-level CoW state tree $\mathcal{T}$ ($W_t$, intra-tx `JournaledState` $J_{t,i}$, callback splice $(J_p, \Phi^{\text{post}})$) quotiented by $\Sigma_{\text{lep}}(J) = (\text{ROBDD\_cofactor\_mask}(J), \text{div\_sign\_regime}(J))$ with 2-slot Pareto-extremal `Div` archives $(\arg\min r_m, \arg\max r_m)$.
 2. **Gumbel-PUCT (`N = 16–32`) & Sound Cross-Contract UNSAT Masking**: Selects actions using Gumbel-Top-$k$ sequential halving over $\log P_\theta(a \mid s, g) = -d_{\mathcal{H}_{\text{lep}}(s)}(a, g) + \ell_\theta(a \mid s, g)$ and $V_\theta(s, g)$. When $(s, a)$ returns `UNSAT` whose $\theta_{\text{call}}$-lifted minimal core read-cone $U$ consists **100% of closed sharded `(ContractId, SlotFamily)` leaves** (zero existential unsharded `ReturnData`), sibling morphisms $a'$ with $\text{Writes}(a') \cap U = \emptyset$ are soundly masked at $s$ until $U$ is modified.

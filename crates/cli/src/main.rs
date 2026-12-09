@@ -3,9 +3,10 @@
 //! Subcommands (strictly aligned with `docs/neural-cegis.md` §7):
 //! - `run`          — GPU Neural CEGIS loop (`--model-url` required; zero CPU fallback).
 //! - `export-graph` — Exports canonical `loom-graph@1` heterogeneous `.lep` graph JSON.
-//! - `eval-cegis`   — Batch JSONL exact `Unroll + SMT + revm` Verifier (for GRPO RLVR).
-//! - `replay`       — Deterministic `loom-fuzz-poc@3` independent `revm 42` replay.
-//! - `exploit`      — Synthesizes Foundry PoC (`test/PoC.t.sol` / `Profit.t.sol`) & runs `forge test`.
+//! - `eval-cegis`     — Batch JSONL exact `Unroll + SMT + revm` Verifier (for GRPO RLVR).
+//! - `concrete-check` — Zero-`.lep`, zero-Z3 concrete `revm 42` profitability pre-screen (JSONL).
+//! - `replay`         — Deterministic `loom-fuzz-poc@3` independent `revm 42` replay.
+//! - `exploit`        — Synthesizes Foundry PoC (`test/PoC.t.sol` / `Profit.t.sol`) & runs `forge test`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,9 +14,9 @@ use std::io::{self, BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, Bytes, I256, U256};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use loom_fuzz_bridge::graph_export::{export_bundle_graph, GraphExportOptions};
 use loom_fuzz_bridge::operator::{extract_contract_operators, EntryOperators};
@@ -24,19 +25,20 @@ use loom_fuzz_bridge::{
     detect_bundle_filtered, recover_contract_abis, AnalysisBundle, ContractInput, DetectOptions,
     FunctionAbi, Hit, HitFilter, VulnFamily,
 };
-use loom_fuzz_cegis::vm::econ::CANONICAL_BLUECHIP_TOKENS;
+use loom_fuzz_cegis::vm::econ::{CANONICAL_BLUECHIP_TOKENS, MAINNET_WETH};
+use loom_fuzz_cegis::vm::materialize_callback_contract_staged;
 use loom_fuzz_cegis::{
     eval_skeleton, eval_terminal_econ_delta, exec_concrete_sequence, parse_lambda_evm,
     parse_selector_hex, render_lambda_evm, run_cegis, seed_icfg_cache, snapshot_initial_equity,
-    BaseState, BytecodeCache, CegisConfig, CegisDb, ContractUnrollView, EvalVerdict, ForkConfig,
-    ForkDb, GoalSpec, SkeletonProgram, SmtSolver, TxSequence, TxStep as CegisTxStep,
-    DEFAULT_ATTACKER_ADDR, DEFAULT_CALLBACK_ADDR, FALLBACK_SELECTOR,
+    BaseState, BytecodeCache, CegisConfig, CegisDb, ContractUnrollView, Deployment, EvalVerdict,
+    ForkConfig, ForkDb, GoalSpec, MaterializedInnerCall, SkeletonProgram, SmtSolver, TxSequence,
+    TxStep as CegisTxStep, DEFAULT_ATTACKER_ADDR, DEFAULT_CALLBACK_ADDR, FALLBACK_SELECTOR,
 };
 use loom_fuzz_cli::convert::{
     from_poc_deployments, to_econ_valuation, to_poc_deployments, to_witness_trace,
 };
 use loom_fuzz_oracle::{
-    build_econ_poc, build_poc, bytes_hex, hex_addr, hex_word, judge_econ, judge_with,
+    build_econ_poc, build_poc, bytes_hex, hex_addr, hex_bytes, hex_word, judge_econ, judge_with,
     JudgeContext, Poc, PocBuildOptions, PocFork, GOAL_KIND_ECON, GOAL_KIND_LOOM_HIT, POC_FORMAT,
 };
 use loom_fuzz_pocgen::{generate_exploit_with, ExploitParams};
@@ -63,6 +65,8 @@ enum Commands {
     ExportGraph(ExportGraphArgs),
     /// Exact batch JSONL Verifier (`Unroll + QF_AUFBV SMT + revm`) for GRPO RLVR training.
     EvalCegis(EvalCegisArgs),
+    /// Fast concrete `revm 42` profitability pre-screen (JSONL; zero `.lep` compilation, zero Z3).
+    ConcreteCheck(ConcreteCheckArgs),
     /// Deterministically replay a `loom-fuzz-poc@3` JSON artifact on `revm 42`.
     Replay(ReplayArgs),
     /// Synthesize a Foundry PoC project from `loom-fuzz-poc@3` and run `forge test`.
@@ -189,6 +193,41 @@ struct EvalCegisArgs {
 }
 
 #[derive(Args, Debug)]
+struct ConcreteCheckArgs {
+    /// Optional multi-contract deployment manifest JSON (reads addresses + raw `.hex`/`code_hex`
+    /// bytecodes directly WITHOUT compiling or loading `.lep` shards).
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+    /// Enable live or offline-cached Ethereum fork state.
+    #[arg(long)]
+    fork: bool,
+    /// Fork RPC URL (falls back to `BLOCKMACHINE_RPC_URL` env var; omitted for offline disk cache).
+    #[arg(long)]
+    fork_url: Option<String>,
+    /// Fork block number to pin.
+    #[arg(long)]
+    fork_block: Option<u64>,
+    /// Fork RPC Bearer API key (falls back to `BLOCKMACHINE_API_KEY` env var).
+    #[arg(long)]
+    fork_api_key: Option<String>,
+    /// Persistent fork RPC disk cache directory (`block_<N>.json`, supports offline mode).
+    #[arg(long)]
+    fork_cache_dir: Option<PathBuf>,
+    /// Optional prestate JSON mapping `"0x<slot>" -> "0x<value>"` (for local mode).
+    #[arg(long)]
+    prestate: Option<PathBuf>,
+    /// Optional JSONL input file (reads from stdin when omitted).
+    #[arg(long)]
+    input: Option<PathBuf>,
+    /// Concrete `revm` per-tx gas limit.
+    #[arg(long, default_value_t = 10_000_000)]
+    gas_per_tx: u64,
+    /// Concrete `revm` per-tx opcode step cap.
+    #[arg(long, default_value_t = 1_000_000)]
+    step_cap: u64,
+}
+
+#[derive(Args, Debug)]
 struct ReplayArgs {
     /// Path to `loom-fuzz-poc@3` JSON file.
     poc: PathBuf,
@@ -257,6 +296,7 @@ fn main() -> ExitCode {
         Commands::Run(args) => cmd_run(args),
         Commands::ExportGraph(args) => cmd_export_graph(args),
         Commands::EvalCegis(args) => cmd_eval_cegis(args),
+        Commands::ConcreteCheck(args) => cmd_concrete_check(args),
         Commands::Replay(args) => cmd_replay(args),
         Commands::Exploit(args) => cmd_exploit(args),
     };
@@ -901,6 +941,743 @@ fn cmd_eval_cegis(args: EvalCegisArgs) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// Subcommand 3b: `loom-fuzz concrete-check` (Zero-.lep, Zero-Z3 Fast Pre-Screen)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct RawManifest {
+    #[serde(default)]
+    contracts: Vec<RawManifestContract>,
+}
+
+#[derive(Deserialize)]
+struct RawManifestContract {
+    address: String,
+    #[serde(default)]
+    shard: Option<String>,
+    #[serde(default)]
+    code_hex: Option<String>,
+    #[serde(default)]
+    role: String,
+}
+
+struct RawManifestEntry {
+    address: Address,
+    role: String,
+    code: Option<Vec<u8>>,
+}
+
+/// Reads contract addresses, roles, and raw `.hex`/`code_hex` bytecodes from a deployment manifest
+/// WITHOUT touching `.lep` shards or building `AnalysisBundle`.
+fn load_raw_manifest(path: &Path) -> Result<Vec<RawManifestEntry>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read manifest {}: {e}", path.display()))?;
+    let manifest: RawManifest = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid manifest JSON {}: {e}", path.display()))?;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut out = Vec::with_capacity(manifest.contracts.len());
+    for entry in manifest.contracts {
+        let addr = Address::from(
+            hex_addr(&entry.address)
+                .map_err(|e| format!("invalid manifest contract address {:?}: {e}", entry.address))?,
+        );
+        let code = if let Some(ref code_hex) = entry.code_hex {
+            let bytes = hex_bytes(code_hex)
+                .map_err(|e| format!("invalid code_hex for {}: {e}", entry.address))?;
+            (!bytes.is_empty()).then_some(bytes)
+        } else if let Some(ref shard_ref) = entry.shard {
+            let shard_path = if Path::new(shard_ref).is_absolute() {
+                PathBuf::from(shard_ref)
+            } else {
+                base_dir.join(shard_ref)
+            };
+            // Strictly skip `.lep` shards (never open/compile `.lep` in `concrete-check`).
+            if shard_path.extension().and_then(|e| e.to_str()) == Some("lep") {
+                None
+            } else {
+                let raw = fs::read_to_string(&shard_path).map_err(|e| {
+                    format!("failed to read bytecode {}: {e}", shard_path.display())
+                })?;
+                let bytes = hex_bytes(&raw).map_err(|e| {
+                    format!("invalid runtime hex in {}: {e}", shard_path.display())
+                })?;
+                (!bytes.is_empty()).then_some(bytes)
+            }
+        } else {
+            None
+        };
+        out.push(RawManifestEntry {
+            address: addr,
+            role: entry.role,
+            code,
+        });
+    }
+    Ok(out)
+}
+
+fn default_min_profit_wei() -> String {
+    "0".to_string()
+}
+
+fn parse_u256_str(s: &str) -> Result<U256, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(U256::ZERO);
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if hex.is_empty() {
+            return Ok(U256::ZERO);
+        }
+        U256::from_str_radix(hex, 16).map_err(|e| format!("invalid hex uint {s:?}: {e}"))
+    } else {
+        U256::from_str_radix(trimmed, 10).map_err(|e| format!("invalid decimal uint {s:?}: {e}"))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ConcreteCheckInputLine {
+    id: String,
+    #[serde(default = "default_min_profit_wei")]
+    min_profit_wei: String,
+    steps: Vec<ConcreteStepInput>,
+    #[serde(default)]
+    tracked_tokens: Vec<String>,
+    #[serde(default)]
+    callback_returns: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    callback_fallback_return: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ConcreteStepInput {
+    Call {
+        target: String,
+        #[serde(default)]
+        calldata_hex: String,
+        #[serde(default)]
+        value_wei: String,
+        #[serde(default)]
+        caller: Option<String>,
+        #[serde(default)]
+        timestamp_delta: u64,
+        #[serde(default)]
+        block_delta: u64,
+    },
+    Splice {
+        target: String,
+        #[serde(default)]
+        calldata_hex: String,
+        #[serde(default)]
+        value_wei: String,
+        #[serde(default)]
+        caller: Option<String>,
+        #[serde(default)]
+        body: Vec<ConcreteStepInput>,
+        #[serde(default)]
+        timestamp_delta: u64,
+        #[serde(default)]
+        block_delta: u64,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ConcreteCheckOutputLine {
+    id: String,
+    profitable: bool,
+    econ_delta_wei: String,
+    revm_ms: f64,
+    reverted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+struct CompiledConcreteRequest {
+    seq: TxSequence,
+    deployments: Vec<Deployment>,
+    coalition: Vec<Address>,
+    extra_tokens: Vec<Address>,
+    value_needed: BTreeMap<Address, U256>,
+}
+
+fn compile_concrete_splice_body(
+    body: &[ConcreteStepInput],
+    inner_stages: &mut Vec<Vec<MaterializedInnerCall>>,
+) -> Result<(), String> {
+    let stage_idx = inner_stages.len();
+    inner_stages.push(Vec::new());
+
+    for bstep in body {
+        match bstep {
+            ConcreteStepInput::Call {
+                target,
+                calldata_hex,
+                value_wei,
+                ..
+            } => {
+                let itarget = Address::from(
+                    hex_addr(target)
+                        .map_err(|e| format!("invalid splice body target {target:?}: {e}"))?,
+                );
+                let icd = hex_bytes(calldata_hex)
+                    .map_err(|e| format!("invalid splice body calldata_hex: {e}"))?;
+                let iv = parse_u256_str(value_wei)
+                    .map_err(|e| format!("invalid splice body value_wei {value_wei:?}: {e}"))?;
+                inner_stages[stage_idx].push(MaterializedInnerCall {
+                    target: itarget,
+                    value: iv,
+                    calldata: icd,
+                });
+            }
+            ConcreteStepInput::Splice {
+                target,
+                calldata_hex,
+                value_wei,
+                body: nested_body,
+                ..
+            } => {
+                let itarget = Address::from(
+                    hex_addr(target)
+                        .map_err(|e| format!("invalid nested splice target {target:?}: {e}"))?,
+                );
+                let icd = hex_bytes(calldata_hex)
+                    .map_err(|e| format!("invalid nested splice calldata_hex: {e}"))?;
+                let iv = parse_u256_str(value_wei)
+                    .map_err(|e| format!("invalid nested splice value_wei {value_wei:?}: {e}"))?;
+                inner_stages[stage_idx].push(MaterializedInnerCall {
+                    target: itarget,
+                    value: iv,
+                    calldata: icd,
+                });
+                if !nested_body.is_empty() {
+                    compile_concrete_splice_body(nested_body, inner_stages)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compile_concrete_request(
+    req: &ConcreteCheckInputLine,
+    attacker: Address,
+    callback_addr: Address,
+) -> Result<CompiledConcreteRequest, String> {
+    if req.steps.is_empty() {
+        return Err("empty steps".to_string());
+    }
+
+    let has_splice = req
+        .steps
+        .iter()
+        .any(|s| matches!(s, ConcreteStepInput::Splice { .. }));
+    // Single-principal rule matching `compile_skeleton_plan`: when any `splice` is present,
+    // top-level setup calls and splice entries execute from `callback_addr` so setup calls and
+    // callback body calls share one principal.
+    let default_caller = if has_splice { callback_addr } else { attacker };
+
+    let mut tx_steps = Vec::with_capacity(req.steps.len());
+    let mut inner_stages: Vec<Vec<MaterializedInnerCall>> = Vec::new();
+    let mut coalition = vec![attacker, callback_addr];
+    let mut value_needed: BTreeMap<Address, U256> = BTreeMap::new();
+
+    for (idx, step) in req.steps.iter().enumerate() {
+        let (target_s, calldata_s, value_s, caller_opt, ts_delta, blk_delta, body_opt) = match step
+        {
+            ConcreteStepInput::Call {
+                target,
+                calldata_hex,
+                value_wei,
+                caller,
+                timestamp_delta,
+                block_delta,
+            } => (
+                target,
+                calldata_hex,
+                value_wei,
+                caller.as_deref(),
+                *timestamp_delta,
+                *block_delta,
+                None,
+            ),
+            ConcreteStepInput::Splice {
+                target,
+                calldata_hex,
+                value_wei,
+                caller,
+                body,
+                timestamp_delta,
+                block_delta,
+            } => (
+                target,
+                calldata_hex,
+                value_wei,
+                caller.as_deref(),
+                *timestamp_delta,
+                *block_delta,
+                Some(body.as_slice()),
+            ),
+        };
+
+        let target = Address::from(
+            hex_addr(target_s)
+                .map_err(|e| format!("steps[{idx}].target {target_s:?}: {e}"))?,
+        );
+        let calldata = hex_bytes(calldata_s)
+            .map_err(|e| format!("steps[{idx}].calldata_hex: {e}"))?;
+        let value = parse_u256_str(value_s)
+            .map_err(|e| format!("steps[{idx}].value_wei {value_s:?}: {e}"))?;
+        let eff_caller = match caller_opt {
+            Some(c) => Address::from(
+                hex_addr(c).map_err(|e| format!("steps[{idx}].caller {c:?}: {e}"))?,
+            ),
+            None => default_caller,
+        };
+        if !coalition.contains(&eff_caller) {
+            coalition.push(eff_caller);
+        }
+        *value_needed.entry(eff_caller).or_insert(U256::ZERO) = value_needed
+            .get(&eff_caller)
+            .copied()
+            .unwrap_or(U256::ZERO)
+            .saturating_add(value);
+
+        if let Some(body) = body_opt {
+            if !body.is_empty() {
+                compile_concrete_splice_body(body, &mut inner_stages)?;
+            }
+        }
+
+        tx_steps.push(CegisTxStep {
+            target,
+            caller: eff_caller,
+            value,
+            calldata,
+            timestamp_delta: ts_delta,
+            block_delta: blk_delta,
+        });
+    }
+
+    for stage in &inner_stages {
+        for ic in stage {
+            if !ic.value.is_zero() {
+                *value_needed.entry(callback_addr).or_insert(U256::ZERO) = value_needed
+                    .get(&callback_addr)
+                    .copied()
+                    .unwrap_or(U256::ZERO)
+                    .saturating_add(ic.value);
+            }
+        }
+    }
+
+    let mut deployments = Vec::new();
+    let needs_callback_deploy = has_splice
+        || !req.callback_returns.is_empty()
+        || !req.callback_fallback_return.is_empty();
+    if needs_callback_deploy {
+        let mut sel_rets: Vec<(u32, Vec<U256>)> = Vec::with_capacity(req.callback_returns.len());
+        for (sel_s, words_s) in &req.callback_returns {
+            let sel = parse_selector_hex(sel_s)
+                .map_err(|e| format!("invalid callback_returns selector {sel_s:?}: {e}"))?;
+            let mut words = Vec::with_capacity(words_s.len());
+            for w in words_s {
+                words.push(parse_u256_str(w)?);
+            }
+            sel_rets.push((sel, words));
+        }
+        let fb_ret: Vec<U256> = if req.callback_fallback_return.is_empty() {
+            vec![U256::ZERO]
+        } else {
+            let mut out = Vec::with_capacity(req.callback_fallback_return.len());
+            for w in &req.callback_fallback_return {
+                out.push(parse_u256_str(w)?);
+            }
+            out
+        };
+        let runtime = materialize_callback_contract_staged(&inner_stages, &sel_rets, &fb_ret);
+        deployments.push(Deployment {
+            address: callback_addr,
+            runtime: Bytes::from(runtime),
+            balance: U256::ZERO,
+        });
+    }
+
+    let mut extra_tokens = Vec::with_capacity(req.tracked_tokens.len());
+    for tok_s in &req.tracked_tokens {
+        let addr = Address::from(
+            hex_addr(tok_s).map_err(|e| format!("invalid tracked_tokens address {tok_s:?}: {e}"))?,
+        );
+        if !extra_tokens.contains(&addr) {
+            extra_tokens.push(addr);
+        }
+    }
+
+    Ok(CompiledConcreteRequest {
+        seq: TxSequence { steps: tx_steps },
+        deployments,
+        coalition,
+        extra_tokens,
+        value_needed,
+    })
+}
+
+struct ConcreteCheckContext {
+    base: Arc<BaseState>,
+    contract_codes: Vec<(Address, Vec<u8>)>,
+    prestate_map: BTreeMap<(Address, U256), U256>,
+    prestate_raw: BTreeMap<[u8; 32], [u8; 32]>,
+    base_tokens: Vec<Address>,
+    bytecodes: Arc<BytecodeCache>,
+    fork: Option<Arc<ForkDb>>,
+    block_number: u64,
+    block_timestamp: u64,
+    gas_price_wei: u128,
+    gas_per_tx: u64,
+    step_cap: u64,
+}
+
+fn default_concrete_funding() -> Vec<(Address, U256)> {
+    let one_eth = U256::from(1_000_000_000_000_000_000u128);
+    vec![
+        (DEFAULT_ATTACKER_ADDR, U256::from(100u64) * one_eth),
+        (DEFAULT_CALLBACK_ADDR, U256::from(10u64) * one_eth),
+    ]
+}
+
+fn eval_concrete_check_line(
+    ctx: &ConcreteCheckContext,
+    req: &ConcreteCheckInputLine,
+) -> ConcreteCheckOutputLine {
+    let compiled = match compile_concrete_request(req, DEFAULT_ATTACKER_ADDR, DEFAULT_CALLBACK_ADDR)
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return ConcreteCheckOutputLine {
+                id: req.id.clone(),
+                profitable: false,
+                econ_delta_wei: "0".to_string(),
+                revm_ms: 0.0,
+                reverted: true,
+                error: Some(err),
+            };
+        }
+    };
+
+    let min_profit_u256 = match parse_u256_str(&req.min_profit_wei) {
+        Ok(v) => v,
+        Err(err) => {
+            return ConcreteCheckOutputLine {
+                id: req.id.clone(),
+                profitable: false,
+                econ_delta_wei: "0".to_string(),
+                revm_ms: 0.0,
+                reverted: true,
+                error: Some(format!("invalid min_profit_wei: {err}")),
+            };
+        }
+    };
+
+    let revm_t0 = Instant::now();
+
+    let one_eth = U256::from(1_000_000_000_000_000_000u128);
+    let needs_custom_funding = compiled.value_needed.iter().any(|(&addr, &val)| {
+        let required = val.saturating_add(one_eth);
+        let existing = ctx
+            .base
+            .accounts
+            .get(&addr)
+            .map(|a| a.balance)
+            .unwrap_or(U256::ZERO);
+        existing < required
+    });
+
+    let req_base = if needs_custom_funding {
+        let mut funded = default_concrete_funding();
+        for (&addr, &val) in &compiled.value_needed {
+            let required = val.saturating_add(one_eth);
+            if let Some((_, bal)) = funded.iter_mut().find(|(a, _)| *a == addr) {
+                if *bal < required {
+                    *bal = required;
+                }
+            } else {
+                funded.push((addr, required));
+            }
+        }
+        BaseState::build(
+            &ctx.contract_codes,
+            &ctx.prestate_map,
+            &[],
+            &funded,
+            ctx.bytecodes.clone(),
+            ctx.fork.clone(),
+        )
+    } else {
+        ctx.base.clone()
+    };
+
+    let mut tokens = ctx.base_tokens.clone();
+    for tok in compiled.extra_tokens {
+        if !tokens.contains(&tok) {
+            tokens.push(tok);
+        }
+    }
+
+    let mut init_db = CegisDb::new(req_base.clone());
+    for dep in &compiled.deployments {
+        init_db.install_deployment(dep);
+    }
+    let init_eq = snapshot_initial_equity(
+        &mut init_db,
+        &compiled.coalition,
+        &tokens,
+        ctx.block_timestamp,
+        ctx.block_number,
+    );
+
+    let victim_addr = compiled
+        .seq
+        .steps
+        .first()
+        .map(|s| s.target)
+        .unwrap_or(Address::ZERO);
+
+    let (trace, mut term_db) = exec_concrete_sequence(
+        req_base,
+        &compiled.deployments,
+        &compiled.seq,
+        victim_addr,
+        victim_addr,
+        FALLBACK_SELECTOR,
+        &[],
+        ctx.gas_per_tx,
+        ctx.step_cap,
+        ctx.block_timestamp,
+        ctx.block_number,
+    );
+
+    let reverted = trace.step_outcomes.is_empty()
+        || !trace.step_outcomes.iter().all(|o| o.is_success())
+        || trace.truncated;
+
+    let econ_rep = eval_terminal_econ_delta(
+        &mut term_db,
+        &compiled.coalition,
+        &init_eq,
+        &tokens,
+        trace.gas_used,
+        ctx.gas_price_wei,
+        ctx.block_timestamp,
+        ctx.block_number,
+    );
+
+    let wtrace = to_witness_trace(
+        &compiled.seq,
+        &trace,
+        &ctx.prestate_raw,
+        &[],
+        ctx.block_number,
+        ctx.block_timestamp,
+    );
+    let min_profit_dec = min_profit_u256.to_string();
+    let val = to_econ_valuation(&econ_rep, &min_profit_dec);
+    let min_profit_i256 = I256::try_from(min_profit_u256).unwrap_or(I256::MAX);
+    let profitable = !reverted
+        && econ_rep.net_delta_wei > I256::ZERO
+        && econ_rep.net_delta_wei > min_profit_i256
+        && judge_econ(&val, &wtrace).is_confirmed();
+
+    let revm_ms = revm_t0.elapsed().as_secs_f64() * 1000.0;
+
+    ConcreteCheckOutputLine {
+        id: req.id.clone(),
+        profitable,
+        econ_delta_wei: econ_rep.net_delta_wei.to_string(),
+        revm_ms,
+        reverted,
+        error: None,
+    }
+}
+
+fn cmd_concrete_check(args: ConcreteCheckArgs) -> Result<(), String> {
+    let bytecodes = Arc::new(BytecodeCache::new());
+
+    let prestate_raw = match &args.prestate {
+        Some(path) => parse_prestate_file(path)?,
+        None => BTreeMap::new(),
+    };
+
+    let (fork, block_number, block_timestamp) = if args.fork {
+        let block = args
+            .fork_block
+            .ok_or_else(|| "--fork requires --fork-block <block_number>".to_string())?;
+        let rpc_url_opt = args
+            .fork_url
+            .clone()
+            .or_else(|| std::env::var("BLOCKMACHINE_RPC_URL").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let offline_cache_exists = args
+            .fork_cache_dir
+            .as_ref()
+            .is_some_and(|dir| ForkDb::disk_cache_path(dir, block).is_file());
+        let rpc_url = match rpc_url_opt {
+            Some(url) => url,
+            None if offline_cache_exists => "offline".to_string(),
+            None => {
+                return Err(format!(
+                    "--fork requires --fork-url / BLOCKMACHINE_RPC_URL, or an existing offline cache at --fork-cache-dir/block_{block}.json"
+                ));
+            }
+        };
+        let fcfg = ForkConfig {
+            rpc_url,
+            block_number: block,
+            api_key: args.fork_api_key.clone(),
+            disk_cache_dir: args.fork_cache_dir.clone(),
+        };
+        let fdb = ForkDb::shared(&fcfg, bytecodes.clone())?;
+        let pinned = fdb.pinned();
+        (Some(fdb), pinned.number, pinned.timestamp)
+    } else {
+        (None, args.fork_block.unwrap_or(18_000_000), 1_700_000_000)
+    };
+
+    let gas_price_wei = fork
+        .as_ref()
+        .and_then(|f| f.pinned().base_fee_per_gas)
+        .filter(|&bf| bf > 0)
+        .unwrap_or_else(|| CegisConfig::default().gas_price_wei);
+
+    let mut contract_codes: Vec<(Address, Vec<u8>)> = Vec::new();
+    let mut base_tokens: Vec<Address> = Vec::new();
+    let mut first_manifest_addr: Option<Address> = None;
+
+    if let Some(ref manifest_path) = args.manifest {
+        let entries = load_raw_manifest(manifest_path)?;
+        for entry in entries {
+            if first_manifest_addr.is_none() {
+                first_manifest_addr = Some(entry.address);
+            }
+            let is_token = entry.role.to_ascii_lowercase().contains("token")
+                || CANONICAL_BLUECHIP_TOKENS.contains(&entry.address);
+            if is_token && !base_tokens.contains(&entry.address) {
+                base_tokens.push(entry.address);
+            }
+            if let Some(code) = entry.code {
+                // In local mode, always install manifest bytecode.
+                // In offline fork mode, install manifest bytecode only when absent from `block_<N>.json`
+                // so cached on-chain ETH balances (e.g. WETH reserves) are preserved while legacy
+                // disk caches that omitted manifest accounts still replay offline.
+                // In online fork mode, let `ForkDb` lazily supply exact on-chain `(balance, nonce, code)`.
+                let should_install = match fork.as_ref() {
+                    None => true,
+                    Some(fdb) if fdb.is_offline() => fdb
+                        .get_basic(entry.address)
+                        .ok()
+                        .flatten()
+                        .and_then(|info| info.code)
+                        .is_none_or(|c| c.is_empty()),
+                    Some(_) => false,
+                };
+                if should_install {
+                    contract_codes.push((entry.address, code));
+                }
+            }
+        }
+    }
+
+    for &tok in CANONICAL_BLUECHIP_TOKENS {
+        if !base_tokens.contains(&tok) {
+            base_tokens.push(tok);
+        }
+    }
+    if !base_tokens.contains(&MAINNET_WETH) {
+        base_tokens.push(MAINNET_WETH);
+    }
+
+    let mut prestate_map: BTreeMap<(Address, U256), U256> = BTreeMap::new();
+    if !prestate_raw.is_empty() {
+        let prestate_addr =
+            first_manifest_addr.unwrap_or_else(|| Address::from(DEFAULT_VICTIM_ADDR));
+        for (&slot, &val) in &prestate_raw {
+            prestate_map.insert(
+                (prestate_addr, U256::from_be_bytes(slot)),
+                U256::from_be_bytes(val),
+            );
+        }
+    }
+
+    let funded = default_concrete_funding();
+    let base = BaseState::build(
+        &contract_codes,
+        &prestate_map,
+        &[],
+        &funded,
+        bytecodes.clone(),
+        fork.clone(),
+    );
+
+    let ctx = ConcreteCheckContext {
+        base,
+        contract_codes,
+        prestate_map,
+        prestate_raw,
+        base_tokens,
+        bytecodes,
+        fork: fork.clone(),
+        block_number,
+        block_timestamp,
+        gas_price_wei,
+        gas_per_tx: args.gas_per_tx,
+        step_cap: args.step_cap,
+    };
+
+    let reader: Box<dyn BufRead> = match &args.input {
+        Some(path) => {
+            let f = fs::File::open(path)
+                .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+            Box::new(BufReader::new(f))
+        }
+        None => Box::new(BufReader::new(io::stdin())),
+    };
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+
+    for (line_no, line_res) in reader.lines().enumerate() {
+        let line = line_res.map_err(|e| format!("read error at line {}: {e}", line_no + 1))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let out_line = match serde_json::from_str::<ConcreteCheckInputLine>(trimmed) {
+            Ok(req) => eval_concrete_check_line(&ctx, &req),
+            Err(e) => ConcreteCheckOutputLine {
+                id: format!("line_{}", line_no + 1),
+                profitable: false,
+                econ_delta_wei: "0".to_string(),
+                revm_ms: 0.0,
+                reverted: true,
+                error: Some(format!("parse error: {e}")),
+            },
+        };
+        writeln!(out, "{}", serde_json::to_string(&out_line).unwrap())
+            .map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
+    }
+
+    if let Some(ref fdb) = fork {
+        if !fdb.is_offline() {
+            let _ = fdb.flush_disk_cache();
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Subcommand 4: `loom-fuzz replay <poc.json>`
 // ---------------------------------------------------------------------------
 
@@ -1404,5 +2181,268 @@ fn parse_vuln_family(name: &str) -> Result<VulnFamily, String> {
         "token_hook_pair_sync" => Ok(VulnFamily::TokenHookPairSync),
         "unchecked_call" => Ok(VulnFamily::UncheckedCall),
         other => Err(format!("unknown vulnerability family: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod concrete_check_tests {
+    use super::*;
+
+    /// Builds a minimal EVM contract that:
+    /// - optionally calls back `CALLER` (with 4-byte `cb_sel`) and reverts if the callback fails,
+    /// - then sends `payout_wei` ETH to `CALLER` (using 0 gas = 2300 stipend) and stops.
+    fn build_callback_payout_contract(cb_sel: Option<[u8; 4]>, payout_wei: u64) -> Vec<u8> {
+        let mut code = Vec::new();
+        let mut revert_patches = Vec::new();
+        if let Some(sel) = cb_sel {
+            // MSTORE(0, sel << 224)
+            code.push(0x7f); // PUSH32
+            let mut word = [0u8; 32];
+            word[0..4].copy_from_slice(&sel);
+            code.extend_from_slice(&word);
+            code.extend_from_slice(&[0x60, 0x00, 0x52]); // PUSH1 0; MSTORE
+            // CALL(GAS, CALLER, 0, 0, 4, 0, 0)
+            code.extend_from_slice(&[
+                0x60, 0x00, // retSize
+                0x60, 0x00, // retOff
+                0x60, 0x04, // argSize
+                0x60, 0x00, // argOff
+                0x60, 0x00, // value
+                0x33, // CALLER
+                0x5a, // GAS
+                0xf1, // CALL
+                0x15, // ISZERO
+                0x61, // PUSH2 <revert_pc>
+            ]);
+            revert_patches.push(code.len());
+            code.extend_from_slice(&[0x00, 0x00, 0x57]); // JUMPI
+        }
+        // Send `payout_wei` to CALLER via stipend CALL(0, CALLER, payout_wei, 0, 0, 0, 0)
+        code.extend_from_slice(&[
+            0x60, 0x00, // retSize
+            0x60, 0x00, // retOff
+            0x60, 0x00, // argSize
+            0x60, 0x00, // argOff
+            0x67, // PUSH8 payout_wei
+        ]);
+        code.extend_from_slice(&payout_wei.to_be_bytes());
+        code.extend_from_slice(&[
+            0x33, // CALLER
+            0x60, 0x00, // gas=0 (2300 stipend)
+            0xf1, // CALL
+            0x15, // ISZERO
+            0x61, // PUSH2 <revert_pc>
+        ]);
+        revert_patches.push(code.len());
+        code.extend_from_slice(&[0x00, 0x00, 0x57]); // JUMPI
+        code.push(0x00); // STOP
+
+        let rev_pc = code.len() as u16;
+        for p in revert_patches {
+            code[p..p + 2].copy_from_slice(&rev_pc.to_be_bytes());
+        }
+        code.extend_from_slice(&[0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd]); // JUMPDEST; REVERT(0,0)
+        code
+    }
+
+    /// Builds a dispatcher contract:
+    /// - `0x11111111` -> sends `0.5 ETH` to CALLER and stops
+    /// - `0xdeadbeef` -> reverts
+    /// - anything else -> stops (no-op)
+    fn build_selector_payout_contract() -> Vec<u8> {
+        let mut code = vec![
+            0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, // selector = CALLDATALOAD(0) >> 224
+            0x80, 0x63, 0x11, 0x11, 0x11, 0x11, 0x14, 0x61, // DUP1; PUSH4 0x11111111; EQ; PUSH2
+        ];
+        let p_pay = code.len();
+        code.extend_from_slice(&[0x00, 0x00, 0x57]); // JUMPI
+        code.extend_from_slice(&[0x63, 0xde, 0xad, 0xbe, 0xef, 0x14, 0x61]); // PUSH4 0xdeadbeef; EQ; PUSH2
+        let p_rev = code.len();
+        code.extend_from_slice(&[0x00, 0x00, 0x57, 0x00]); // JUMPI; STOP
+
+        let pay_pc = code.len() as u16;
+        code[p_pay..p_pay + 2].copy_from_slice(&pay_pc.to_be_bytes());
+        code.push(0x5b); // JUMPDEST
+        let payout: u64 = 500_000_000_000_000_000; // 0.5 ETH
+        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x67]);
+        code.extend_from_slice(&payout.to_be_bytes());
+        code.extend_from_slice(&[0x33, 0x60, 0x00, 0xf1, 0x50, 0x00]); // CALLER; 0; CALL; POP; STOP
+
+        let rev_pc = code.len() as u16;
+        code[p_rev..p_rev + 2].copy_from_slice(&rev_pc.to_be_bytes());
+        code.extend_from_slice(&[0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd]); // JUMPDEST; REVERT(0,0)
+        code
+    }
+
+    fn build_local_ctx(deployments: Vec<Deployment>) -> ConcreteCheckContext {
+        let bytecodes = Arc::new(BytecodeCache::new());
+        let funded = default_concrete_funding();
+        let base = BaseState::build(
+            &[],
+            &BTreeMap::new(),
+            &deployments,
+            &funded,
+            bytecodes.clone(),
+            None,
+        );
+        ConcreteCheckContext {
+            base,
+            contract_codes: Vec::new(),
+            prestate_map: BTreeMap::new(),
+            prestate_raw: BTreeMap::new(),
+            base_tokens: Vec::new(),
+            bytecodes,
+            fork: None,
+            block_number: 18_000_000,
+            block_timestamp: 1_700_000_000,
+            gas_price_wei: 20_000_000_000,
+            gas_per_tx: 10_000_000,
+            step_cap: 1_000_000,
+        }
+    }
+
+    #[test]
+    fn concrete_check_call_profitable_noop_and_revert() {
+        let target = Address::from([0x11u8; 20]);
+        let two_eth = U256::from(2_000_000_000_000_000_000u128);
+        let ctx = build_local_ctx(vec![Deployment {
+            address: target,
+            runtime: Bytes::from(build_selector_payout_contract()),
+            balance: two_eth,
+        }]);
+
+        // 1. Profitable call (`0x11111111` pays 0.5 ETH > 0.1 ETH min_profit_wei).
+        let req_ok: ConcreteCheckInputLine = serde_json::from_value(serde_json::json!({
+            "id": "call_profitable",
+            "min_profit_wei": "100000000000000000",
+            "steps": [
+                {"kind": "call", "target": "0x1111111111111111111111111111111111111111", "calldata_hex": "0x11111111", "value_wei": "0"}
+            ]
+        }))
+        .expect("parse profitable call");
+        let out_ok = eval_concrete_check_line(&ctx, &req_ok);
+        assert!(out_ok.profitable, "expected profitable call: {out_ok:?}");
+        assert!(!out_ok.reverted);
+        assert!(out_ok.error.is_none());
+        let delta: i128 = out_ok.econ_delta_wei.parse().expect("signed delta");
+        assert!(delta > 400_000_000_000_000_000, "delta={delta}");
+
+        // 2. Non-profitable no-op call (`0x22222222` loses gas).
+        let req_noop: ConcreteCheckInputLine = serde_json::from_value(serde_json::json!({
+            "id": "call_noop",
+            "min_profit_wei": "1000000000000000",
+            "steps": [
+                {"kind": "call", "target": "0x1111111111111111111111111111111111111111", "calldata_hex": "0x22222222", "value_wei": "0"}
+            ]
+        }))
+        .expect("parse noop call");
+        let out_noop = eval_concrete_check_line(&ctx, &req_noop);
+        assert!(!out_noop.profitable);
+        assert!(!out_noop.reverted);
+        let noop_delta: i128 = out_noop.econ_delta_wei.parse().expect("signed delta");
+        assert!(noop_delta < 0, "expected negative gas-only delta, got {noop_delta}");
+
+        // 3. Reverting call (`0xdeadbeef`).
+        let req_rev: ConcreteCheckInputLine = serde_json::from_value(serde_json::json!({
+            "id": "call_revert",
+            "min_profit_wei": "1000000000000000",
+            "steps": [
+                {"kind": "call", "target": "0x1111111111111111111111111111111111111111", "calldata_hex": "0xdeadbeef", "value_wei": "0"}
+            ]
+        }))
+        .expect("parse revert call");
+        let out_rev = eval_concrete_check_line(&ctx, &req_rev);
+        assert!(!out_rev.profitable);
+        assert!(out_rev.reverted);
+    }
+
+    #[test]
+    fn concrete_check_nested_splice_recursive_callback() {
+        let outer = Address::from([0x22u8; 20]);
+        let inner = Address::from([0x44u8; 20]);
+        let vault = Address::from([0x55u8; 20]);
+        let two_eth = U256::from(2_000_000_000_000_000_000u128);
+
+        let ctx = build_local_ctx(vec![
+            Deployment {
+                address: outer,
+                runtime: Bytes::from(build_callback_payout_contract(
+                    Some([0xaa, 0xaa, 0xaa, 0xaa]),
+                    500_000_000_000_000_000, // 0.5 ETH
+                )),
+                balance: two_eth,
+            },
+            Deployment {
+                address: inner,
+                runtime: Bytes::from(build_callback_payout_contract(
+                    Some([0xbb, 0xbb, 0xbb, 0xbb]),
+                    250_000_000_000_000_000, // 0.25 ETH
+                )),
+                balance: two_eth,
+            },
+            Deployment {
+                address: vault,
+                runtime: Bytes::from(build_callback_payout_contract(
+                    None,
+                    250_000_000_000_000_000, // 0.25 ETH
+                )),
+                balance: two_eth,
+            },
+        ]);
+
+        // Nested recursive splice: Outer -> stage 0 calls Inner -> stage 1 calls Vault.
+        // Total payout = 0.5 + 0.25 + 0.25 = 1.0 ETH; min_profit_wei = 0.9 ETH requires ALL 3 stages.
+        let req: ConcreteCheckInputLine = serde_json::from_value(serde_json::json!({
+            "id": "nested_splice_recursive",
+            "min_profit_wei": "900000000000000000",
+            "steps": [
+                {
+                    "kind": "splice",
+                    "target": "0x2222222222222222222222222222222222222222",
+                    "calldata_hex": "0x12345678",
+                    "value_wei": "0",
+                    "body": [
+                        {
+                            "kind": "splice",
+                            "target": "0x4444444444444444444444444444444444444444",
+                            "calldata_hex": "0x87654321",
+                            "value_wei": "0",
+                            "body": [
+                                {
+                                    "kind": "call",
+                                    "target": "0x5555555555555555555555555555555555555555",
+                                    "calldata_hex": "0xabcdef01",
+                                    "value_wei": "0"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }))
+        .expect("parse nested splice");
+
+        let out = eval_concrete_check_line(&ctx, &req);
+        assert!(out.profitable, "expected nested splice profitable: {out:?}");
+        assert!(!out.reverted);
+        assert!(out.error.is_none());
+        let delta: i128 = out.econ_delta_wei.parse().expect("signed delta");
+        assert!(
+            delta > 950_000_000_000_000_000,
+            "expected ~1.0 ETH minus gas, got {delta}"
+        );
+    }
+
+    #[test]
+    fn concrete_check_parse_u256_str_variants() {
+        assert_eq!(parse_u256_str("").unwrap(), U256::ZERO);
+        assert_eq!(parse_u256_str("0").unwrap(), U256::ZERO);
+        assert_eq!(parse_u256_str("0x").unwrap(), U256::ZERO);
+        assert_eq!(
+            parse_u256_str("1000000000000000").unwrap(),
+            U256::from(1_000_000_000_000_000u64)
+        );
+        assert_eq!(parse_u256_str("0x10").unwrap(), U256::from(16u64));
+        assert!(parse_u256_str("not_a_number").is_err());
     }
 }
