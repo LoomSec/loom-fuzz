@@ -1189,3 +1189,79 @@ fn graph_export_emits_canonical_loom_graph_v1_schema() {
         );
     }
 }
+
+#[test]
+fn lep_codehash_disk_cache_writes_and_reloads_cleanly() {
+    let cache_dir = std::env::temp_dir().join(format!(
+        "loom_bridge_lep_cache_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    let code = build_cei_reentrancy_bytecode();
+
+    // First load: compiles runtime bytecode and writes `<codehash>.lep` atomically.
+    let u1 = loom_fuzz_bridge::ContractUnit::from_runtime_bytes_cached(
+        0,
+        [0xaa; 20],
+        "victim".to_string(),
+        code.clone(),
+        Some(&cache_dir),
+    )
+    .expect("first cached compile");
+    let lep_file = cache_dir.join(format!("{}.lep", u1.codehash_hex()));
+    assert!(
+        lep_file.is_file(),
+        "expected codehash .lep cache file at {}",
+        lep_file.display()
+    );
+    let mtime1 = std::fs::metadata(&lep_file).unwrap().modified().unwrap();
+
+    // Second load via `AnalysisBundle::load_with_lep_cache`: hits disk cache without rewriting.
+    let b2 = AnalysisBundle::load_with_lep_cache(
+        vec![ContractInput::from_runtime_bytes(code.clone())
+            .with_address([0xaa; 20])
+            .with_role("victim")],
+        vec![],
+        Some(&cache_dir),
+    )
+    .expect("second load from .lep disk cache");
+    assert_eq!(b2.contracts.len(), 1);
+    assert_eq!(b2.contracts[0].codehash, u1.codehash);
+    assert_eq!(b2.contracts[0].runtime_code(), u1.runtime_code());
+    assert_eq!(
+        b2.contracts[0].program.graph().entries.len(),
+        u1.program.graph().entries.len()
+    );
+    let mtime2 = std::fs::metadata(&lep_file).unwrap().modified().unwrap();
+    assert_eq!(mtime1, mtime2, "cache hit must not rewrite .lep file");
+
+    // Also verify flexible `deployment.json` manifest with inline `code_hex` loads via `.lep` cache.
+    let manifest_path = cache_dir.join("deployment.json");
+    let mut code_hex = String::from("0x");
+    for byte in &code {
+        use std::fmt::Write as _;
+        let _ = write!(&mut code_hex, "{byte:02x}");
+    }
+    let manifest_json = serde_json::json!({
+        "contracts": [
+            {
+                "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "code_hex": code_hex,
+                "role": "victim"
+            }
+        ],
+        "links": []
+    });
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest_json).unwrap()).unwrap();
+    let b3 = AnalysisBundle::from_manifest_file_with_lep_cache(&manifest_path, Some(&cache_dir))
+        .expect("manifest with inline code_hex must load via .lep cache");
+    assert_eq!(b3.contracts.len(), 1);
+    assert_eq!(b3.contracts[0].codehash, u1.codehash);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

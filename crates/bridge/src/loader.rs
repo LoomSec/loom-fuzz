@@ -3,18 +3,34 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use loom_evm::bytecode::{parse_hex_bytes, Bytecode};
 use loom_evm::cfg::{self, Program as CfgProgram};
-use loom_evm::corpus::{address_of, parse_address_hex, DeploymentManifest};
+use loom_evm::corpus::{address_of, parse_address_hex, ManifestLink};
 use loom_evm::ep::shard::{read_shard, write_shard};
 use loom_evm::ep::Program as EpProgram;
 use loom_evm::exact::{BuildInput, BuildResult, ExactBuilder};
 use loom_evm::sem::engine::Engine;
+use serde::Deserialize;
 use tiny_keccak::{Hasher, Keccak};
 
 use crate::error::BridgeError;
 use crate::icfg::ExactIcfg;
+
+/// Environment variable configuring the default `.lep` codehash disk cache directory.
+pub const LEP_CACHE_DIR_ENV: &str = "LOOM_LEP_CACHE_DIR";
+
+static LEP_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the default `.lep` disk cache directory from `LOOM_LEP_CACHE_DIR` if set and non-empty.
+pub fn default_lep_cache_dir() -> Option<PathBuf> {
+    std::env::var(LEP_CACHE_DIR_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
 
 /// Input source for one contract in an [`AnalysisBundle`].
 #[derive(Clone, Debug)]
@@ -135,6 +151,45 @@ impl ContractUnit {
     pub fn address_hex(&self) -> String {
         format!("0x{}", encode_hex_no_prefix(&self.address))
     }
+
+    /// Compiles (or reloads from `<lep_cache_dir>/<codehash_hex>.lep`) a single contract unit
+    /// from raw runtime bytecode bytes.
+    pub fn from_runtime_bytes_cached(
+        index: u32,
+        address: [u8; 20],
+        role: String,
+        bytes: Vec<u8>,
+        lep_cache_dir: Option<&Path>,
+    ) -> Result<Self, BridgeError> {
+        load_contract_unit_with_cache(
+            index,
+            ContractInput {
+                address,
+                role,
+                source: ContractSource::RuntimeBytes(bytes),
+            },
+            lep_cache_dir,
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct FlexManifest {
+    #[serde(default)]
+    contracts: Vec<FlexManifestContract>,
+    #[serde(default)]
+    links: Vec<ManifestLink>,
+}
+
+#[derive(Deserialize)]
+struct FlexManifestContract {
+    address: String,
+    #[serde(default)]
+    shard: Option<String>,
+    #[serde(default)]
+    code_hex: Option<String>,
+    #[serde(default)]
+    role: String,
 }
 
 /// Multi-contract analysis bundle ready for LoomQL detection, ICFG distance,
@@ -159,7 +214,19 @@ impl AnalysisBundle {
 
     /// Loads a single contract from a hex file on disk (e.g. `*.bin-runtime`).
     pub fn from_runtime_hex_file(path: &Path) -> Result<Self, BridgeError> {
-        Self::load(vec![ContractInput::from_runtime_hex_path(path)], Vec::new())
+        Self::from_runtime_hex_file_with_lep_cache(path, None)
+    }
+
+    /// Loads a single contract from a hex file on disk using an optional `.lep` codehash disk cache.
+    pub fn from_runtime_hex_file_with_lep_cache(
+        path: &Path,
+        lep_cache_dir: Option<&Path>,
+    ) -> Result<Self, BridgeError> {
+        Self::load_with_lep_cache(
+            vec![ContractInput::from_runtime_hex_path(path)],
+            Vec::new(),
+            lep_cache_dir,
+        )
     }
 
     /// Loads a single contract from in-memory `LOOMEP` (`.lep`) shard bytes.
@@ -172,13 +239,22 @@ impl AnalysisBundle {
         Self::load(vec![ContractInput::from_lep_path(path)], Vec::new())
     }
 
-    /// Loads a multi-contract bundle from a `loom-evm` `DeploymentManifest` JSON file.
+    /// Loads a multi-contract bundle from a `DeploymentManifest` JSON file (honoring `LOOM_LEP_CACHE_DIR`).
     pub fn from_manifest_file(path: &Path) -> Result<Self, BridgeError> {
+        Self::from_manifest_file_with_lep_cache(path, None)
+    }
+
+    /// Loads a multi-contract bundle from a `DeploymentManifest` JSON file using an optional `.lep`
+    /// codehash disk cache. Supports both `shard` file paths (`.lep` / `.hex`) and inline `code_hex`.
+    pub fn from_manifest_file_with_lep_cache(
+        path: &Path,
+        lep_cache_dir: Option<&Path>,
+    ) -> Result<Self, BridgeError> {
         let text = fs::read_to_string(path).map_err(|e| BridgeError::Io {
             path: path.display().to_string(),
             detail: e.to_string(),
         })?;
-        let manifest: DeploymentManifest =
+        let manifest: FlexManifest =
             serde_json::from_str(&text).map_err(|e| BridgeError::Manifest(e.to_string()))?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
 
@@ -190,20 +266,33 @@ impl AnalysisBundle {
             let addr = parse_address_hex(&entry.address).ok_or_else(|| {
                 BridgeError::Manifest(format!("invalid contract address {:?}", entry.address))
             })?;
-            let shard_path = if Path::new(&entry.shard).is_absolute() {
-                PathBuf::from(&entry.shard)
+            let (source, stem) = if let Some(ref shard_ref) = entry.shard {
+                let shard_path = if Path::new(shard_ref).is_absolute() {
+                    PathBuf::from(shard_ref)
+                } else {
+                    base_dir.join(shard_ref)
+                };
+                let stem = shard_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let source = if shard_path.extension().and_then(|e| e.to_str()) == Some("lep") {
+                    ContractSource::LepPath(shard_path)
+                } else {
+                    ContractSource::RuntimeHexPath(shard_path)
+                };
+                (source, stem)
+            } else if let Some(ref code_hex) = entry.code_hex {
+                (
+                    ContractSource::RuntimeHex(code_hex.clone()),
+                    encode_hex_no_prefix(&addr),
+                )
             } else {
-                base_dir.join(&entry.shard)
-            };
-            let stem = shard_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let source = if shard_path.extension().and_then(|e| e.to_str()) == Some("lep") {
-                ContractSource::LepPath(shard_path)
-            } else {
-                ContractSource::RuntimeHexPath(shard_path)
+                return Err(BridgeError::Manifest(format!(
+                    "manifest contract {:?} must specify either `shard` or `code_hex`",
+                    entry.address
+                )));
             };
             inputs.push(ContractInput {
                 address: addr,
@@ -240,11 +329,21 @@ impl AnalysisBundle {
             links.push((from, to));
         }
 
-        Self::load(inputs, links)
+        Self::load_with_lep_cache(inputs, links, lep_cache_dir)
     }
 
-    /// Loads an arbitrary list of contract inputs + explicit directed links.
+    /// Loads an arbitrary list of contract inputs + explicit directed links (honoring `LOOM_LEP_CACHE_DIR`).
     pub fn load(inputs: Vec<ContractInput>, links: Vec<(u32, u32)>) -> Result<Self, BridgeError> {
+        Self::load_with_lep_cache(inputs, links, None)
+    }
+
+    /// Loads contract inputs + directed links using an optional `.lep` codehash disk cache directory
+    /// (falling back to `LOOM_LEP_CACHE_DIR` when `None`).
+    pub fn load_with_lep_cache(
+        inputs: Vec<ContractInput>,
+        links: Vec<(u32, u32)>,
+        lep_cache_dir: Option<&Path>,
+    ) -> Result<Self, BridgeError> {
         let count = inputs.len();
         for &(from, to) in &links {
             if from as usize >= count || to as usize >= count {
@@ -253,7 +352,11 @@ impl AnalysisBundle {
         }
         let mut contracts = Vec::with_capacity(count);
         for (idx, input) in inputs.into_iter().enumerate() {
-            contracts.push(load_contract_unit(idx as u32, input)?);
+            contracts.push(load_contract_unit_with_cache(
+                idx as u32,
+                input,
+                lep_cache_dir,
+            )?);
         }
         Ok(Self { contracts, links })
     }
@@ -274,7 +377,11 @@ impl AnalysisBundle {
     }
 }
 
-fn load_contract_unit(index: u32, input: ContractInput) -> Result<ContractUnit, BridgeError> {
+fn load_contract_unit_with_cache(
+    index: u32,
+    input: ContractInput,
+    lep_cache_dir: Option<&Path>,
+) -> Result<ContractUnit, BridgeError> {
     let (program, runtime_bytes) = match input.source {
         ContractSource::LepBytes(bytes) => {
             let program = read_shard(&bytes).map_err(BridgeError::ShardDecode)?;
@@ -291,12 +398,12 @@ fn load_contract_unit(index: u32, input: ContractInput) -> Result<ContractUnit, 
             (program, code)
         }
         ContractSource::RuntimeBytes(bytes) => {
-            let program = analyze_runtime_bytes(&bytes)?;
+            let program = analyze_runtime_bytes_cached(&bytes, lep_cache_dir)?;
             (program, bytes)
         }
         ContractSource::RuntimeHex(hex) => {
             let bytes = parse_hex_bytes(&hex).map_err(|e| BridgeError::InvalidHex(e.to_string()))?;
-            let program = analyze_runtime_bytes(&bytes)?;
+            let program = analyze_runtime_bytes_cached(&bytes, lep_cache_dir)?;
             (program, bytes)
         }
         ContractSource::RuntimeHexPath(path) => {
@@ -306,7 +413,7 @@ fn load_contract_unit(index: u32, input: ContractInput) -> Result<ContractUnit, 
             })?;
             let bytes =
                 parse_hex_bytes(&text).map_err(|e| BridgeError::InvalidHex(e.to_string()))?;
-            let program = analyze_runtime_bytes(&bytes)?;
+            let program = analyze_runtime_bytes_cached(&bytes, lep_cache_dir)?;
             (program, bytes)
         }
     };
@@ -324,6 +431,44 @@ fn load_contract_unit(index: u32, input: ContractInput) -> Result<ContractUnit, 
         cfg,
         icfg,
     })
+}
+
+/// Compiles runtime bytecode to an `EpProgram` using `<cache_dir>/<codehash_hex>.lep` when
+/// `lep_cache_dir` (or `LOOM_LEP_CACHE_DIR`) is configured. Atomic temp-file + `rename` makes
+/// concurrent workers safe.
+pub(crate) fn analyze_runtime_bytes_cached(
+    bytes: &[u8],
+    lep_cache_dir: Option<&Path>,
+) -> Result<EpProgram, BridgeError> {
+    let effective_dir = lep_cache_dir
+        .map(PathBuf::from)
+        .or_else(default_lep_cache_dir);
+
+    if let Some(ref dir) = effective_dir {
+        let hash_hex = encode_hex_no_prefix(&keccak256(bytes));
+        let cache_path = dir.join(format!("{hash_hex}.lep"));
+        if let Ok(raw) = fs::read(&cache_path) {
+            if let Ok(program) = read_shard(&raw) {
+                return Ok(program);
+            }
+        }
+        let program = analyze_runtime_bytes(bytes)?;
+        if fs::create_dir_all(dir).is_ok() {
+            if let Ok(encoded) = write_shard(&program) {
+                let seq = LEP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp = dir.join(format!(
+                    "{hash_hex}.lep.tmp.{}.{seq:x}",
+                    std::process::id()
+                ));
+                if fs::write(&tmp, encoded).is_ok() {
+                    let _ = fs::rename(&tmp, &cache_path);
+                }
+            }
+        }
+        return Ok(program);
+    }
+
+    analyze_runtime_bytes(bytes)
 }
 
 pub(crate) fn analyze_runtime_bytes(bytes: &[u8]) -> Result<EpProgram, BridgeError> {

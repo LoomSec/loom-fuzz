@@ -692,3 +692,246 @@ fn replay_auto_inherits_poc_fork_metadata_even_with_code() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn eval_cegis_offline_fork_cache_dir_and_lep_cache_dir_end_to_end() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let dir = temp_dir("eval_cegis_offline");
+    let fork_cache = dir.join("fork_cache");
+    let lep_cache = dir.join("lep_cache");
+    let (code, target_pc) = build_two_step_contract();
+    let code_path = dir.join("two_step.hex");
+    let code_hex = bytes_hex(&code);
+    fs::write(&code_path, &code_hex).unwrap();
+
+    let block_num = 18_500_000u64;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback rpc");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop_flag.clone();
+    let code_hex_srv = code_hex.clone();
+
+    let rpc_thread = thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut content_len: Option<usize> = None;
+                    let mut header_end: Option<usize> = None;
+                    loop {
+                        let n = stream.read(&mut tmp).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().ok();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let (Some(he), Some(cl)) = (header_end, content_len) {
+                            if buf.len() >= he + cl {
+                                break;
+                            }
+                        }
+                    }
+                    let body = &buf[header_end.unwrap_or(0)..];
+                    let Ok(req) = serde_json::from_slice::<serde_json::Value>(body) else {
+                        continue;
+                    };
+                    let handle_one = |item: &serde_json::Value| -> serde_json::Value {
+                        let id = item["id"].clone();
+                        let method = item["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "eth_chainId" => serde_json::json!("0x1"),
+                            "eth_getBlockByNumber" => serde_json::json!({
+                                "number": format!("0x{block_num:x}"),
+                                "hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+                                "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                "nonce": "0x0000000000000000",
+                                "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                                "logsBloom": format!("0x{}", "00".repeat(256)),
+                                "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                "stateRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                "miner": "0x0000000000000000000000000000000000000000",
+                                "difficulty": "0x0",
+                                "totalDifficulty": "0x0",
+                                "extraData": "0x",
+                                "size": "0x100",
+                                "gasLimit": "0x1c9c380",
+                                "gasUsed": "0x0",
+                                "timestamp": "0x6553f100",
+                                "transactions": [],
+                                "uncles": [],
+                                "baseFeePerGas": "0x3b9aca00"
+                            }),
+                            // Fork slot 0 == 1 unlocks 1-step `0x22222222(?x0)`!
+                            "eth_getStorageAt" => serde_json::json!(
+                                "0x0000000000000000000000000000000000000000000000000000000000000001"
+                            ),
+                            "eth_getCode" => serde_json::json!(code_hex_srv),
+                            "eth_getBalance" => serde_json::json!("0x56bc75e2d63100000"),
+                            "eth_getTransactionCount" => serde_json::json!("0x1"),
+                            _ => serde_json::json!("0x0"),
+                        };
+                        serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+                    };
+                    let resp_val = if let Some(arr) = req.as_array() {
+                        serde_json::Value::Array(arr.iter().map(handle_one).collect())
+                    } else {
+                        handle_one(&req)
+                    };
+                    let payload = serde_json::to_string(&resp_val).unwrap();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(http.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let goal = serde_json::json!({
+        "kind": "loom_hit",
+        "contract": 0,
+        "selector": "0x22222222",
+        "target_pcs": [target_pc],
+        "family": "access_control"
+    });
+    let req_line = serde_json::json!({
+        "id": "offline_fork_test",
+        "goal": goal,
+        "skeleton": {
+            "goal": goal,
+            "steps": [{
+                "kind": "call",
+                "contract": 0,
+                "selector": "0x22222222",
+                "args": [{ "kind": "hole", "name": "x0" }],
+                "value": { "kind": "uint", "value": "0" }
+            }]
+        }
+    });
+    let payload = format!("{req_line}\n");
+
+    // Phase 1: Online capture populates `fork_cache/block_18500000.json` and `lep_cache/<codehash>.lep`.
+    let mut child1 = Command::new(loom_fuzz_bin())
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .args([
+            "eval-cegis",
+            "--code",
+        ])
+        .arg(&code_path)
+        .args([
+            "--contract-addr",
+            "0x2222222222222222222222222222222222222222",
+            "--fork",
+            "--fork-url",
+            &format!("http://127.0.0.1:{port}"),
+            "--fork-block",
+            &block_num.to_string(),
+            "--fork-cache-dir",
+        ])
+        .arg(&fork_cache)
+        .arg("--lep-cache-dir")
+        .arg(&lep_cache)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn online eval-cegis");
+    child1.stdin.as_mut().unwrap().write_all(payload.as_bytes()).unwrap();
+    let out1 = child1.wait_with_output().expect("wait online eval-cegis");
+    assert!(
+        out1.status.success(),
+        "online eval-cegis failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let res1: serde_json::Value =
+        serde_json::from_slice(&out1.stdout).expect("parse online eval-cegis json");
+    assert_eq!(res1["verdict"], "sat_confirmed");
+    assert_eq!(res1["reward"], 1.0);
+
+    // Shut down mock RPC server completely before offline run!
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = rpc_thread.join();
+
+    // Verify block-keyed fork cache and codehash .lep cache both exist on disk.
+    let block_cache_file = fork_cache.join(format!("block_{block_num}.json"));
+    assert!(
+        block_cache_file.is_file(),
+        "expected block-keyed cache file {}",
+        block_cache_file.display()
+    );
+    let lep_entries: Vec<_> = fs::read_dir(&lep_cache)
+        .expect("read lep_cache")
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("lep"))
+        .collect();
+    assert_eq!(
+        lep_entries.len(),
+        1,
+        "expected exactly 1 cached <codehash>.lep shard in lep_cache"
+    );
+
+    // Phase 2: Air-gapped offline eval-cegis — NO --fork-url, NO BLOCKMACHINE_RPC_URL, NO RPC server!
+    let mut child2 = Command::new(loom_fuzz_bin())
+        .env_remove("BLOCKMACHINE_RPC_URL")
+        .env_remove("BLOCKMACHINE_API_KEY")
+        .args(["eval-cegis", "--code"])
+        .arg(&code_path)
+        .args([
+            "--contract-addr",
+            "0x2222222222222222222222222222222222222222",
+            "--fork",
+            "--fork-block",
+            &block_num.to_string(),
+            "--fork-cache-dir",
+        ])
+        .arg(&fork_cache)
+        .arg("--lep-cache-dir")
+        .arg(&lep_cache)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn offline eval-cegis");
+    child2.stdin.as_mut().unwrap().write_all(payload.as_bytes()).unwrap();
+    let out2 = child2.wait_with_output().expect("wait offline eval-cegis");
+    assert!(
+        out2.status.success(),
+        "offline eval-cegis failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let res2: serde_json::Value =
+        serde_json::from_slice(&out2.stdout).expect("parse offline eval-cegis json");
+    assert_eq!(res2["verdict"], "sat_confirmed");
+    assert_eq!(res2["reward"], 1.0);
+
+    let _ = fs::remove_dir_all(&dir);
+}

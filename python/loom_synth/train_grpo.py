@@ -52,17 +52,49 @@ def compute_grpo_advantages(rewards: Sequence[float], eps: float = 1e-6) -> list
     return [(r - mean) / (std + eps) for r in rewards]
 
 
-def build_eval_cegis_command(loom_fuzz_bin: Path, item: dict[str, Any]) -> list[str]:
-    """Builds Rust `loom-fuzz eval-cegis` CLI command for single- or multi-contract tasks."""
+def build_eval_cegis_command(
+    loom_fuzz_bin: Path,
+    item: dict[str, Any],
+    *,
+    fork_cache_dir: Path | None = None,
+    lep_cache_dir: Path | None = None,
+    default_rpc_url: str | None = None,
+    manifest_base_dir: Path | None = None,
+) -> list[str]:
+    """Builds Rust `loom-fuzz eval-cegis` CLI command supporting both offline-cached and live-RPC GRPO.
+
+    Never requires `item["rpc_url"]`: when `fork_block` is present, always emits
+    `--fork --fork-block <blk>` plus `--fork-cache-dir` / `--lep-cache-dir` so Colab GRPO
+    runs 100% offline from Machine A's `block_<N>.json` disk cache!
+    """
     eval_cmd = [str(loom_fuzz_bin), "eval-cegis"]
+    has_manifest = False
     if item.get("manifest_path"):
-        eval_cmd += ["--manifest", str(item["manifest_path"])]
+        mp = Path(str(item["manifest_path"]))
+        if not mp.is_absolute() and not mp.is_file() and manifest_base_dir is not None:
+            candidate = manifest_base_dir / mp
+            if candidate.is_file() or not mp.exists():
+                mp = candidate
+        eval_cmd += ["--manifest", str(mp)]
+        has_manifest = True
     elif item.get("lep_path"):
         eval_cmd += ["--shard", str(item["lep_path"])]
-    if item.get("address"):
+    if item.get("address") and not has_manifest:
         eval_cmd += ["--contract-addr", str(item["address"])]
-    if item.get("rpc_url") and item.get("fork_block"):
-        eval_cmd += ["--fork-url", str(item["rpc_url"]), "--fork-block", str(item["fork_block"])]
+
+    fork_block = item.get("fork_block")
+    eff_rpc = item.get("rpc_url") or default_rpc_url
+    eff_fork_cache = fork_cache_dir or (Path(item["fork_cache_dir"]) if item.get("fork_cache_dir") else None)
+    eff_lep_cache = lep_cache_dir or (Path(item["lep_cache_dir"]) if item.get("lep_cache_dir") else None)
+
+    if fork_block is not None:
+        eval_cmd += ["--fork", "--fork-block", str(fork_block)]
+        if eff_rpc:
+            eval_cmd += ["--fork-url", str(eff_rpc)]
+    if eff_fork_cache is not None:
+        eval_cmd += ["--fork-cache-dir", str(eff_fork_cache)]
+    if eff_lep_cache is not None:
+        eval_cmd += ["--lep-cache-dir", str(eff_lep_cache)]
     return eval_cmd
 
 
@@ -114,6 +146,9 @@ def train_grpo(
     preset: str = DEFAULT_PRESET,
     resume_from: Path | None = None,
     auto_resume: bool = False,
+    fork_cache_dir: Path | None = None,
+    lep_cache_dir: Path | None = None,
+    rpc_url: str | None = None,
     group_size: int = 8,
     epochs: int = 1,
     lr_lora: float = 5e-6,
@@ -199,7 +234,14 @@ def train_grpo(
             if not prop.skeletons:
                 continue
 
-            eval_cmd = build_eval_cegis_command(loom_fuzz_bin, item)
+            eval_cmd = build_eval_cegis_command(
+                loom_fuzz_bin,
+                item,
+                fork_cache_dir=fork_cache_dir,
+                lep_cache_dir=lep_cache_dir,
+                default_rpc_url=rpc_url,
+                manifest_base_dir=corpus_jsonl.parent,
+            )
             reqs = [
                 EvalCegisRequest(id=f"s{i}", skeleton=sk, goal=goal)
                 for i, sk in enumerate(prop.skeletons)
@@ -312,6 +354,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--preset", type=str, choices=tuple(PRESETS), default=DEFAULT_PRESET)
     p.add_argument("--resume", type=Path, default=None)
     p.add_argument("--auto-resume", action="store_true", help="Resume from latest ckpt-* in --out if present")
+    p.add_argument("--fork-cache-dir", type=Path, default=None, help="Offline block_<N>.json fork cache directory")
+    p.add_argument("--lep-cache-dir", type=Path, default=None, help="Codehash .lep cache directory")
+    p.add_argument("--rpc-url", type=str, default=None, help="Optional live RPC URL override (not needed offline)")
     p.add_argument("--group-size", type=int, default=8, help="GRPO group rollout count G (default: 8)")
     p.add_argument("--epochs", type=int, default=1)
     p.add_argument("--lr-lora", type=float, default=5e-6)
@@ -334,6 +379,9 @@ def main() -> None:
         preset=args.preset,
         resume_from=args.resume,
         auto_resume=args.auto_resume,
+        fork_cache_dir=args.fork_cache_dir,
+        lep_cache_dir=args.lep_cache_dir,
+        rpc_url=args.rpc_url,
         group_size=args.group_size,
         epochs=args.epochs,
         lr_lora=args.lr_lora,

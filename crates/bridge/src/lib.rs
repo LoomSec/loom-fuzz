@@ -59,7 +59,8 @@ pub use icfg::{
     InternalCallEdge, LoopSummary,
 };
 pub use loader::{
-    build_exact_cfg, AnalysisBundle, ContractInput, ContractSource, ContractUnit,
+    build_exact_cfg, default_lep_cache_dir, AnalysisBundle, ContractInput, ContractSource,
+    ContractUnit, LEP_CACHE_DIR_ENV,
 };
 pub use operator::{
     extract_contract_operators, extract_contract_operators_with_options, extract_entry_operators,

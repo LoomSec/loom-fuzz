@@ -560,12 +560,32 @@ def test_grpo_advantages_and_zero_variance_fp_protection() -> None:
     assert all(a < 0.0 for a in adv[1:])
     assert abs(sum(adv)) < 1e-5
 
-    cmd = build_eval_cegis_command(
+    # Live RPC mode: includes --fork --fork-block --fork-url.
+    cmd_live = build_eval_cegis_command(
         Path("target/release/loom-fuzz"),
         {"address": "0x1234", "rpc_url": "http://127.0.0.1:8545", "fork_block": 19000000},
     )
-    assert cmd[:2] == ["target/release/loom-fuzz", "eval-cegis"]
-    assert "--fork-url" in cmd and "--fork-block" in cmd
+    assert cmd_live[:2] == ["target/release/loom-fuzz", "eval-cegis"]
+    assert "--fork" in cmd_live and "--fork-url" in cmd_live and "--fork-block" in cmd_live
+
+    # Offline Colab mode: NO rpc_url required! Uses --manifest + --fork + --fork-block + --fork-cache-dir + --lep-cache-dir.
+    cmd_offline = build_eval_cegis_command(
+        Path("/drive/bin/loom-fuzz"),
+        {
+            "address": "0x1234",
+            "manifest_path": "manifests/sample_1.json",
+            "fork_block": 18500000,
+        },
+        fork_cache_dir=Path("/drive/fork_cache"),
+        lep_cache_dir=Path("/drive/lep_cache"),
+        manifest_base_dir=Path("/drive"),
+    )
+    assert "--fork-url" not in cmd_offline
+    assert "--contract-addr" not in cmd_offline
+    assert "--manifest" in cmd_offline and "/drive/manifests/sample_1.json" in cmd_offline
+    assert "--fork" in cmd_offline and "--fork-block" in cmd_offline and "18500000" in cmd_offline
+    assert "--fork-cache-dir" in cmd_offline and "/drive/fork_cache" in cmd_offline
+    assert "--lep-cache-dir" in cmd_offline and "/drive/lep_cache" in cmd_offline
 
 
 def test_eval_cegis_jsonl_batch_protocol(tmp_path: Path) -> None:
@@ -605,6 +625,8 @@ def test_colab_notebook_4_phase_plan_and_all_module_syntax_valid() -> None:
     assert "smoke-3b-l4" in full_src
     assert "prod-7b-a100" in full_src
     assert "--auto-resume" in full_src
+    assert "--fork-cache-dir" in full_src
+    assert "--lep-cache-dir" in full_src
     assert "runtime.unassign()" in full_src
     assert "--dtype fp8" in full_src
 

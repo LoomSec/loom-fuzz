@@ -1467,3 +1467,197 @@ fn concolic_solves_solidity_guard_boundary_router_with_dynamic_bytes_and_mapping
     assert_eq!(model.holes.get("nonce"), Some(&U256::from(0x42u64)));
     assert!(*model.holes.get("amount").unwrap() < U256::from(1000u64));
 }
+
+/// 11. Block-keyed `ForkDb` (`block_<N>.json`) flushes automatically on `Drop`, persists full
+///     block header + accounts + code + storage, and reloads 100% OFFLINE (zero HTTP RPC).
+#[test]
+fn fork_db_block_keyed_flush_on_drop_and_true_offline_reload() {
+    use loom_fuzz_cegis::{ForkConfig, ForkDb};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let cache_dir = std::env::temp_dir().join(format!(
+        "loom_cegis_fork_offline_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    let block_num = 18_500_000u64;
+    let block_ts = 1_699_000_000u64;
+    let block_basefee = 20_000_000_000u64; // 20 gwei
+    let target_addr = addr(0xab);
+    let slot0 = U256::ZERO;
+    let expected_val = U256::from(0xCAFE_BABEu64);
+    let expected_code = vec![0x60u8, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+    let code_hex_srv = format!("0x{}", alloy_primitives::hex::encode(&expected_code));
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback rpc");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop.clone();
+
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut content_len: Option<usize> = None;
+                    let mut header_end: Option<usize> = None;
+                    loop {
+                        let n = stream.read(&mut tmp).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().ok();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let (Some(he), Some(cl)) = (header_end, content_len) {
+                            if buf.len() >= he + cl {
+                                break;
+                            }
+                        }
+                    }
+                    let body = &buf[header_end.unwrap_or(0)..];
+                    let Ok(req) = serde_json::from_slice::<serde_json::Value>(body) else {
+                        continue;
+                    };
+                    let handle_one = |item: &serde_json::Value| -> serde_json::Value {
+                        let id = item["id"].clone();
+                        let method = item["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "eth_chainId" => serde_json::json!("0x1"),
+                            "eth_getBlockByNumber" => serde_json::json!({
+                                "number": format!("0x{block_num:x}"),
+                                "hash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+                                "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                "nonce": "0x0000000000000000",
+                                "sha3Uncles": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+                                "logsBloom": format!("0x{}", "00".repeat(256)),
+                                "transactionsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                "stateRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                "receiptsRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421",
+                                "miner": "0x0000000000000000000000000000000000000000",
+                                "difficulty": "0x0",
+                                "totalDifficulty": "0x0",
+                                "extraData": "0x",
+                                "size": "0x100",
+                                "gasLimit": "0x1c9c380",
+                                "gasUsed": "0x0",
+                                "timestamp": format!("0x{block_ts:x}"),
+                                "transactions": [],
+                                "uncles": [],
+                                "baseFeePerGas": format!("0x{block_basefee:x}")
+                            }),
+                            "eth_getStorageAt" => serde_json::json!(format!(
+                                "0x{:064x}",
+                                expected_val
+                            )),
+                            "eth_getCode" => serde_json::json!(code_hex_srv),
+                            "eth_getBalance" => serde_json::json!("0xde0b6b3a7640000"),
+                            "eth_getTransactionCount" => serde_json::json!("0x7"),
+                            _ => serde_json::json!("0x0"),
+                        };
+                        serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+                    };
+                    let resp_val = if let Some(arr) = req.as_array() {
+                        serde_json::Value::Array(arr.iter().map(handle_one).collect())
+                    } else {
+                        handle_one(&req)
+                    };
+                    let payload = serde_json::to_string(&resp_val).unwrap();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(http.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Phase 1: Online fetch + automatic flush on Drop (no explicit flush call!).
+    {
+        let cfg = ForkConfig {
+            rpc_url: format!("http://127.0.0.1:{port}"),
+            block_number: block_num,
+            api_key: None,
+            disk_cache_dir: Some(cache_dir.clone()),
+        };
+        let fdb = ForkDb::shared(&cfg, Arc::new(BytecodeCache::new())).expect("online ForkDb");
+        assert!(!fdb.is_offline());
+        assert_eq!(fdb.pinned().number, block_num);
+        assert_eq!(fdb.pinned().timestamp, block_ts);
+        assert_eq!(fdb.basefee(), block_basefee);
+        let acc = fdb.get_basic(target_addr).unwrap().expect("account");
+        assert_eq!(acc.nonce, 7);
+        assert_eq!(acc.balance, U256::from(1_000_000_000_000_000_000u128));
+        assert_eq!(fdb.get_code(target_addr), expected_code);
+        assert_eq!(fdb.get_storage(target_addr, slot0).unwrap(), expected_val);
+        // Drop triggers `Drop for ForkDb` -> atomic flush to `block_18500000.json`!
+    }
+
+    // Shut down the mock RPC server completely to guarantee 100% air-gapped offline reload!
+    stop.store(true, Ordering::SeqCst);
+    let _ = srv.join();
+
+    let expected_file = ForkDb::disk_cache_path(&cache_dir, block_num);
+    assert!(
+        expected_file.is_file(),
+        "Drop must flush block-keyed cache file {}",
+        expected_file.display()
+    );
+    assert!(std::fs::metadata(&expected_file).unwrap().len() > 50);
+
+    // Phase 2: Pure offline reload with NO RPC URL and NO running network server!
+    let offline_db =
+        ForkDb::open_offline(&cache_dir, block_num, Arc::new(BytecodeCache::new()))
+            .expect("offline ForkDb must open purely from block_<N>.json");
+    assert!(offline_db.is_offline());
+    assert_eq!(offline_db.pinned().number, block_num);
+    assert_eq!(offline_db.pinned().timestamp, block_ts);
+    assert_eq!(offline_db.chain_id(), 1);
+    assert_eq!(offline_db.basefee(), block_basefee);
+    let off_acc = offline_db
+        .get_basic(target_addr)
+        .unwrap()
+        .expect("cached account offline");
+    assert_eq!(off_acc.nonce, 7);
+    assert_eq!(off_acc.balance, U256::from(1_000_000_000_000_000_000u128));
+    assert_eq!(offline_db.get_code(target_addr), expected_code);
+    assert_eq!(
+        offline_db.get_storage(target_addr, slot0).unwrap(),
+        expected_val
+    );
+    // Uncached slot in offline mode returns 0 cleanly without network access.
+    assert_eq!(
+        offline_db.get_storage(target_addr, U256::from(99u64)).unwrap(),
+        U256::ZERO
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

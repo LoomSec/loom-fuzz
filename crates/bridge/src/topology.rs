@@ -16,6 +16,7 @@
 //! multi-contract [`AnalysisBundle`] with proxy/diamond `links` automatically populated.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
 
 use loom_evm::bytecode::Bytecode;
 use loom_evm::cfg::Program as CfgProgram;
@@ -27,7 +28,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::BridgeError;
 use crate::icfg::ExactIcfg;
-use crate::loader::{analyze_runtime_bytes, build_exact_cfg, keccak256, AnalysisBundle, ContractUnit};
+use crate::loader::{
+    analyze_runtime_bytes_cached, build_exact_cfg, keccak256, AnalysisBundle, ContractUnit,
+};
 use crate::raw_dep::{classify_slot_term, SlotRoot};
 
 /// EIP-1967 implementation slot: `bytes32(uint256(keccak256('eip1967.proxy.implementation')) - 1)`.
@@ -96,6 +99,9 @@ pub struct TopologyConfig {
     pub probe_push20_addresses: bool,
     /// Probe interacting contract addresses from `StateFetcher::recent_log_addresses` (default: true).
     pub probe_logs: bool,
+    /// Optional `.lep` codehash disk cache directory (falls back to `LOOM_LEP_CACHE_DIR`).
+    #[serde(default)]
+    pub lep_cache_dir: Option<PathBuf>,
 }
 
 impl Default for TopologyConfig {
@@ -107,6 +113,7 @@ impl Default for TopologyConfig {
             probe_lep_scalar_slots: true,
             probe_push20_addresses: true,
             probe_logs: true,
+            lep_cache_dir: None,
         }
     }
 }
@@ -155,6 +162,7 @@ struct CompiledTemplate {
 struct TopologyBuilder<'a, F: StateFetcher> {
     fetcher: &'a F,
     max_contracts: usize,
+    lep_cache_dir: Option<PathBuf>,
     addr_to_idx: BTreeMap<[u8; 20], u32>,
     compiled_cache: BTreeMap<[u8; 32], CompiledTemplate>,
     units: Vec<ContractUnit>,
@@ -165,10 +173,11 @@ struct TopologyBuilder<'a, F: StateFetcher> {
 }
 
 impl<'a, F: StateFetcher> TopologyBuilder<'a, F> {
-    fn new(fetcher: &'a F, max_contracts: usize) -> Self {
+    fn new(fetcher: &'a F, max_contracts: usize, lep_cache_dir: Option<PathBuf>) -> Self {
         Self {
             fetcher,
             max_contracts,
+            lep_cache_dir,
             addr_to_idx: BTreeMap::new(),
             compiled_cache: BTreeMap::new(),
             units: Vec::new(),
@@ -210,7 +219,7 @@ impl<'a, F: StateFetcher> TopologyBuilder<'a, F> {
 
         let codehash = keccak256(&code);
         if let std::collections::btree_map::Entry::Vacant(e) = self.compiled_cache.entry(codehash) {
-            let program = analyze_runtime_bytes(&code)?;
+            let program = analyze_runtime_bytes_cached(&code, self.lep_cache_dir.as_deref())?;
             let exact_cfg = build_exact_cfg(&code)?;
             let icfg = ExactIcfg::from_cfg(&exact_cfg, code.len());
             e.insert(CompiledTemplate {
@@ -261,7 +270,7 @@ pub fn discover_topology<F: StateFetcher>(
     cfg: &TopologyConfig,
 ) -> Result<ClosedTopology, BridgeError> {
     let max_contracts = cfg.max_contracts.max(seeds.len().max(1));
-    let mut b = TopologyBuilder::new(fetcher, max_contracts);
+    let mut b = TopologyBuilder::new(fetcher, max_contracts, cfg.lep_cache_dir.clone());
 
     for (addr, role) in seeds {
         let label = if role.is_empty() {

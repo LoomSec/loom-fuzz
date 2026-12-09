@@ -6,36 +6,46 @@ standard library (zero `pip install` required!), while also integrating cleanly 
 `loom_synth.harvest_archive` when imported inside the `loom_synth` package.
 
 Capabilities:
-  1. `--probe`: <5s RPC capability check (chainId, latest block, `eth_getStorageAt` /
-     `eth_getLogs` latency, `debug_traceBlockByNumber` callTracer vs `trace_block`).
-  2. Resumable block-range value-extracting multi-contract harvester:
-       - Scans blocks via Geth/Reth `debug_traceBlockByNumber(callTracer)` or
-         Erigon/Nethermind/Parity `trace_block` (auto-detected or `--tracer`).
-       - Filters multi-contract (`>= 2` distinct contracts) transactions with net positive
-         ETH / WETH / USDC / USDT / DAI / WBTC gain (call-tree ETH deltas + receipt ERC-20
-         `Transfer` logs).
+  1. `--probe`: Fast RPC capability check (`15s` timeout, `Transfer`-filtered `eth_getLogs`
+     so dense Erigon blocks return in ~45ms) reporting chainId, latest block, latencies,
+     and `debug_traceBlockByNumber` (`callTracer`) vs `trace_block` support.
+  2. Resumable Multi-Contract Value-Extracting Harvester (`--workers N`, `--lep-cache-dir`,
+     `--fork-cache-dir`, `--max-bundle-contracts`):
+       - Parses Geth/Reth `debug_traceBlockByNumber(callTracer)` or Erigon/Nethermind/Parity
+         `trace_block`.
+       - Enforces **Strict Zero-Altcoin-Spend Conservation**: tracks net ERC-20 deltas across
+         EVERY token in receipt `Transfer` logs and accepts a tx ONLY if `net_delta[T] >= 0`
+         for EVERY touched ERC-20 token `T` (eliminating 100% of normal swaps / Permit2 sells)
+         AND zero net ETH+WETH principal is spent AND strictly positive blue-chip numeraire
+         gain (`ETH/WETH/USDC/USDT/DAI/WBTC`, net of gas) is achieved.
+       - Builds a real multi-contract `DeploymentManifest` (`deployment.json`) directly from
+         ALL unique protocol contracts executed in the call tree (preserving `DELEGATECALL`
+         proxy->impl links, caching `eth_getCode` at `B - 1` into deduplicated `code_cache/`),
+         avoiding slow `--auto-topology` RPC storms.
        - Enforces `QuarantineIndex` (DeFiHackLabs addresses, deployers, codehashes, 1-hop
-         peers) both pre-export and post-`export-graph --auto-topology`.
-       - Snaps strictly to `fork_block = B - 1`, runs `loom-fuzz export-graph --auto-topology`,
-         mechanically abstracts the real multi-contract call tree (lifting callback re-entry
-         into `splice(...)`) into a symbolic-hole λ_EVM skeleton σ*, verifies EVERY sample
-         through `loom-fuzz eval-cegis --fork --fork-block <B-1>` (keeping ONLY `sat_confirmed`),
-         and generates paired CEGIS repair records by ablating 1 step/splice and capturing
-         the real `MinimalUnsatCore` from `eval-cegis`.
-       - Streams resumable `sft_train.jsonl`, `grpo_tasks.jsonl`, `checkpoint.json` and
-         supports `--pack-tarball <bundle.tar.gz>` for offline transfer to Google Drive / Colab.
+         peers) both pre-export and post-`export-graph`.
+       - Snaps strictly to `fork_block = B - 1`, exports `loom-graph@1` via `--manifest`,
+         lifts the call tree (including callback re-entry -> `splice(...)`) into λ_EVM σ*,
+         and runs a **SINGLE batched `loom-fuzz eval-cegis`** evaluating BOTH σ* and ablated
+         CEGIS-repair candidates in one process (keeping ONLY `sat_confirmed` + real
+         `MinimalUnsatCore` repairs).
+       - Packs a self-contained offline Colab transfer bundle (`--pack-tarball`) containing
+         `sft_train.jsonl`, `grpo_tasks.jsonl`, `checkpoint.json`, `fork_cache/`,
+         `lep_cache/`, `manifests/`, `code_cache/`, SHA-256 `bundle_manifest.json`, and
+         optional `bin/loom-fuzz`.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
 import re
 import subprocess
-import sys
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -49,13 +59,17 @@ from typing import Any, Sequence
 
 TRANSFER_TOPIC0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 WETH_MAINNET = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+USDC_MAINNET = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+USDT_MAINNET = "0xdac17f958d2ee523a2206206994597c13d831ec7"
+DAI_MAINNET = "0x6b175474e89094c44da98b954eedeac495271d0f"
+WBTC_MAINNET = "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
 
 TRACKED_ERC20_TOKENS: dict[str, tuple[str, int]] = {
-    "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2": ("WETH", 18),
-    "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": ("USDC", 6),
-    "0xdac17f958d2ee523a2206206994597c13d831ec7": ("USDT", 6),
-    "0x6b175474e89094c44da98b954eedeac495271d0f": ("DAI", 18),
-    "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599": ("WBTC", 8),
+    WETH_MAINNET: ("WETH", 18),
+    USDC_MAINNET: ("USDC", 6),
+    USDT_MAINNET: ("USDT", 6),
+    DAI_MAINNET: ("DAI", 18),
+    WBTC_MAINNET: ("WBTC", 8),
 }
 
 _ADDR_RE = re.compile(r"^0x[0-9a-f]{40}$")
@@ -268,7 +282,7 @@ def check_exported_graph_dict_quarantine(quarantine: Any, graph_dict: dict[str, 
 
 
 # =========================================================================
-# 1. Zero-Dependency JSON-RPC Client & `--probe` Capability Check
+# 1. Zero-Dependency Thread-Safe JSON-RPC Client & `--probe` Capability Check
 # =========================================================================
 
 
@@ -277,13 +291,14 @@ class RpcError(RuntimeError):
 
 
 class RpcClient:
-    """Minimal stdlib JSON-RPC 2.0 client (bypasses proxy automatically for loopback)."""
+    """Minimal thread-safe stdlib JSON-RPC 2.0 client (bypasses proxy automatically for loopback)."""
 
     def __init__(self, rpc_url: str, api_key: str | None = None, timeout_secs: float = 30.0) -> None:
         self.rpc_url = rpc_url
         self.api_key = api_key
         self.timeout_secs = timeout_secs
         self._req_id = 0
+        self._id_lock = threading.Lock()
         self._is_loopback = any(h in rpc_url for h in ("127.0.0.1", "localhost", "[::1]"))
         self._opener = (
             urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -292,9 +307,11 @@ class RpcClient:
         )
 
     def call(self, method: str, params: list[Any], timeout_secs: float | None = None) -> Any:
-        self._req_id += 1
+        with self._id_lock:
+            self._req_id += 1
+            rid = self._req_id
         payload = json.dumps(
-            {"jsonrpc": "2.0", "id": self._req_id, "method": method, "params": params}
+            {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
         ).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.api_key:
@@ -329,19 +346,31 @@ class ProbeReport:
     recommended_tracer: str  # "geth" | "parity" | "none"
 
 
-def probe_archive_node(rpc: RpcClient, probe_block: int | None = None) -> ProbeReport:
-    """Probes an archive RPC node in <5s for chainId, latencies, and tracer support."""
-    chain_id = _hex_to_int(rpc.call("eth_chainId", [], timeout_secs=5.0))
-    latest_block = _hex_to_int(rpc.call("eth_blockNumber", [], timeout_secs=5.0))
+def probe_archive_node(
+    rpc: RpcClient,
+    probe_block: int | None = None,
+    timeout_secs: float = 15.0,
+) -> ProbeReport:
+    """Probes an archive RPC node for chainId, latencies, and tracer support.
+
+    Uses `topics: [TRANSFER_TOPIC0]` for `eth_getLogs` and a `15s` timeout so dense
+    Erigon 3.x blocks respond reliably in ~45ms without false timeouts.
+    """
+    chain_id = _hex_to_int(rpc.call("eth_chainId", [], timeout_secs=timeout_secs))
+    latest_block = _hex_to_int(rpc.call("eth_blockNumber", [], timeout_secs=timeout_secs))
     blk = probe_block if probe_block is not None else max(1, latest_block - 1)
     blk_hex = hex(blk)
 
     t0 = time.perf_counter()
-    rpc.call("eth_getStorageAt", [WETH_MAINNET, "0x0", blk_hex], timeout_secs=5.0)
+    rpc.call("eth_getStorageAt", [WETH_MAINNET, "0x0", blk_hex], timeout_secs=timeout_secs)
     storage_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     t0 = time.perf_counter()
-    rpc.call("eth_getLogs", [{"fromBlock": blk_hex, "toBlock": blk_hex}], timeout_secs=5.0)
+    rpc.call(
+        "eth_getLogs",
+        [{"fromBlock": blk_hex, "toBlock": blk_hex, "topics": [TRANSFER_TOPIC0]}],
+        timeout_secs=timeout_secs,
+    )
     logs_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     geth_ok = False
@@ -352,7 +381,7 @@ def probe_archive_node(rpc: RpcClient, probe_block: int | None = None) -> ProbeR
         res = rpc.call(
             "debug_traceBlockByNumber",
             [blk_hex, {"tracer": "callTracer"}],
-            timeout_secs=5.0,
+            timeout_secs=timeout_secs,
         )
         geth_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         geth_ok = isinstance(res, list)
@@ -364,7 +393,7 @@ def probe_archive_node(rpc: RpcClient, probe_block: int | None = None) -> ProbeR
     parity_err: str | None = None
     try:
         t0 = time.perf_counter()
-        res = rpc.call("trace_block", [blk_hex], timeout_secs=5.0)
+        res = rpc.call("trace_block", [blk_hex], timeout_secs=timeout_secs)
         parity_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         parity_ok = isinstance(res, list)
     except Exception as exc:
@@ -464,7 +493,7 @@ def parse_parity_trace_block(block_number: int, traces: list[dict[str, Any]]) ->
             continue
         tx_hash = tr.get("transactionHash")
         if not tx_hash:
-            continue  # block reward / uncle reward trace
+            continue
         h = str(tx_hash).lower()
         if h not in by_tx:
             by_tx[h] = []
@@ -537,7 +566,6 @@ def collect_distinct_contracts(frame: CallFrame) -> list[str]:
 
     def walk(f: CallFrame) -> None:
         if f.callee and f.callee not in _PRECOMPILES and f.callee not in seen:
-            # Count callee as a contract when called with calldata or having child calls.
             if (f.selector is not None) or f.children or f.call_type in ("DELEGATECALL", "STATICCALL", "CALLCODE"):
                 seen.add(f.callee)
                 ordered.append(f.callee)
@@ -565,7 +593,7 @@ def collect_all_touched_addresses(tx: TxTrace) -> set[str]:
 
 
 # =========================================================================
-# 3. Value-Extraction Filter (ETH Call Deltas + Receipt ERC-20 Transfers)
+# 3. Strict Zero-Altcoin-Spend Value-Extraction Filter
 # =========================================================================
 
 
@@ -574,7 +602,8 @@ class ValueExtractionResult:
     distinct_contracts: tuple[str, ...]
     coalition: tuple[str, ...]
     eth_delta_wei: int
-    token_deltas: dict[str, int]
+    token_deltas: dict[str, int]  # blue-chip symbol -> signed delta
+    all_token_deltas: dict[str, int]  # EVERY ERC-20 address -> signed delta
     is_multi_contract_value_extracting: bool
 
 
@@ -593,47 +622,58 @@ def analyze_tx_value_extraction(
     tx: TxTrace,
     receipt: dict[str, Any] | None = None,
     min_contracts: int = 2,
+    min_profit_wei: int = 10**15,
     tracked_tokens: dict[str, tuple[str, int]] = TRACKED_ERC20_TOKENS,
 ) -> ValueExtractionResult:
-    """Computes net ETH + major ERC-20 deltas for the tx sender / entry-contract coalition."""
+    """Strict Zero-Altcoin-Spend conservation filter for atomic value extraction.
+
+    Tracks net ERC-20 balance deltas across EVERY token address in ALL `Transfer` logs:
+      (a) `net_delta[token] >= 0` for EVERY touched ERC-20 token (zero pre-owned altcoin
+          inventory spent — eliminates 100% of normal swaps / Permit2 sells!),
+      (b) Zero net ETH+WETH principal spent (`eth_call_value_delta + weth_delta >= 0`), AND
+      (c) Strictly positive blue-chip numeraire gain (`ETH`/`WETH`/`USDC`/`USDT`/`DAI`/`WBTC`,
+          net of gas, above `min_profit_wei` for 18-decimal assets).
+    """
     contracts = tuple(collect_distinct_contracts(tx.root))
     if tx.root.reverted:
-        return ValueExtractionResult(contracts, (tx.tx_sender,), 0, {}, False)
+        return ValueExtractionResult(contracts, (tx.tx_sender,), 0, {}, {}, False)
 
-    # Coalition = EOA sender (and top-level attacker contract if sender is calling its own helper).
+    # Coalition = EOA sender (+ top-level attacker contract bot if orchestrating internal calls).
     coalition_set: set[str] = {tx.tx_sender}
     if tx.root.callee and tx.root.callee not in _PRECOMPILES and len(tx.root.children) >= 2:
-        # Include attacker helper contract when it orchestrates >=2 internal protocol calls.
         coalition_set.add(tx.root.callee)
 
-    eth_delta = 0
+    eth_call_value_delta = 0
 
     def walk_eth(f: CallFrame) -> None:
-        nonlocal eth_delta
+        nonlocal eth_call_value_delta
         if f.reverted:
             return
         if f.value_wei > 0 and f.call_type != "DELEGATECALL":
             in_coal = f.callee in coalition_set
             out_coal = f.caller in coalition_set
             if in_coal and not out_coal:
-                eth_delta += f.value_wei
+                eth_call_value_delta += f.value_wei
             elif out_coal and not in_coal:
-                eth_delta -= f.value_wei
+                eth_call_value_delta -= f.value_wei
         for ch in f.children:
             walk_eth(ch)
 
     walk_eth(tx.root)
 
-    token_deltas: dict[str, int] = {}
+    gas_cost_wei = 0
+    all_token_deltas: dict[str, int] = {}
+    bluechip_deltas: dict[str, int] = {}
+
     if receipt:
         gas_used = _hex_to_int(receipt.get("gasUsed"))
         eff_price = _hex_to_int(receipt.get("effectiveGasPrice") or receipt.get("gasPrice"))
-        eth_delta -= gas_used * eff_price
+        gas_cost_wei = gas_used * eff_price
         for lg in receipt.get("logs") or []:
             if not isinstance(lg, dict):
                 continue
             token_addr = _norm_addr(lg.get("address"))
-            if not token_addr or token_addr not in tracked_tokens:
+            if not token_addr:
                 continue
             topics = lg.get("topics") or []
             if len(topics) < 3 or str(topics[0]).lower() != TRANSFER_TOPIC0:
@@ -643,27 +683,228 @@ def analyze_tx_value_extraction(
             amt = _hex_to_int(lg.get("data"))
             if amt <= 0:
                 continue
-            sym = tracked_tokens[token_addr][0]
             in_c = dst in coalition_set
             out_c = src in coalition_set
             if in_c and not out_c:
-                token_deltas[sym] = token_deltas.get(sym, 0) + amt
+                all_token_deltas[token_addr] = all_token_deltas.get(token_addr, 0) + amt
             elif out_c and not in_c:
-                token_deltas[sym] = token_deltas.get(sym, 0) - amt
+                all_token_deltas[token_addr] = all_token_deltas.get(token_addr, 0) - amt
 
-    net_positive = (eth_delta > 0) or any(delta > 0 for delta in token_deltas.values())
-    qualifies = (len(contracts) >= min_contracts) and net_positive
+    for t_addr, delta in all_token_deltas.items():
+        if t_addr in tracked_tokens and delta != 0:
+            sym = tracked_tokens[t_addr][0]
+            bluechip_deltas[sym] = bluechip_deltas.get(sym, 0) + delta
+
+    eth_delta_wei = eth_call_value_delta - gas_cost_wei
+    weth_delta = bluechip_deltas.get("WETH", 0)
+
+    # (a) Zero pre-owned ERC-20 inventory spent across EVERY touched token!
+    zero_erc20_spent = all(delta >= 0 for delta in all_token_deltas.values())
+    # (b) Zero net ETH+WETH principal spent (prevents ETH -> USDC normal buys from passing).
+    zero_eth_principal_spent = (eth_call_value_delta + weth_delta) >= 0
+
+    # (c) Strictly positive blue-chip numeraire gain (net of gas for ETH/WETH).
+    eth_weth_net = eth_delta_wei + weth_delta
+    stable_or_btc_gain = (
+        (bluechip_deltas.get("USDC", 0) > 0)
+        or (bluechip_deltas.get("USDT", 0) > 0)
+        or (bluechip_deltas.get("DAI", 0) > min_profit_wei)
+        or (bluechip_deltas.get("WBTC", 0) > 0)
+    )
+    has_bluechip_profit = (eth_weth_net > min_profit_wei) or (
+        stable_or_btc_gain and eth_call_value_delta >= 0
+    )
+
+    qualifies = (
+        (len(contracts) >= min_contracts)
+        and zero_erc20_spent
+        and zero_eth_principal_spent
+        and has_bluechip_profit
+    )
     return ValueExtractionResult(
         distinct_contracts=contracts,
         coalition=tuple(sorted(coalition_set)),
-        eth_delta_wei=eth_delta,
-        token_deltas=token_deltas,
+        eth_delta_wei=eth_delta_wei,
+        token_deltas=bluechip_deltas,
+        all_token_deltas=all_token_deltas,
         is_multi_contract_value_extracting=qualifies,
     )
 
 
 # =========================================================================
-# 4. Mechanical Multi-Contract Call-Tree -> λ_EVM Skeleton Abstraction
+# 4. Call-Tree Multi-Contract `deployment.json` Builder & Bytecode Disk Cache
+# =========================================================================
+
+
+class BytecodeDiskCache:
+    """Thread-safe deduplicated `eth_getCode` cache persisting `<sha256>.hex` under `code_cache/`."""
+
+    def __init__(self, code_cache_dir: Path) -> None:
+        self.code_cache_dir = code_cache_dir
+        self.code_cache_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._addr_block_to_file: dict[tuple[str, int], str | None] = {}
+
+    def get_or_fetch_code_filename(
+        self,
+        rpc: RpcClient,
+        address: str,
+        fork_block: int,
+    ) -> str | None:
+        key = (address.lower(), fork_block)
+        with self._lock:
+            if key in self._addr_block_to_file:
+                return self._addr_block_to_file[key]
+
+        raw_code = rpc.call("eth_getCode", [address, hex(fork_block)])
+        if not raw_code or not isinstance(raw_code, str):
+            code_hex = ""
+        else:
+            s = raw_code.strip().lower()
+            code_hex = s[2:] if s.startswith("0x") else s
+
+        if not code_hex:
+            with self._lock:
+                self._addr_block_to_file[key] = None
+            return None
+
+        digest = hashlib.sha256(bytes.fromhex(code_hex)).hexdigest()
+        filename = f"{digest}.hex"
+        target = self.code_cache_dir / filename
+        with self._lock:
+            if not target.is_file():
+                tmp = self.code_cache_dir / f".tmp_{digest}_{threading.get_ident()}.hex"
+                tmp.write_text("0x" + code_hex, encoding="utf-8")
+                tmp.replace(target)
+            self._addr_block_to_file[key] = filename
+        return filename
+
+
+def extract_call_tree_topology(
+    tx: TxTrace,
+    coalition: Sequence[str],
+    max_bundle_contracts: int = 8,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Extracts `(contracts_with_roles, directed_links)` directly from a transaction call tree.
+
+    Excludes precompiles (`0x00..0a`) and EOA `tx_sender` (and attacker helper bot when
+    non-coalition protocol contracts exist). Preserves `DELEGATECALL` proxy -> impl links
+    as well as cross-contract `CALL`/`STATICCALL` edges between included contracts.
+    """
+    coal_set = set(coalition)
+    ordered_addrs: list[str] = []
+    seen: set[str] = set()
+    delegate_pairs: list[tuple[str, str]] = []
+    call_links: list[tuple[str, str]] = []
+    proxies: set[str] = set()
+    impls: set[str] = set()
+
+    def consider(addr: str) -> None:
+        if not addr or addr in _PRECOMPILES or addr == tx.tx_sender or addr in coal_set:
+            return
+        if addr not in seen and len(ordered_addrs) < max_bundle_contracts:
+            seen.add(addr)
+            ordered_addrs.append(addr)
+
+    def walk(f: CallFrame) -> None:
+        if f.reverted:
+            return
+        is_contract_call = (
+            bool(f.callee)
+            and f.callee not in _PRECOMPILES
+            and (
+                (f.selector is not None)
+                or bool(f.children)
+                or f.call_type in ("DELEGATECALL", "STATICCALL", "CALLCODE")
+            )
+        )
+        if is_contract_call:
+            consider(f.callee)
+            if f.call_type == "DELEGATECALL" and f.caller and f.callee and f.caller != f.callee:
+                consider(f.caller)
+                delegate_pairs.append((f.caller, f.callee))
+                proxies.add(f.caller)
+                impls.add(f.callee)
+            elif f.caller and f.callee and f.caller != f.callee:
+                call_links.append((f.caller, f.callee))
+        for ch in f.children:
+            walk(ch)
+
+    walk(tx.root)
+
+    included = set(ordered_addrs)
+    contracts_with_roles: list[tuple[str, str]] = []
+    for idx, addr in enumerate(ordered_addrs):
+        if addr in proxies:
+            role = "proxy"
+        elif addr in impls:
+            role = "impl"
+        elif idx == 0:
+            role = "victim"
+        else:
+            role = "peer"
+        contracts_with_roles.append((addr, role))
+
+    # Deduplicate directed links strictly within the included contract set (DELEGATECALL links first).
+    links: list[tuple[str, str]] = []
+    seen_links: set[tuple[str, str]] = set()
+    for src, dst in delegate_pairs + call_links:
+        if src in included and dst in included and src != dst and (src, dst) not in seen_links:
+            seen_links.add((src, dst))
+            links.append((src, dst))
+
+    return contracts_with_roles, links
+
+
+def build_tx_deployment_manifest(
+    rpc: RpcClient,
+    tx: TxTrace,
+    coalition: Sequence[str],
+    fork_block: int,
+    manifests_dir: Path,
+    bytecode_cache: BytecodeDiskCache,
+    sample_id: str,
+    max_bundle_contracts: int = 8,
+) -> tuple[Path, list[str]] | None:
+    """Builds a portable `loom-evm` `DeploymentManifest` JSON directly from the call tree."""
+    contracts_with_roles, raw_links = extract_call_tree_topology(
+        tx, coalition, max_bundle_contracts=max_bundle_contracts
+    )
+    if not contracts_with_roles:
+        return None
+
+    manifest_contracts: list[dict[str, str]] = []
+    live_addrs: list[str] = []
+    for addr, role in contracts_with_roles:
+        code_file = bytecode_cache.get_or_fetch_code_filename(rpc, addr, fork_block)
+        if not code_file:
+            continue
+        manifest_contracts.append(
+            {
+                "address": addr,
+                "shard": f"../code_cache/{code_file}",
+                "role": role,
+            }
+        )
+        live_addrs.append(addr)
+
+    if not manifest_contracts:
+        return None
+
+    live_set = set(live_addrs)
+    manifest_links = [{"from": src, "to": dst} for src, dst in raw_links if src in live_set and dst in live_set]
+
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = manifests_dir / f"{sample_id}.json"
+    manifest_path.write_text(
+        json.dumps({"contracts": manifest_contracts, "links": manifest_links}, indent=2),
+        encoding="utf-8",
+    )
+    return manifest_path, live_addrs
+
+
+# =========================================================================
+# 5. Mechanical Multi-Contract Call-Tree -> λ_EVM Skeleton Abstraction
 # =========================================================================
 
 
@@ -788,7 +1029,6 @@ def abstract_call_tree_to_lambda_evm(
         return args
 
     def collect_callback_reentries(frame: CallFrame) -> list[CallFrame]:
-        """Finds nested graph-contract calls invoked from a callback / attacker frame inside `frame`."""
         reentries: list[CallFrame] = []
 
         def scan(f: CallFrame, via_external_cb: bool) -> None:
@@ -814,7 +1054,6 @@ def abstract_call_tree_to_lambda_evm(
         args = infer_args(frame, cid, sel)
         val_expr = next_val_hole() if (frame.value_wei > 0 or entry_payable.get((cid, sel), False) and frame.value_wei > 0) else None
 
-        # Detect nested re-entrant callback calls and lift to `splice(...)`!
         reentries = collect_callback_reentries(frame) if depth < 2 else []
         if reentries:
             body_steps: list[dict[str, Any]] = []
@@ -857,7 +1096,6 @@ def abstract_call_tree_to_lambda_evm(
             if lifted is not None:
                 steps.append(lifted)
             return
-        # Attacker orchestrator / router contract frame: lift each child call into graph contracts in order.
         for ch in frame.children:
             if len(steps) >= max_steps:
                 break
@@ -875,7 +1113,6 @@ def generate_ablated_skeletons(skeleton_dict: dict[str, Any]) -> list[tuple[str,
     goal = skeleton_dict.get("goal")
     ablated: list[tuple[str, dict[str, Any]]] = []
 
-    # 1. If any step is a `splice`, flatten it to a plain `call` (drops callback re-entry).
     for idx, st in enumerate(steps):
         if st.get("kind") == "splice":
             flat_call: dict[str, Any] = {
@@ -887,16 +1124,12 @@ def generate_ablated_skeletons(skeleton_dict: dict[str, Any]) -> list[tuple[str,
             if st.get("value") is not None:
                 flat_call["value"] = st["value"]
             new_steps = list(steps[:idx]) + [flat_call] + list(steps[idx + 1 :])
-            sk = {"goal": goal, "steps": new_steps}
-            ablated.append((f"flatten_splice_{idx}", sk))
+            ablated.append((f"flatten_splice_{idx}", {"goal": goal, "steps": new_steps}))
             break
 
-    # 2. If multi-step (>=2), drop the first setup step (tests causal producer/consumer repair).
     if len(steps) >= 2:
-        sk = {"goal": goal, "steps": list(steps[1:])}
-        ablated.append(("drop_step_0", sk))
+        ablated.append(("drop_step_0", {"goal": goal, "steps": list(steps[1:])}))
 
-    # 3. Fallback for 1-step plain call: replace first hole argument with literal 0.
     if not ablated and len(steps) == 1 and steps[0].get("kind") == "call" and steps[0].get("args"):
         st0 = json.loads(json.dumps(steps[0]))
         st0["args"][0] = {"kind": "uint", "value": "0"}
@@ -906,52 +1139,56 @@ def generate_ablated_skeletons(skeleton_dict: dict[str, Any]) -> list[tuple[str,
 
 
 # =========================================================================
-# 5. Subprocess Bridges (`loom-fuzz export-graph` & `loom-fuzz eval-cegis`)
+# 6. Subprocess Bridges (`loom-fuzz export-graph` & Single-Batch `eval-cegis`)
 # =========================================================================
 
 
-def _subprocess_env(rpc_url: str, api_key: str | None) -> dict[str, str]:
+def _subprocess_env(rpc_url: str, api_key: str | None, lep_cache_dir: Path | None) -> dict[str, str]:
     env = dict(os.environ)
     if any(h in rpc_url for h in ("127.0.0.1", "localhost", "[::1]")):
         env["NO_PROXY"] = "127.0.0.1,localhost"
     if api_key:
         env["BLOCKMACHINE_API_KEY"] = api_key
+    if lep_cache_dir is not None:
+        env["LOOM_LEP_CACHE_DIR"] = str(lep_cache_dir)
     return env
 
 
 def run_export_graph(
     loom_fuzz_bin: Path,
-    contract_addr: str,
+    manifest_path: Path,
     fork_block: int,
     rpc_url: str,
     *,
     api_key: str | None = None,
     fork_cache_dir: Path | None = None,
+    lep_cache_dir: Path | None = None,
     timeout_secs: int = 120,
 ) -> dict[str, Any]:
-    """Invokes `loom-fuzz export-graph --contract-addr <addr> --fork --fork-block <B-1> --auto-topology`."""
+    """Invokes `loom-fuzz export-graph --manifest <deployment.json> --fork --fork-block <B-1>`."""
     cmd = [
         str(loom_fuzz_bin),
         "export-graph",
-        "--contract-addr",
-        contract_addr,
+        "--manifest",
+        str(manifest_path),
         "--fork",
         "--fork-url",
         rpc_url,
         "--fork-block",
         str(fork_block),
-        "--auto-topology",
     ]
     if api_key:
         cmd += ["--fork-api-key", api_key]
     if fork_cache_dir is not None:
         cmd += ["--fork-cache-dir", str(fork_cache_dir)]
+    if lep_cache_dir is not None:
+        cmd += ["--lep-cache-dir", str(lep_cache_dir)]
     proc = subprocess.run(
         cmd,
         capture_output=True,
         text=True,
         timeout=timeout_secs,
-        env=_subprocess_env(rpc_url, api_key),
+        env=_subprocess_env(rpc_url, api_key, lep_cache_dir),
         check=False,
     )
     if proc.returncode != 0:
@@ -961,30 +1198,30 @@ def run_export_graph(
 
 def run_eval_cegis(
     loom_fuzz_bin: Path,
-    contract_addr: str,
+    manifest_path: Path,
     fork_block: int,
     rpc_url: str,
     requests: list[dict[str, Any]],
     *,
     api_key: str | None = None,
     fork_cache_dir: Path | None = None,
+    lep_cache_dir: Path | None = None,
     smt_timeout_ms: int = 5000,
     timeout_secs: int = 120,
 ) -> list[dict[str, Any]]:
-    """Invokes `loom-fuzz eval-cegis --fork --fork-block <B-1> --auto-topology` over JSONL stdin/stdout."""
+    """Invokes ONE batched `loom-fuzz eval-cegis --manifest <deployment.json> --fork --fork-block <B-1>`."""
     if not requests:
         return []
     cmd = [
         str(loom_fuzz_bin),
         "eval-cegis",
-        "--contract-addr",
-        contract_addr,
+        "--manifest",
+        str(manifest_path),
         "--fork",
         "--fork-url",
         rpc_url,
         "--fork-block",
         str(fork_block),
-        "--auto-topology",
         "--smt-timeout-ms",
         str(smt_timeout_ms),
     ]
@@ -992,6 +1229,8 @@ def run_eval_cegis(
         cmd += ["--fork-api-key", api_key]
     if fork_cache_dir is not None:
         cmd += ["--fork-cache-dir", str(fork_cache_dir)]
+    if lep_cache_dir is not None:
+        cmd += ["--lep-cache-dir", str(lep_cache_dir)]
     stdin_payload = "\n".join(json.dumps(r) for r in requests) + "\n"
     proc = subprocess.run(
         cmd,
@@ -999,7 +1238,7 @@ def run_eval_cegis(
         capture_output=True,
         text=True,
         timeout=timeout_secs,
-        env=_subprocess_env(rpc_url, api_key),
+        env=_subprocess_env(rpc_url, api_key, lep_cache_dir),
         check=False,
     )
     results: list[dict[str, Any]] = []
@@ -1015,7 +1254,7 @@ def run_eval_cegis(
 
 
 # =========================================================================
-# 6. Resumable Harvester Loop & Offline Transfer Tarball Packer
+# 7. Resumable Multi-Worker Harvester Loop & Full Offline Transfer Tarball
 # =========================================================================
 
 
@@ -1034,15 +1273,6 @@ class ArchiveHarvestStats:
     repair_samples: int = 0
 
 
-def _pick_entry_contract(tx: TxTrace, contracts: Sequence[str], coalition: Sequence[str]) -> str | None:
-    coal_set = set(coalition)
-    # Prefer the first non-coalition protocol contract invoked inside the tx.
-    for addr in contracts:
-        if addr not in coal_set:
-            return addr
-    return contracts[0] if contracts else None
-
-
 def harvest_archive_range(
     rpc: RpcClient,
     start_block: int,
@@ -1054,19 +1284,31 @@ def harvest_archive_range(
     tracer: str = "auto",
     max_samples: int = 1000,
     min_contracts: int = 2,
+    max_bundle_contracts: int = 8,
     min_profit_wei: str = "1000000000000000",
     smt_timeout_ms: int = 5000,
     fork_cache_dir: Path | None = None,
+    lep_cache_dir: Path | None = None,
+    workers: int = 4,
     resume: bool = False,
 ) -> ArchiveHarvestStats:
-    """Resumable multi-contract archive-node harvester writing verified SFT + GRPO JSONLs."""
+    """Resumable multi-worker multi-contract archive-node harvester writing verified SFT + GRPO JSONLs."""
     if start_block < 2 or end_block < start_block:
         raise ValueError(f"invalid block range [{start_block}, {end_block}] (start_block must be >= 2)")
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    eff_fork_cache = fork_cache_dir if fork_cache_dir is not None else (out_dir / "fork_cache")
+    eff_lep_cache = lep_cache_dir if lep_cache_dir is not None else (out_dir / "lep_cache")
+    eff_fork_cache.mkdir(parents=True, exist_ok=True)
+    eff_lep_cache.mkdir(parents=True, exist_ok=True)
+    manifests_dir = out_dir / "manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    bytecode_cache = BytecodeDiskCache(out_dir / "code_cache")
+
     sft_path = out_dir / "sft_train.jsonl"
     grpo_path = out_dir / "grpo_tasks.jsonl"
     ckpt_path = out_dir / "checkpoint.json"
+    min_profit_int = int(min_profit_wei)
 
     q = quarantine if quarantine is not None else QuarantineIndex()
 
@@ -1101,177 +1343,222 @@ def harvest_archive_range(
                 "Archive node supports neither debug_traceBlockByNumber(callTracer) nor trace_block"
             )
 
+    io_lock = threading.Lock()
+
     def save_ckpt() -> None:
         payload = asdict(stats)
         payload["seen_tx_hashes"] = sorted(seen_txs)
-        ckpt_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp = ckpt_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(ckpt_path)
+
+    def process_candidate(
+        blk: int,
+        tx: TxTrace,
+        val_res: ValueExtractionResult,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Worker task: manifest -> export-graph -> post-quarantine -> single batched eval-cegis."""
+        fork_block = blk - 1
+        sample_id = f"archive_b{blk}_{tx.tx_hash[2:14]}"
+
+        try:
+            built = build_tx_deployment_manifest(
+                rpc=rpc,
+                tx=tx,
+                coalition=val_res.coalition,
+                fork_block=fork_block,
+                manifests_dir=manifests_dir,
+                bytecode_cache=bytecode_cache,
+                sample_id=sample_id,
+                max_bundle_contracts=max_bundle_contracts,
+            )
+        except Exception:
+            return ("export_failed", None)
+        if built is None:
+            return ("export_failed", None)
+        manifest_path, live_addrs = built
+
+        try:
+            graph_dict = run_export_graph(
+                loom_fuzz_bin=loom_fuzz_bin,
+                manifest_path=manifest_path,
+                fork_block=fork_block,
+                rpc_url=rpc.rpc_url,
+                api_key=rpc.api_key,
+                fork_cache_dir=eff_fork_cache,
+                lep_cache_dir=eff_lep_cache,
+            )
+        except Exception:
+            manifest_path.unlink(missing_ok=True)
+            return ("export_failed", None)
+
+        # Strict Post-Export Quarantine: reject entire bundle if ANY contract/1-hop peer collides.
+        if check_exported_graph_dict_quarantine(q, graph_dict) is not None:
+            manifest_path.unlink(missing_ok=True)
+            return ("quarantined_post", None)
+
+        goal_dict = {"kind": "econ", "min_profit_wei": min_profit_wei}
+        sk_src, sk_dict = abstract_call_tree_to_lambda_evm(
+            tx.root,
+            graph_dict,
+            attacker_addrs=set(val_res.coalition),
+            goal=goal_dict,
+        )
+        if not sk_dict["steps"]:
+            manifest_path.unlink(missing_ok=True)
+            return ("eval_rejected", None)
+
+        # SINGLE batched `loom-fuzz eval-cegis` evaluating main skeleton + all ablated repairs in 1 process!
+        ablated = generate_ablated_skeletons(sk_dict)
+        batch_reqs: list[dict[str, Any]] = [{"id": "gt", "skeleton": sk_dict, "goal": goal_dict}]
+        for ab_name, ab_sk in ablated:
+            batch_reqs.append({"id": ab_name, "skeleton": ab_sk, "goal": goal_dict})
+
+        eval_results = run_eval_cegis(
+            loom_fuzz_bin=loom_fuzz_bin,
+            manifest_path=manifest_path,
+            fork_block=fork_block,
+            rpc_url=rpc.rpc_url,
+            requests=batch_reqs,
+            api_key=rpc.api_key,
+            fork_cache_dir=eff_fork_cache,
+            lep_cache_dir=eff_lep_cache,
+            smt_timeout_ms=smt_timeout_ms,
+        )
+        by_id = {str(r.get("id")): r for r in eval_results}
+        gt_res = by_id.get("gt")
+        if not gt_res or gt_res.get("verdict") != "sat_confirmed":
+            manifest_path.unlink(missing_ok=True)
+            return ("eval_rejected", None)
+
+        entry_addr = live_addrs[0]
+        rel_manifest = f"manifests/{manifest_path.name}"
+        sft_direct = {
+            "id": f"{sample_id}_direct",
+            "source": "archive_verified",
+            "kind": "direct",
+            "tx_hash": tx.tx_hash,
+            "source_block": blk,
+            "fork_block": fork_block,
+            "address": entry_addr,
+            "manifest_path": rel_manifest,
+            "num_contracts": len(graph_dict.get("contracts", [])),
+            "econ_delta_wei": gt_res.get("econ_delta_wei"),
+            "graph": graph_dict,
+            "goal": goal_dict,
+            "unsat_history": [],
+            "target_source": sk_src,
+            "target_skeleton": sk_dict,
+        }
+        grpo_rec = {
+            "id": sample_id,
+            "source": "archive_verified",
+            "tx_hash": tx.tx_hash,
+            "address": entry_addr,
+            "manifest_path": rel_manifest,
+            "fork_block": fork_block,
+            "num_contracts": len(graph_dict.get("contracts", [])),
+            "graph": graph_dict,
+            "goal": goal_dict,
+        }
+        repairs: list[dict[str, Any]] = []
+        for ab_name, _ in ablated:
+            ab_res = by_id.get(ab_name)
+            if ab_res and ab_res.get("verdict") == "unsat" and isinstance(ab_res.get("unsat_core"), dict):
+                repairs.append(
+                    {
+                        "id": f"{sample_id}_repair_{ab_name}",
+                        "source": "archive_cegis_repair",
+                        "kind": "cegis_repair",
+                        "tx_hash": tx.tx_hash,
+                        "source_block": blk,
+                        "fork_block": fork_block,
+                        "address": entry_addr,
+                        "manifest_path": rel_manifest,
+                        "num_contracts": len(graph_dict.get("contracts", [])),
+                        "graph": graph_dict,
+                        "goal": goal_dict,
+                        "unsat_history": [ab_res["unsat_core"]],
+                        "target_source": sk_src,
+                        "target_skeleton": sk_dict,
+                    }
+                )
+        return ("verified", {"sft_direct": sft_direct, "grpo": grpo_rec, "repairs": repairs})
 
     mode = "a" if (resume and sft_path.is_file()) else "w"
+    eff_workers = max(1, workers)
     with sft_path.open(mode, encoding="utf-8") as sft_fh, grpo_path.open(mode, encoding="utf-8") as grpo_fh:
-        for blk in range(cur_start, end_block + 1):
-            if stats.verified_samples >= max_samples:
-                break
-            blk_hex = hex(blk)
-            if eff_tracer == "geth":
-                raw_traces = rpc.call("debug_traceBlockByNumber", [blk_hex, {"tracer": "callTracer"}]) or []
-                tx_traces = parse_geth_call_tracer_block(blk, raw_traces)
-            elif eff_tracer == "parity":
-                raw_traces = rpc.call("trace_block", [blk_hex]) or []
-                tx_traces = parse_parity_trace_block(blk, raw_traces)
-            else:
-                raise ValueError(f"unsupported tracer: {eff_tracer!r}")
-
-            for tx in tx_traces:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            for blk in range(cur_start, end_block + 1):
                 if stats.verified_samples >= max_samples:
                     break
-                if tx.tx_hash in seen_txs:
-                    continue
-                # Quick cheap pre-filter before fetching receipt: must touch >= min_contracts contracts.
-                prelim_contracts = collect_distinct_contracts(tx.root)
-                if len(prelim_contracts) < min_contracts or tx.root.reverted:
-                    continue
+                blk_hex = hex(blk)
+                if eff_tracer == "geth":
+                    raw_traces = rpc.call("debug_traceBlockByNumber", [blk_hex, {"tracer": "callTracer"}]) or []
+                    tx_traces = parse_geth_call_tracer_block(blk, raw_traces)
+                elif eff_tracer == "parity":
+                    raw_traces = rpc.call("trace_block", [blk_hex]) or []
+                    tx_traces = parse_parity_trace_block(blk, raw_traces)
+                else:
+                    raise ValueError(f"unsupported tracer: {eff_tracer!r}")
 
-                receipt = rpc.call("eth_getTransactionReceipt", [tx.tx_hash])
-                val_res = analyze_tx_value_extraction(tx, receipt=receipt, min_contracts=min_contracts)
-                if not val_res.is_multi_contract_value_extracting:
-                    continue
-
-                stats.candidate_txs += 1
-                seen_txs.add(tx.tx_hash)
-
-                # Strict Pre-Export Quarantine: check EVERY address touched in the tx call tree.
-                touched = collect_all_touched_addresses(tx)
-                if any(q.check_candidate({"address": a}) is not None for a in touched):
-                    stats.quarantined_pre += 1
-                    continue
-
-                entry_addr = _pick_entry_contract(tx, val_res.distinct_contracts, val_res.coalition)
-                if not entry_addr:
-                    continue
-
-                # Strict temporal snap: ALWAYS fork at block B - 1 (exact pre-tx state!).
-                fork_block = blk - 1
-                try:
-                    graph_dict = run_export_graph(
-                        loom_fuzz_bin=loom_fuzz_bin,
-                        contract_addr=entry_addr,
-                        fork_block=fork_block,
-                        rpc_url=rpc.rpc_url,
-                        api_key=rpc.api_key,
-                        fork_cache_dir=fork_cache_dir,
+                # Stage 1: Filter candidate txs in block (pre-quarantine + strict zero-altcoin-spend check).
+                candidates_for_block: list[tuple[TxTrace, ValueExtractionResult]] = []
+                for tx in tx_traces:
+                    if tx.tx_hash in seen_txs:
+                        continue
+                    prelim_contracts = collect_distinct_contracts(tx.root)
+                    if len(prelim_contracts) < min_contracts or tx.root.reverted:
+                        continue
+                    receipt = rpc.call("eth_getTransactionReceipt", [tx.tx_hash])
+                    val_res = analyze_tx_value_extraction(
+                        tx,
+                        receipt=receipt,
+                        min_contracts=min_contracts,
+                        min_profit_wei=min_profit_int,
                     )
-                except Exception:
-                    stats.export_failed += 1
-                    continue
+                    if not val_res.is_multi_contract_value_extracting:
+                        continue
 
-                # Strict Post-Export Quarantine: reject entire multi-contract bundle if ANY 1-hop peer collides.
-                if check_exported_graph_dict_quarantine(q, graph_dict) is not None:
-                    stats.quarantined_post += 1
-                    continue
+                    stats.candidate_txs += 1
+                    seen_txs.add(tx.tx_hash)
 
-                goal_dict = {"kind": "econ", "min_profit_wei": min_profit_wei}
-                sk_src, sk_dict = abstract_call_tree_to_lambda_evm(
-                    tx.root,
-                    graph_dict,
-                    attacker_addrs=set(val_res.coalition),
-                    goal=goal_dict,
-                )
-                if not sk_dict["steps"]:
-                    stats.eval_rejected += 1
-                    continue
+                    touched = collect_all_touched_addresses(tx)
+                    if any(q.check_candidate({"address": a}) is not None for a in touched):
+                        stats.quarantined_pre += 1
+                        continue
+                    candidates_for_block.append((tx, val_res))
 
-                # Verify primary skeleton via `loom-fuzz eval-cegis --fork --fork-block <B-1>`!
-                eval_res_list = run_eval_cegis(
-                    loom_fuzz_bin=loom_fuzz_bin,
-                    contract_addr=entry_addr,
-                    fork_block=fork_block,
-                    rpc_url=rpc.rpc_url,
-                    requests=[{"id": "gt", "skeleton": sk_dict, "goal": goal_dict}],
-                    api_key=rpc.api_key,
-                    fork_cache_dir=fork_cache_dir,
-                    smt_timeout_ms=smt_timeout_ms,
-                )
-                if not eval_res_list or eval_res_list[0].get("verdict") != "sat_confirmed":
-                    stats.eval_rejected += 1
-                    continue
-
-                confirmed = eval_res_list[0]
-                sample_id = f"archive_b{blk}_{tx.tx_hash[2:14]}"
-
-                # 1. Write direct verified SFT record.
-                sft_rec = {
-                    "id": f"{sample_id}_direct",
-                    "source": "archive_verified",
-                    "kind": "direct",
-                    "tx_hash": tx.tx_hash,
-                    "source_block": blk,
-                    "fork_block": fork_block,
-                    "address": entry_addr,
-                    "num_contracts": len(graph_dict.get("contracts", [])),
-                    "econ_delta_wei": confirmed.get("econ_delta_wei"),
-                    "graph": graph_dict,
-                    "goal": goal_dict,
-                    "unsat_history": [],
-                    "target_source": sk_src,
-                    "target_skeleton": sk_dict,
-                }
-                sft_fh.write(json.dumps(sft_rec) + "\n")
-                sft_fh.flush()
-
-                # 2. Write GRPO RLVR task record.
-                grpo_rec = {
-                    "id": sample_id,
-                    "source": "archive_verified",
-                    "tx_hash": tx.tx_hash,
-                    "address": entry_addr,
-                    "fork_block": fork_block,
-                    "num_contracts": len(graph_dict.get("contracts", [])),
-                    "graph": graph_dict,
-                    "goal": goal_dict,
-                }
-                grpo_fh.write(json.dumps(grpo_rec) + "\n")
-                grpo_fh.flush()
-                stats.verified_samples += 1
-
-                # 3. Generate paired CEGIS repair trajectories by ablating 1 step/splice & mining real MinimalUnsatCore!
-                ablated = generate_ablated_skeletons(sk_dict)
-                if ablated:
-                    ab_reqs = [{"id": name, "skeleton": ab_sk, "goal": goal_dict} for name, ab_sk in ablated]
-                    ab_results = run_eval_cegis(
-                        loom_fuzz_bin=loom_fuzz_bin,
-                        contract_addr=entry_addr,
-                        fork_block=fork_block,
-                        rpc_url=rpc.rpc_url,
-                        requests=ab_reqs,
-                        api_key=rpc.api_key,
-                        fork_cache_dir=fork_cache_dir,
-                        smt_timeout_ms=smt_timeout_ms,
-                    )
-                    for ab_res in ab_results:
-                        core = ab_res.get("unsat_core")
-                        if ab_res.get("verdict") == "unsat" and isinstance(core, dict):
-                            repair_rec = {
-                                "id": f"{sample_id}_repair_{ab_res.get('id', 'ab')}",
-                                "source": "archive_cegis_repair",
-                                "kind": "cegis_repair",
-                                "tx_hash": tx.tx_hash,
-                                "source_block": blk,
-                                "fork_block": fork_block,
-                                "address": entry_addr,
-                                "num_contracts": len(graph_dict.get("contracts", [])),
-                                "graph": graph_dict,
-                                "goal": goal_dict,
-                                "unsat_history": [core],
-                                "target_source": sk_src,
-                                "target_skeleton": sk_dict,
-                            }
-                            sft_fh.write(json.dumps(repair_rec) + "\n")
+                # Stage 2: Process qualifying candidates concurrently across `--workers N`.
+                futures = [
+                    pool.submit(process_candidate, blk, tx, val_res)
+                    for tx, val_res in candidates_for_block
+                ]
+                for fut in futures:
+                    status, payload = fut.result()
+                    with io_lock:
+                        if status == "export_failed":
+                            stats.export_failed += 1
+                        elif status == "quarantined_post":
+                            stats.quarantined_post += 1
+                        elif status == "eval_rejected":
+                            stats.eval_rejected += 1
+                        elif status == "verified" and payload is not None:
+                            if stats.verified_samples >= max_samples:
+                                continue
+                            sft_fh.write(json.dumps(payload["sft_direct"]) + "\n")
+                            for rep in payload["repairs"]:
+                                sft_fh.write(json.dumps(rep) + "\n")
                             sft_fh.flush()
-                            stats.repair_samples += 1
+                            grpo_fh.write(json.dumps(payload["grpo"]) + "\n")
+                            grpo_fh.flush()
+                            stats.verified_samples += 1
+                            stats.repair_samples += len(payload["repairs"])
 
-            stats.scanned_blocks += 1
-            stats.last_processed_block = blk
-            save_ckpt()
+                stats.scanned_blocks += 1
+                stats.last_processed_block = blk
+                with io_lock:
+                    save_ckpt()
 
     save_ckpt()
     return stats
@@ -1290,13 +1577,23 @@ def pack_transfer_tarball(
     tarball_path: Path,
     include_bin: Path | None = None,
 ) -> Path:
-    """Packs harvested JSONLs, checkpoint, SHA-256 manifest, and optional `loom-fuzz` binary into a `.tar.gz`."""
+    """Packs JSONLs, checkpoint, `fork_cache/`, `lep_cache/`, `manifests/`, `code_cache/` + SHA-256 manifest."""
     tarball_path.parent.mkdir(parents=True, exist_ok=True)
     files_to_pack: list[tuple[Path, str]] = []
+
     for name in ("sft_train.jsonl", "grpo_tasks.jsonl", "checkpoint.json"):
         p = out_dir / name
         if p.is_file():
             files_to_pack.append((p, name))
+
+    for subdir_name in ("fork_cache", "lep_cache", "manifests", "code_cache"):
+        subdir = out_dir / subdir_name
+        if subdir.is_dir():
+            for child in sorted(subdir.rglob("*")):
+                if child.is_file():
+                    rel = child.relative_to(out_dir).as_posix()
+                    files_to_pack.append((child, rel))
+
     if include_bin is not None and include_bin.is_file():
         files_to_pack.append((include_bin, f"bin/{include_bin.name}"))
 
@@ -1326,7 +1623,7 @@ def pack_transfer_tarball(
 
 
 # =========================================================================
-# 7. CLI Entrypoint
+# 8. CLI Entrypoint
 # =========================================================================
 
 
@@ -1336,8 +1633,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--rpc-url", type=str, required=True, help="Archive node JSON-RPC URL")
     p.add_argument("--api-key", type=str, default=None, help="Optional Bearer API key")
-    p.add_argument("--probe", action="store_true", help="Probe RPC capabilities in <5s and exit")
+    p.add_argument("--probe", action="store_true", help="Probe RPC capabilities and exit")
     p.add_argument("--probe-block", type=int, default=None, help="Optional block number for --probe")
+    p.add_argument("--probe-timeout", type=float, default=15.0, help="Per-RPC timeout in seconds for --probe")
     p.add_argument("--start-block", type=int, default=None, help="First block B to scan (forks at B-1)")
     p.add_argument("--end-block", type=int, default=None, help="Last block B to scan (inclusive)")
     p.add_argument("--out-dir", type=Path, default=Path("archive_harvest"), help="Output directory")
@@ -1352,9 +1650,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--tracer", choices=("auto", "geth", "parity"), default="auto")
     p.add_argument("--max-samples", type=int, default=5000)
     p.add_argument("--min-contracts", type=int, default=2)
+    p.add_argument("--max-bundle-contracts", type=int, default=8)
     p.add_argument("--min-profit-wei", type=str, default="1000000000000000")
     p.add_argument("--smt-timeout-ms", type=int, default=5000)
-    p.add_argument("--fork-cache-dir", type=Path, default=None)
+    p.add_argument("--fork-cache-dir", type=Path, default=None, help="Defaults to <out-dir>/fork_cache")
+    p.add_argument("--lep-cache-dir", type=Path, default=None, help="Defaults to <out-dir>/lep_cache")
+    p.add_argument("--workers", type=int, default=4, help="Concurrent transaction worker threads (default: 4)")
     p.add_argument("--resume", action="store_true", help="Resume from checkpoint.json inside --out-dir")
     p.add_argument("--pack-tarball", type=Path, default=None, help="Pack offline transfer .tar.gz bundle")
     p.add_argument("--include-bin", type=Path, default=None, help="Optional loom-fuzz binary to include in tarball")
@@ -1366,7 +1667,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     rpc = RpcClient(args.rpc_url, api_key=args.api_key)
 
     if args.probe:
-        report = probe_archive_node(rpc, probe_block=args.probe_block)
+        report = probe_archive_node(rpc, probe_block=args.probe_block, timeout_secs=args.probe_timeout)
         print(json.dumps(asdict(report), indent=2))
         return 0 if report.recommended_tracer != "none" else 2
 
@@ -1375,7 +1676,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             packed = pack_transfer_tarball(args.out_dir, args.pack_tarball, include_bin=args.include_bin)
             print(f"[PACKED] {packed}")
             return 0
-        raise SystemExit("--start-block and --end-block are required unless --probe (or --pack-tarball on existing --out-dir) is used")
+        raise SystemExit(
+            "--start-block and --end-block are required unless --probe (or --pack-tarball on existing --out-dir) is used"
+        )
 
     q_paths = list(args.quarantine_manifest)
     default_gt = Path("/tmp/loom-gt/all_groundtruth.json")
@@ -1393,9 +1696,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         tracer=args.tracer,
         max_samples=args.max_samples,
         min_contracts=args.min_contracts,
+        max_bundle_contracts=args.max_bundle_contracts,
         min_profit_wei=args.min_profit_wei,
         smt_timeout_ms=args.smt_timeout_ms,
         fork_cache_dir=args.fork_cache_dir,
+        lep_cache_dir=args.lep_cache_dir,
+        workers=args.workers,
         resume=args.resume,
     )
     print(json.dumps(asdict(stats), indent=2))

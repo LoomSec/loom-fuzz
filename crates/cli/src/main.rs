@@ -104,9 +104,12 @@ struct BundleArgs {
     /// Fork RPC Bearer API key (falls back to `BLOCKMACHINE_API_KEY` env var).
     #[arg(long)]
     fork_api_key: Option<String>,
-    /// Persistent fork RPC disk cache directory.
+    /// Persistent fork RPC disk cache directory (`block_<N>.json`, supports offline mode).
     #[arg(long)]
     fork_cache_dir: Option<PathBuf>,
+    /// Persistent `.lep` codehash disk cache directory (falls back to `LOOM_LEP_CACHE_DIR` env var).
+    #[arg(long)]
+    lep_cache_dir: Option<PathBuf>,
     /// Automatically discover multi-contract on-chain protocol topology from `--contract-addr`.
     #[arg(long)]
     auto_topology: bool,
@@ -205,6 +208,9 @@ struct ExploitArgs {
     /// Optional multi-contract deployment manifest JSON.
     #[arg(long)]
     manifest: Option<PathBuf>,
+    /// Persistent `.lep` codehash disk cache directory (falls back to `LOOM_LEP_CACHE_DIR` env var).
+    #[arg(long)]
+    lep_cache_dir: Option<PathBuf>,
     /// Run Foundry verification in fork mode (`Profit.t.sol`). Auto-enabled if `poc.fork` is set and no local code/shard is provided.
     #[arg(long)]
     fork: bool,
@@ -263,16 +269,28 @@ fn load_env(args: &BundleArgs) -> Result<LoadedEnv, String> {
     };
 
     let (fork, fork_meta, block_number, block_timestamp) = if args.fork {
-        let rpc_url = args
-            .fork_url
-            .clone()
-            .or_else(|| std::env::var("BLOCKMACHINE_RPC_URL").ok())
-            .ok_or_else(|| {
-                "--fork requires --fork-url or BLOCKMACHINE_RPC_URL environment variable".to_string()
-            })?;
         let block = args
             .fork_block
             .ok_or_else(|| "--fork requires --fork-block <block_number>".to_string())?;
+        let rpc_url_opt = args
+            .fork_url
+            .clone()
+            .or_else(|| std::env::var("BLOCKMACHINE_RPC_URL").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let offline_cache_exists = args
+            .fork_cache_dir
+            .as_ref()
+            .is_some_and(|dir| ForkDb::disk_cache_path(dir, block).is_file());
+        let rpc_url = match rpc_url_opt {
+            Some(url) => url,
+            None if offline_cache_exists => "offline".to_string(),
+            None => {
+                return Err(format!(
+                    "--fork requires --fork-url / BLOCKMACHINE_RPC_URL, or an existing offline cache at --fork-cache-dir/block_{block}.json"
+                ));
+            }
+        };
         let fcfg = ForkConfig {
             rpc_url: rpc_url.clone(),
             block_number: block,
@@ -296,8 +314,14 @@ fn load_env(args: &BundleArgs) -> Result<LoadedEnv, String> {
         None => None,
     };
 
+    let lep_cache_dir = args
+        .lep_cache_dir
+        .clone()
+        .or_else(loom_fuzz_bridge::default_lep_cache_dir);
+
     let mut bundle = if let Some(manifest) = &args.manifest {
-        AnalysisBundle::from_manifest_file(manifest).map_err(|e| e.to_string())?
+        AnalysisBundle::from_manifest_file_with_lep_cache(manifest, lep_cache_dir.as_deref())
+            .map_err(|e| e.to_string())?
     } else if args.auto_topology {
         let fdb = fork.as_ref().ok_or_else(|| {
             "--auto-topology requires --fork --fork-block and --contract-addr".to_string()
@@ -307,6 +331,7 @@ fn load_env(args: &BundleArgs) -> Result<LoadedEnv, String> {
         let tcfg = TopologyConfig {
             max_depth: args.max_topology_depth,
             max_contracts: args.max_topology_contracts,
+            lep_cache_dir: lep_cache_dir.clone(),
             ..TopologyConfig::default()
         };
         let closed = discover_topology(&[(seed_addr, "victim".to_string())], fdb.as_ref(), &tcfg)
@@ -315,9 +340,10 @@ fn load_env(args: &BundleArgs) -> Result<LoadedEnv, String> {
     } else if let Some(shard) = &args.shard {
         AnalysisBundle::from_lep_file(shard).map_err(|e| e.to_string())?
     } else if let Some(code) = &args.code {
-        AnalysisBundle::from_runtime_hex_file(code).map_err(|e| e.to_string())?
+        AnalysisBundle::from_runtime_hex_file_with_lep_cache(code, lep_cache_dir.as_deref())
+            .map_err(|e| e.to_string())?
     } else if let (Some(fdb), Some(seed_addr)) = (fork.as_ref(), bound_addr) {
-        // Fetch live runtime bytecode directly from pinned fork block.
+        // Fetch live (or offline-cached) runtime bytecode directly from pinned fork block.
         use loom_fuzz_bridge::topology::StateFetcher;
         let code = fdb.code_at(seed_addr).map_err(|e| e.to_string())?;
         if code.is_empty() {
@@ -326,11 +352,12 @@ fn load_env(args: &BundleArgs) -> Result<LoadedEnv, String> {
                 loom_fuzz_oracle::addr_hex(seed_addr)
             ));
         }
-        AnalysisBundle::load(
+        AnalysisBundle::load_with_lep_cache(
             vec![ContractInput::from_runtime_bytes(code)
                 .with_address(seed_addr)
                 .with_role("victim")],
             vec![],
+            lep_cache_dir.as_deref(),
         )
         .map_err(|e| e.to_string())?
     } else {
@@ -478,6 +505,9 @@ fn cmd_export_graph(args: ExportGraphArgs) -> Result<(), String> {
         fs::write(&out, &json).map_err(|e| format!("failed to write {}: {e}", out.display()))?;
     } else {
         println!("{json}");
+    }
+    if let Some(ref fdb) = env.fork {
+        let _ = fdb.flush_disk_cache();
     }
     Ok(())
 }
@@ -671,6 +701,9 @@ fn cmd_run(args: RunArgs) -> Result<(), String> {
         );
     }
     println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    if let Some(ref fdb) = env.fork {
+        let _ = fdb.flush_disk_cache();
+    }
     Ok(())
 }
 
@@ -843,6 +876,9 @@ fn cmd_eval_cegis(args: EvalCegisArgs) -> Result<(), String> {
         out.flush().map_err(|e| e.to_string())?;
     }
 
+    if let Some(ref fdb) = env.fork {
+        let _ = fdb.flush_disk_cache();
+    }
     Ok(())
 }
 
@@ -1051,6 +1087,9 @@ fn cmd_replay(mut args: ReplayArgs) -> Result<(), String> {
             })
         );
     }
+    if let Some(ref fdb) = env.fork {
+        let _ = fdb.flush_disk_cache();
+    }
     Ok(())
 }
 
@@ -1093,6 +1132,10 @@ fn cmd_exploit(args: ExploitArgs) -> Result<(), String> {
         }
     }
 
+    let lep_cache_dir = args
+        .lep_cache_dir
+        .clone()
+        .or_else(loom_fuzz_bridge::default_lep_cache_dir);
     let code_hex = if let Some(code_path) = &args.code {
         fs::read_to_string(code_path)
             .map_err(|e| format!("read {}: {e}", code_path.display()))?
@@ -1102,7 +1145,9 @@ fn cmd_exploit(args: ExploitArgs) -> Result<(), String> {
         let bundle = AnalysisBundle::from_lep_file(shard_path).map_err(|e| e.to_string())?;
         bytes_hex(bundle.contracts[0].runtime_code())
     } else if let Some(manifest_path) = &args.manifest {
-        let bundle = AnalysisBundle::from_manifest_file(manifest_path).map_err(|e| e.to_string())?;
+        let bundle =
+            AnalysisBundle::from_manifest_file_with_lep_cache(manifest_path, lep_cache_dir.as_deref())
+                .map_err(|e| e.to_string())?;
         let unit = bundle
             .contract(poc.hit_meta.contract)
             .unwrap_or(&bundle.contracts[0]);

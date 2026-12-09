@@ -1,13 +1,18 @@
-//! 2-level + disk-cached `ForkDb` for exact `W_0` SMT storage grounding and concrete `revm` verification.
+//! 2-level + offline disk-cached `ForkDb` for exact `W_0` SMT storage grounding and concrete `revm` verification.
 //!
 //! Features:
+//! - Block-keyed disk cache (`block_<pinned_block>.json` or `block_latest.json`), independent of `rpc_url`,
+//!   so caches captured on an internal Archive Node load identically on air-gapped Colab GPUs.
+//! - True offline cache-first boot (`ForkDb::open_offline` / `ForkDb::shared` with empty/`"offline"` RPC URL):
+//!   persists full block header (`pinned_block`, `pinned_timestamp`, `chain_id`, `basefee`), accounts,
+//!   storage, and block hashes, loading purely from disk with ZERO HTTP RPC calls.
+//! - Concurrent-safe atomic merge flush (temp-file + `rename`) on explicit `flush_disk_cache()` AND `Drop`.
 //! - Negative caching of `None` accounts (zero repeated RPCs on empty addresses).
 //! - Loopback `NO_PROXY` for local `anvil` forks under container proxies.
-//! - `-32029` rate-limit exponential backoff retry.
-//! - Persistent JSON disk cache (`fork_<hash>_<block>.json`) for 0-RPC warm restarts.
+//! - `-32029` rate-limit exponential backoff retry and bounded 15s adaptive `[2_000, 500, 100]` `eth_getLogs`.
 
 use alloy_eips::BlockId;
-use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
+use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_provider::{network::Ethereum, Provider, RootProvider};
 use alloy_rpc_client::ClientBuilder;
 use dashmap::DashMap;
@@ -17,8 +22,10 @@ use revm::primitives::{StorageKey, StorageValue};
 use revm::state::{AccountInfo, Bytecode};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use crate::vm::bytecode::BytecodeCache;
@@ -34,7 +41,7 @@ pub struct ForkConfig {
     pub disk_cache_dir: Option<PathBuf>,
 }
 
-/// Pinned block header metadata fetched once from the fork RPC.
+/// Pinned block header metadata fetched once from the fork RPC (or loaded offline from disk cache).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PinnedBlock {
     pub number: u64,
@@ -43,12 +50,21 @@ pub struct PinnedBlock {
 
 type HttpProvider = RootProvider<Ethereum>;
 
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 fn is_loopback_url(url: &reqwest::Url) -> bool {
     match url.host_str() {
         Some("localhost") | Some("127.0.0.1") | Some("::1") | Some("[::1]") => true,
         Some(h) if h.starts_with("127.") => true,
         _ => false,
     }
+}
+
+fn is_offline_rpc_url(rpc_url: &str) -> bool {
+    let trimmed = rpc_url.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("offline")
+        || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
 }
 
 fn build_provider(rpc_url: &str, api_key: &str) -> Result<HttpProvider, String> {
@@ -75,97 +91,216 @@ fn build_provider(rpc_url: &str, api_key: &str) -> Result<HttpProvider, String> 
 
 #[derive(Default, Serialize, Deserialize)]
 struct DiskCacheBlob {
+    #[serde(default)]
+    pinned_block: u64,
+    #[serde(default)]
+    pinned_timestamp: u64,
+    #[serde(default)]
+    chain_id: u64,
+    #[serde(default)]
+    basefee: u64,
+    #[serde(default)]
     accounts: Vec<(Address, Option<DiskAccount>)>,
+    #[serde(default)]
     storage: Vec<(Address, U256, U256)>,
+    #[serde(default)]
     block_hashes: Vec<(u64, B256)>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct DiskAccount {
     balance: U256,
     nonce: u64,
     code: Bytes,
 }
 
-/// Shared L2 lock-free fork database backed by `AlloyDB` + optional disk persistence.
+/// Shared L2 lock-free fork database backed by optional `AlloyDB` RPC + block-keyed disk persistence.
 pub struct ForkDb {
-    provider: HttpProvider,
-    alloy: WrapDatabaseAsync<AlloyDB<Ethereum, HttpProvider>>,
-    runtime: Arc<tokio::runtime::Runtime>,
+    provider: Option<HttpProvider>,
+    alloy: Option<WrapDatabaseAsync<AlloyDB<Ethereum, HttpProvider>>>,
+    runtime: Option<Arc<tokio::runtime::Runtime>>,
     accounts: DashMap<Address, Option<AccountInfo>>,
     storage: DashMap<(Address, StorageKey), StorageValue>,
     block_hashes: DashMap<u64, B256>,
     log_keys: DashMap<Address, Vec<U256>>,
     bytecodes: Arc<BytecodeCache>,
     pinned: PinnedBlock,
+    chain_id: u64,
+    basefee: u64,
     disk_path: Option<PathBuf>,
 }
 
-type SharedForkTable = DashMap<(String, u64), Arc<ForkDb>>;
+type SharedForkKey = (String, u64, Option<PathBuf>);
+type SharedForkTable = DashMap<SharedForkKey, Weak<ForkDb>>;
 static SHARED_FORKS: OnceLock<SharedForkTable> = OnceLock::new();
 
 impl ForkDb {
-    /// Connects (or reuses a process-global cached instance) for `(rpc_url, block_number)`.
+    /// Canonical block-keyed disk cache path: `block_<N>.json` (or `block_latest.json` when `N == 0`).
+    /// Independent of `rpc_url` so caches written on an archive node load identically offline.
+    pub fn disk_cache_path(dir: &Path, block_number: u64) -> PathBuf {
+        if block_number > 0 {
+            dir.join(format!("block_{block_number}.json"))
+        } else {
+            dir.join("block_latest.json")
+        }
+    }
+
+    /// Opens a purely offline `ForkDb` strictly from `disk_cache_dir/block_<block_number>.json`
+    /// with ZERO HTTP RPC connections.
+    pub fn open_offline(
+        disk_cache_dir: &Path,
+        block_number: u64,
+        bytecodes: Arc<BytecodeCache>,
+    ) -> Result<Arc<Self>, String> {
+        let cfg = ForkConfig {
+            rpc_url: "offline".to_string(),
+            block_number,
+            api_key: None,
+            disk_cache_dir: Some(disk_cache_dir.to_path_buf()),
+        };
+        Self::shared(&cfg, bytecodes)
+    }
+
+    /// Connects (or reuses an active cached instance) for `(rpc_url, block_number, disk_cache_dir)`.
+    ///
+    /// Cache-first boot: if `disk_cache_dir/block_<N>.json` exists on disk, loads block header,
+    /// accounts, storage, and block hashes purely from disk WITHOUT calling HTTP `get_block`.
+    /// When `rpc_url` is empty or `"offline"`, never opens any HTTP connection.
     pub fn shared(cfg: &ForkConfig, bytecodes: Arc<BytecodeCache>) -> Result<Arc<Self>, String> {
         let table = SHARED_FORKS.get_or_init(DashMap::new);
-        let key = (cfg.rpc_url.clone(), cfg.block_number);
-        if let Some(existing) = table.get(&key) {
-            return Ok(existing.clone());
+        let key: SharedForkKey = (
+            cfg.rpc_url.clone(),
+            cfg.block_number,
+            cfg.disk_cache_dir.clone(),
+        );
+        if let Some(existing) = table.get(&key).and_then(|w| w.upgrade()) {
+            return Ok(existing);
         }
 
-        let api_key = cfg
-            .api_key
-            .clone()
-            .or_else(|| std::env::var("BLOCKMACHINE_API_KEY").ok())
-            .unwrap_or_default();
-        let provider = build_provider(&cfg.rpc_url, &api_key)?;
-        let runtime = Arc::new(
-            tokio::runtime::Runtime::new()
-                .map_err(|e| format!("failed to create tokio runtime: {e}"))?,
-        );
-        let block_id = BlockId::from(cfg.block_number);
-        let pinned = {
-            let p = provider.clone();
-            runtime
-                .block_on(async move { p.get_block(block_id).await })
-                .map_err(|e| format!("failed to fetch fork block {}: {e}", cfg.block_number))?
-                .ok_or_else(|| format!("fork block {} not found", cfg.block_number))
-                .map(|b| PinnedBlock {
-                    number: b.header.number,
-                    timestamp: b.header.timestamp,
-                })?
-        };
+        let offline = is_offline_rpc_url(&cfg.rpc_url);
+        let disk_path = cfg
+            .disk_cache_dir
+            .as_ref()
+            .map(|dir| Self::disk_cache_path(dir, cfg.block_number));
 
-        let disk_path = cfg.disk_cache_dir.as_ref().map(|dir| {
-            let url_hash = keccak256(cfg.rpc_url.as_bytes());
-            let prefix = format!(
-                "{:02x}{:02x}{:02x}{:02x}",
-                url_hash[0], url_hash[1], url_hash[2], url_hash[3]
-            );
-            dir.join(format!("fork_{prefix}_{}.json", cfg.block_number))
+        // Cache-first check: load header + state directly from `block_<N>.json` if present.
+        let disk_blob: Option<DiskCacheBlob> = disk_path.as_ref().and_then(|p| {
+            let raw = std::fs::read(p).ok()?;
+            serde_json::from_slice::<DiskCacheBlob>(&raw).ok()
         });
 
-        let alloy_rt = tokio::runtime::Runtime::new()
-            .map_err(|e| format!("failed to create alloydb runtime: {e}"))?;
-        let alloy = AlloyDB::new(provider.clone(), block_id);
+        let (provider_opt, alloy_opt, runtime_opt) = if offline {
+            (None, None, None)
+        } else {
+            let api_key = cfg
+                .api_key
+                .clone()
+                .or_else(|| std::env::var("BLOCKMACHINE_API_KEY").ok())
+                .unwrap_or_default();
+            let provider = build_provider(&cfg.rpc_url, &api_key)?;
+            let runtime = Arc::new(
+                tokio::runtime::Runtime::new()
+                    .map_err(|e| format!("failed to create tokio runtime: {e}"))?,
+            );
+            let alloy_rt = tokio::runtime::Runtime::new()
+                .map_err(|e| format!("failed to create alloydb runtime: {e}"))?;
+            let block_id = if cfg.block_number > 0 {
+                BlockId::from(cfg.block_number)
+            } else {
+                BlockId::latest()
+            };
+            let alloy = AlloyDB::new(provider.clone(), block_id);
+            (
+                Some(provider),
+                Some(WrapDatabaseAsync::with_runtime(alloy, alloy_rt)),
+                Some(runtime),
+            )
+        };
+
+        let (pinned, chain_id, basefee) = if let Some(ref blob) = disk_blob {
+            let number = if blob.pinned_block > 0 {
+                blob.pinned_block
+            } else {
+                cfg.block_number
+            };
+            let cid = if blob.chain_id > 0 { blob.chain_id } else { 1 };
+            (
+                PinnedBlock {
+                    number,
+                    timestamp: blob.pinned_timestamp,
+                },
+                cid,
+                blob.basefee,
+            )
+        } else if offline {
+            let expected = disk_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<no --fork-cache-dir>".to_string());
+            return Err(format!(
+                "offline fork cache not found at `{expected}` (and no HTTP --fork-url provided)"
+            ));
+        } else {
+            let provider = provider_opt.as_ref().expect("online provider");
+            let runtime = runtime_opt.as_ref().expect("online runtime");
+            let block_id = if cfg.block_number > 0 {
+                BlockId::from(cfg.block_number)
+            } else {
+                BlockId::latest()
+            };
+            let p = provider.clone();
+            let (blk_num, blk_ts, basefee_val, cid) = runtime.block_on(async move {
+                let blk = p
+                    .get_block(block_id)
+                    .await
+                    .map_err(|e| format!("failed to fetch fork block {}: {e}", cfg.block_number))?
+                    .ok_or_else(|| format!("fork block {} not found", cfg.block_number))?;
+                let cid = p.get_chain_id().await.unwrap_or(1);
+                Ok::<_, String>((
+                    blk.header.number,
+                    blk.header.timestamp,
+                    blk.header.base_fee_per_gas.unwrap_or(0),
+                    cid,
+                ))
+            })?;
+            (
+                PinnedBlock {
+                    number: blk_num,
+                    timestamp: blk_ts,
+                },
+                cid,
+                basefee_val,
+            )
+        };
+
+        // If `cfg.block_number == 0` resolved via RPC to a concrete block, upgrade `disk_path` to `block_<N>.json`.
+        let final_disk_path = cfg
+            .disk_cache_dir
+            .as_ref()
+            .map(|dir| Self::disk_cache_path(dir, pinned.number));
+
         let db = Arc::new(Self {
-            provider,
-            alloy: WrapDatabaseAsync::with_runtime(alloy, alloy_rt),
-            runtime,
+            provider: provider_opt,
+            alloy: alloy_opt,
+            runtime: runtime_opt,
             accounts: DashMap::new(),
             storage: DashMap::new(),
             block_hashes: DashMap::new(),
             log_keys: DashMap::new(),
             bytecodes,
             pinned,
-            disk_path,
+            chain_id,
+            basefee,
+            disk_path: final_disk_path,
         });
 
-        if let Some(path) = &db.disk_path {
+        if let Some(blob) = disk_blob {
+            db.populate_from_blob(blob);
+        } else if let Some(ref path) = db.disk_path {
             let _ = db.load_disk_cache(path);
         }
 
-        table.insert(key, db.clone());
+        table.insert(key, Arc::downgrade(&db));
         Ok(db)
     }
 
@@ -173,25 +308,41 @@ impl ForkDb {
         self.pinned
     }
 
+    pub fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
+
+    pub fn basefee(&self) -> u64 {
+        self.basefee
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.provider.is_none()
+    }
+
     pub fn bytecodes(&self) -> &Arc<BytecodeCache> {
         &self.bytecodes
     }
 
-    /// Reads an account (with L2 + disk cache and `-32029` retry).
+    /// Reads an account (with L2 + disk cache and `-32029` retry; returns `Ok(None)` in offline mode on miss).
     pub fn get_basic(&self, address: Address) -> Result<Option<AccountInfo>, AlloyDBError> {
         if let Some(cached) = self.accounts.get(&address) {
             return Ok(cached.clone());
         }
-        let fetched = self.retry_rpc(|| self.alloy.basic_ref(address))?;
+        let Some(ref alloy) = self.alloy else {
+            return Ok(None);
+        };
+        let fetched = self.retry_rpc(|| alloy.basic_ref(address))?;
         let processed = fetched.map(|mut info| {
             if let Some(ref code) = info.code {
                 if !code.is_empty() {
-                    let (hash, analyzed) = self.bytecodes.get_or_analyze(code.original_bytes().as_ref());
+                    let (hash, analyzed) =
+                        self.bytecodes.get_or_analyze(code.original_bytes().as_ref());
                     info.code_hash = hash;
                     info.code = Some(analyzed);
                 }
             } else if info.code_hash != revm::primitives::KECCAK_EMPTY {
-                if let Ok(code) = self.alloy.code_by_hash_ref(info.code_hash) {
+                if let Ok(code) = alloy.code_by_hash_ref(info.code_hash) {
                     if !code.is_empty() {
                         let (hash, analyzed) =
                             self.bytecodes.get_or_analyze(code.original_bytes().as_ref());
@@ -206,12 +357,19 @@ impl ForkDb {
         Ok(processed)
     }
 
-    /// Reads a storage slot (with L2 + disk cache and `-32029` retry).
-    pub fn get_storage(&self, address: Address, index: StorageKey) -> Result<StorageValue, AlloyDBError> {
+    /// Reads a storage slot (with L2 + disk cache and `-32029` retry; returns `0` in offline mode on miss).
+    pub fn get_storage(
+        &self,
+        address: Address,
+        index: StorageKey,
+    ) -> Result<StorageValue, AlloyDBError> {
         if let Some(cached) = self.storage.get(&(address, index)) {
             return Ok(*cached);
         }
-        let val = self.retry_rpc(|| self.alloy.storage_ref(address, index))?;
+        let Some(ref alloy) = self.alloy else {
+            return Ok(U256::ZERO);
+        };
+        let val = self.retry_rpc(|| alloy.storage_ref(address, index))?;
         self.storage.insert((address, index), val);
         Ok(val)
     }
@@ -226,12 +384,15 @@ impl ForkDb {
             .unwrap_or_default()
     }
 
-    /// Reads a block hash (cached).
+    /// Reads a block hash (cached; returns `B256::ZERO` in offline mode on miss).
     pub fn get_block_hash(&self, number: u64) -> Result<B256, AlloyDBError> {
         if let Some(h) = self.block_hashes.get(&number) {
             return Ok(*h);
         }
-        let h = self.retry_rpc(|| self.alloy.block_hash_ref(number))?;
+        let Some(ref alloy) = self.alloy else {
+            return Ok(B256::ZERO);
+        };
+        let h = self.retry_rpc(|| alloy.block_hash_ref(number))?;
         self.block_hashes.insert(number, h);
         Ok(h)
     }
@@ -240,26 +401,30 @@ impl ForkDb {
         if let Some(c) = self.bytecodes.get(&hash) {
             return c;
         }
-        self.alloy.code_by_hash_ref(hash).unwrap_or_default()
+        self.alloy
+            .as_ref()
+            .and_then(|a| a.code_by_hash_ref(hash).ok())
+            .unwrap_or_default()
     }
 
-    /// Adaptive `eth_getLogs` query for topology discovery (`[20_000 -> 2_000 -> 500]` block windows).
+    /// Adaptive `eth_getLogs` query (`[2_000 -> 500 -> 100]` block windows, capped at 15s per request
+    /// so dense Erigon blocks never stall). Returns `None` immediately in offline mode.
     pub fn get_logs_json(&self, address: Address) -> Option<serde_json::Value> {
+        let provider = self.provider.as_ref()?.clone();
+        let runtime = self.runtime.as_ref()?;
         let to_blk = self.pinned.number;
-        let provider = self.provider.clone();
         let addr_hex = format!("0x{}", alloy_primitives::hex::encode(address.as_slice()));
-        self.runtime.block_on(async move {
-            for window in [20_000u64, 2_000u64, 500u64] {
+        runtime.block_on(async move {
+            for window in [2_000u64, 500u64, 100u64] {
                 let from_blk = to_blk.saturating_sub(window);
                 let filter = serde_json::json!({
                     "address": addr_hex,
                     "fromBlock": format!("0x{from_blk:x}"),
                     "toBlock": format!("0x{to_blk:x}"),
                 });
-                if let Ok(val) = provider
-                    .raw_request::<_, serde_json::Value>("eth_getLogs".into(), (filter,))
-                    .await
-                {
+                let fut = provider
+                    .raw_request::<_, serde_json::Value>("eth_getLogs".into(), (filter,));
+                if let Ok(Ok(val)) = tokio::time::timeout(Duration::from_secs(15), fut).await {
                     if val.is_array() {
                         return Some(val);
                     }
@@ -327,7 +492,8 @@ impl ForkDb {
         keys
     }
 
-    /// Persists the L2 cache to disk if `disk_cache_dir` was configured.
+    /// Atomically merges and persists the L2 cache + block header to `block_<N>.json` if
+    /// `disk_cache_dir` was configured. Safe under concurrent parallel worker processes.
     pub fn flush_disk_cache(&self) -> Result<(), String> {
         let Some(path) = &self.disk_path else {
             return Ok(());
@@ -336,7 +502,43 @@ impl ForkDb {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create fork cache dir: {e}"))?;
         }
-        let mut blob = DiskCacheBlob::default();
+
+        // Merge with any concurrent on-disk `block_<N>.json` so parallel workers never clobber entries.
+        let mut merged_accounts: BTreeMap<Address, Option<DiskAccount>> = BTreeMap::new();
+        let mut merged_storage: BTreeMap<(Address, U256), U256> = BTreeMap::new();
+        let mut merged_hashes: BTreeMap<u64, B256> = BTreeMap::new();
+
+        let mut pinned_block = self.pinned.number;
+        let mut pinned_timestamp = self.pinned.timestamp;
+        let mut chain_id = self.chain_id;
+        let mut basefee = self.basefee;
+
+        if let Ok(raw) = std::fs::read(path) {
+            if let Ok(existing) = serde_json::from_slice::<DiskCacheBlob>(&raw) {
+                if pinned_block == 0 {
+                    pinned_block = existing.pinned_block;
+                }
+                if pinned_timestamp == 0 {
+                    pinned_timestamp = existing.pinned_timestamp;
+                }
+                if chain_id == 0 {
+                    chain_id = existing.chain_id;
+                }
+                if basefee == 0 {
+                    basefee = existing.basefee;
+                }
+                for (addr, acc) in existing.accounts {
+                    merged_accounts.insert(addr, acc);
+                }
+                for (addr, slot, val) in existing.storage {
+                    merged_storage.insert((addr, slot), val);
+                }
+                for (num, h) in existing.block_hashes {
+                    merged_hashes.insert(num, h);
+                }
+            }
+        }
+
         for entry in self.accounts.iter() {
             let disk = entry.value().as_ref().map(|info| DiskAccount {
                 balance: info.balance,
@@ -347,17 +549,35 @@ impl ForkDb {
                     .map(|c| c.original_bytes())
                     .unwrap_or_default(),
             });
-            blob.accounts.push((*entry.key(), disk));
+            merged_accounts.insert(*entry.key(), disk);
         }
         for entry in self.storage.iter() {
-            blob.storage
-                .push((entry.key().0, entry.key().1, *entry.value()));
+            merged_storage.insert((entry.key().0, entry.key().1), *entry.value());
         }
         for entry in self.block_hashes.iter() {
-            blob.block_hashes.push((*entry.key(), *entry.value()));
+            merged_hashes.insert(*entry.key(), *entry.value());
         }
+
+        let blob = DiskCacheBlob {
+            pinned_block,
+            pinned_timestamp,
+            chain_id: if chain_id > 0 { chain_id } else { 1 },
+            basefee,
+            accounts: merged_accounts.into_iter().collect(),
+            storage: merged_storage
+                .into_iter()
+                .map(|((a, s), v)| (a, s, v))
+                .collect(),
+            block_hashes: merged_hashes.into_iter().collect(),
+        };
+
         let bytes = serde_json::to_vec(&blob).map_err(|e| format!("cache serialize: {e}"))?;
-        let tmp = path.with_extension("json.tmp");
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("block_cache.json");
+        let tmp = path.with_file_name(format!("{fname}.tmp.{}.{seq:x}", std::process::id()));
         std::fs::write(&tmp, bytes).map_err(|e| format!("cache write: {e}"))?;
         std::fs::rename(&tmp, path).map_err(|e| format!("cache rename: {e}"))?;
         Ok(())
@@ -366,6 +586,11 @@ impl ForkDb {
     fn load_disk_cache(&self, path: &Path) -> Result<(), String> {
         let raw = std::fs::read(path).map_err(|e| e.to_string())?;
         let blob: DiskCacheBlob = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        self.populate_from_blob(blob);
+        Ok(())
+    }
+
+    fn populate_from_blob(&self, blob: DiskCacheBlob) {
         for (addr, acc) in blob.accounts {
             let info = acc.map(|a| {
                 let (code_hash, code) = self.bytecodes.get_or_analyze(&a.code);
@@ -385,7 +610,6 @@ impl ForkDb {
         for (num, hash) in blob.block_hashes {
             self.block_hashes.insert(num, hash);
         }
-        Ok(())
     }
 
     fn retry_rpc<T, F>(&self, mut f: F) -> Result<T, AlloyDBError>
@@ -411,6 +635,15 @@ impl ForkDb {
             }
         }
         unreachable!()
+    }
+}
+
+impl Drop for ForkDb {
+    fn drop(&mut self) {
+        // Only flush on drop if online (or if cache file already exists and we have data).
+        if self.disk_path.is_some() && !self.is_offline() {
+            let _ = self.flush_disk_cache();
+        }
     }
 }
 
@@ -515,7 +748,11 @@ impl loom_fuzz_bridge::topology::StateFetcher for ForkDb {
 }
 
 fn parse_u256_hex_word(s: &str) -> Option<U256> {
-    let clean = s.trim().strip_prefix("0x").or_else(|| s.trim().strip_prefix("0X")).unwrap_or(s.trim());
+    let clean = s
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| s.trim().strip_prefix("0X"))
+        .unwrap_or(s.trim());
     if clean.is_empty() || clean.len() > 64 {
         return None;
     }

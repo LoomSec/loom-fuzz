@@ -10,7 +10,7 @@ If you are an AI agent (or engineer) landing on one of the three machines, jump 
 
 | Machine | Hardware & Network Role | Jump To | Primary Inputs | Required Outputs & Success Gate |
 |---|---|---|---|---|
-| **Machine A** | **Internal Archive Node Server** *(EPYC 7713 / Linux x86_64, 0 Colab CU, internal RPC only)* | [§1. Machine A — Archive Node Server](#1-machine-a--archive-node-server-offline-data-harvesting-0-colab-cu) | Sibling `loom-evm` + `loom-fuzz`, `z3`, internal `ARCHIVE_RPC_URL`, DeFiHackLabs quarantine manifest | `dataset_bundle.tar.gz` (`sft_train.jsonl`, `quarantined_mainnet_tasks.jsonl`, `bin/loom-fuzz`, `fork_cache/`, `checkpoint.json`) uploaded to Google Drive `MyDrive/loom-synth-v0.3/` (`<= 5 GB`) or HuggingFace Private Dataset (`> 5 GB`). Gate: `--probe` `recommended_tracer != none`, 50-sample smoke → 1,000-sample Phase 0 → 15k–25k deduplicated formal corpus, `0` quarantine leaks. |
+| **Machine A** | **Internal Archive Node Server** *(EPYC 7713 / Linux x86_64, 0 Colab CU, internal RPC only)* | [§1. Machine A — Archive Node Server](#1-machine-a--archive-node-server-offline-data-harvesting-0-colab-cu) | Sibling `loom-evm` + `loom-fuzz`, `z3`, internal `ARCHIVE_RPC_URL`, DeFiHackLabs quarantine manifest | `dataset_bundle.tar.gz` (`sft_train.jsonl`, `quarantined_mainnet_tasks.jsonl`, `bin/loom-fuzz`, `fork_cache/`, `lep_cache/`, `manifests/`, `code_cache/`, `checkpoint.json`) uploaded to Google Drive `MyDrive/loom-synth-v0.3/` (`<= 5 GB`) or HuggingFace Private Dataset (`> 5 GB`). Gate: `--probe` `recommended_tracer != none`, 50-sample smoke → 1,000-sample Phase 0 → 15k–25k deduplicated formal corpus, `0` quarantine leaks. |
 | **Machine B** | **Google Colab** *(L4 24 GB + A100-80GB, 2,583.08 CU budget, no access to internal archive IP)* | [§2. Machine B — Google Colab](#2-machine-b--google-colab-258308-cu-4-phase-training-plan) | `dataset_bundle.tar.gz` in `MyDrive/loom-synth-v0.3/` (or HF Private Dataset), `apt install z3` | Trained & merged `loom-synth-7b-rtx4090/` FP8/BF16 checkpoint in `MyDrive/loom-synth-v0.3/`. Gate: `phase0_smoke_3b` PASS → `phase1_sft_7b` loss converges → `phase2_grpo_7b` reward rises (`0% sat_spurious`) → `phase3_export_4090` + `runtime.unassign()`. |
 | **Machine C** | **Internal RTX 4090 (24 GB) Server** *(Step 0 zero-shot baseline & final production inference)* | [§3. Machine C — RTX 4090 Server](#3-machine-c--rtx-4090-24-gb-server-step-0-zero-shot-baseline--production-inference) | `loom-fuzz` release binary, `requirements.txt`, pretrained `Qwen/Qwen2.5-Coder-7B-Instruct` (Step 0) → trained `loom-synth-7b-rtx4090/` (final) | Step C.0 zero-shot 21-case baseline JSON/log **before** Phase 1; Step C.1 live `loom-synth.server` (`--dtype fp8 --batch-g 8..16`) + end-to-end `loom-fuzz run` → 1-cmd `replay` → `exploit --fork`. |
 
@@ -29,7 +29,7 @@ Core 1 (`crates/cegis/src/concolic/`, exact 1-to-1 shadow symbolic execution ins
 | Median Z3 Solve Time (`smt_ms`) | **`14.8 ms`** across Z3-solved cases (`0.0 ms` overall median; max `139.4 ms`) |
 | 1-Command Deterministic `replay` (auto-inheriting `poc.fork`) | **`16 / 16` (`100.0%`) PASS** |
 | Live Foundry `forge test` (`exploit --fork` / L2) | **`11 / 13` PASS** (`GFOX`, `NOON`, `Bancor`, `MEV_0ad8`, `SpankChain`, `vvisr-rewards`, `Yearn_ydai`, `Popsicle`, `PLN`, `anyswap-v4router`, `socket-route`) |
-| Workspace Test & Lint Gate | **`55 / 55` Rust release tests PASS**, **`0` `clippy -D warnings`**, **`17 / 17` Python unit tests PASS** |
+| Workspace Test & Lint Gate | **`58 / 58` Rust release tests PASS**, **`0` `clippy -D warnings`**, **`18 / 18` Python unit tests PASS** |
 
 Every skeleton $\sigma \in \lambda_{\text{EVM}}$ proposed by Core 2 is graded by a **sound, sub-20ms, 0%-spurious exact Verifier** (`loom-fuzz eval-cegis`), giving Pure Binary GRPO (`R = 1.0` iff `sat_confirmed`, `0.0` otherwise) a noise-free RLVR signal.
 
@@ -100,8 +100,9 @@ Always scale through three explicit tiers, passing **`--fork-cache-dir`** on eve
 ```bash
 export HARVEST_ROOT="/data/loom-harvest"
 export FORK_CACHE="$HARVEST_ROOT/fork_cache"
+export LEP_CACHE="$HARVEST_ROOT/lep_cache"
 export QUARANTINE_MANIFEST="/path/to/defihacklabs_quarantine.json"
-mkdir -p "$HARVEST_ROOT/smoke50" "$FORK_CACHE"
+mkdir -p "$HARVEST_ROOT/smoke50" "$FORK_CACHE" "$LEP_CACHE"
 
 NO_PROXY=127.0.0.1,localhost python3 python/loom_synth/harvest_archive.py \
   --rpc-url "$ARCHIVE_RPC_URL" \
@@ -111,11 +112,13 @@ NO_PROXY=127.0.0.1,localhost python3 python/loom_synth/harvest_archive.py \
   --loom-fuzz-bin ./target/release/loom-fuzz \
   --quarantine-manifest "$QUARANTINE_MANIFEST" \
   --fork-cache-dir "$FORK_CACHE" \
+  --lep-cache-dir "$LEP_CACHE" \
+  --workers 4 \
   --max-samples 50 \
   --resume
 ```
 
-**Gate A.2.1**: Confirm `smoke50/checkpoint.json` shows `sat_confirmed >= 30`, `smoke50/sft_train.jsonl` contains both base skeletons and paired `MinimalUnsatCore` repair records, `smoke50/grpo_tasks.jsonl` has multi-contract (`>= 2`) bundles pinned to `fork_block = B - 1`, `fork_cache/` is non-empty, and `0` quarantined addresses/codehashes appear.
+**Gate A.2.1**: Confirm `smoke50/checkpoint.json` shows `sat_confirmed >= 30`, `smoke50/sft_train.jsonl` contains both base skeletons and paired `MinimalUnsatCore` repair records, `smoke50/grpo_tasks.jsonl` has multi-contract (`>= 2`) bundles pinned to `fork_block = B - 1`, `fork_cache/block_*.json`, `lep_cache/*.lep`, `manifests/`, and `code_cache/` are all populated, and `0` quarantined addresses/codehashes appear.
 
 #### Tier 2 — 1,000-Sample Multi-Year Phase 0 L4 Smoke Corpus
 
@@ -136,11 +139,16 @@ for RANGE in "13000000:13200000" "16000000:16200000" "19000000:19200000" "210000
     --loom-fuzz-bin ./target/release/loom-fuzz \
     --quarantine-manifest "$QUARANTINE_MANIFEST" \
     --fork-cache-dir "$FORK_CACHE" \
+    --lep-cache-dir "$LEP_CACHE" \
+    --workers 4 \
     --max-samples 250 \
     --resume
 done
 
-# Merge the 4 multi-year windows into phase0_1k/{sft_train,grpo_tasks}.jsonl
+# Merge the 4 multi-year windows into phase0_1k/{sft_train,grpo_tasks}.jsonl + manifests/ + code_cache/
+mkdir -p "$HARVEST_ROOT/phase0_1k/manifests" "$HARVEST_ROOT/phase0_1k/code_cache"
+cp -n "$HARVEST_ROOT"/phase0_1k/*/manifests/*.json "$HARVEST_ROOT/phase0_1k/manifests/" 2>/dev/null || true
+cp -n "$HARVEST_ROOT"/phase0_1k/*/code_cache/*.hex "$HARVEST_ROOT/phase0_1k/code_cache/" 2>/dev/null || true
 cat "$HARVEST_ROOT"/phase0_1k/*/sft_train.jsonl > "$HARVEST_ROOT/phase0_1k/sft_train.jsonl"
 cat "$HARVEST_ROOT"/phase0_1k/*/grpo_tasks.jsonl > "$HARVEST_ROOT/phase0_1k/grpo_tasks.jsonl"
 wc -l "$HARVEST_ROOT/phase0_1k/sft_train.jsonl" "$HARVEST_ROOT/phase0_1k/grpo_tasks.jsonl"
@@ -154,7 +162,7 @@ Build the **3-pillar zero-leakage dataset**:
 
 | Pillar | Source & Tool | Target Volume | Role in Training |
 |---|---|---:|---|
-| **Pillar 1 (Primary Real Multi-Contract Corpus)** | Internal Archive Node via `harvest_archive.py` (blocks strictly snapped to `B - 1`, verified `sat_confirmed` by `eval-cegis`, paired `MinimalUnsatCore` repairs, **codehash-topology deduplicated** so MEV pools cannot dominate) | **15,000 – 25,000** unique multi-contract topologies (`>= 2` contracts, positive net ETH/WETH/USDC/USDT/DAI/WBTC gain) | Primary SFT distribution (65–70%) & primary GRPO RLVR pool |
+| **Pillar 1 (Primary Real Multi-Contract Corpus)** | Internal Archive Node via `harvest_archive.py` (blocks strictly snapped to `B - 1`, strict zero-altcoin-spend conservation filter `net_delta[T] >= 0` across every ERC-20 `Transfer` token, call-tree `manifests/*.json` without slow `--auto-topology`, single batched `eval-cegis` verification + paired `MinimalUnsatCore` repairs, **codehash-topology deduplicated** so MEV pools cannot dominate) | **15,000 – 25,000** unique multi-contract topologies (`>= 2` contracts, positive net ETH/WETH/USDC/USDT/DAI/WBTC gain) | Primary SFT distribution (65–70%) & primary GRPO RLVR pool |
 | **Pillar 2 (Strict Temporal-Split Historical Exploits)** | **Train split**: 2018–2023 historical exploits + non-ETH chains (BSC/Arbitrum/Polygon/Optimism). **Blind test split (STRICTLY QUARANTINED)**: 2024–2026 Ethereum mainnet exploits. | **200 – 500** multi-step/callback exploit trajectories | High-signal multi-step & flash-loan/reentrancy `splice` grounding |
 | **Pillar 3 (Cold-Start Grammar Scaffolding)** | `python3 -m loom_synth.synth_data` (grammar-driven multi-contract state machines + `.lep` algebraic perturbations + HER) | **5,000 – 10,000** records (**strictly capped at 15–20%** of total SFT mix) | EBNF syntax & UNSAT-repair bootstrapping without diluting real mainnet bytecode distributions |
 
@@ -170,6 +178,8 @@ NO_PROXY=127.0.0.1,localhost python3 python/loom_synth/harvest_archive.py \
   --loom-fuzz-bin ./target/release/loom-fuzz \
   --quarantine-manifest "$QUARANTINE_MANIFEST" \
   --fork-cache-dir "$FORK_CACHE" \
+  --lep-cache-dir "$LEP_CACHE" \
+  --workers 4 \
   --max-samples 20000 \
   --resume
 
@@ -214,9 +224,9 @@ cat \
 wc -l "$HARVEST_ROOT/full/sft_merged.jsonl" "$HARVEST_ROOT/full/grpo_tasks_dedup.jsonl"
 ```
 
-### Step A.3 — Pack Air-Gapped Transfer Bundle (Including `fork_cache/` & `bin/loom-fuzz`)
+### Step A.3 — Pack Air-Gapped Transfer Bundle (`fork_cache/`, `lep_cache/`, `manifests/`, `code_cache/`, `bin/loom-fuzz`)
 
-> **CRITICAL AIR-GAP RULE**: Always include `fork_cache/` and the portable `x86-64-v3` `bin/loom-fuzz` binary inside the transfer bundle! Colab (Machine B) **cannot** reach your internal archive node IP during Phase 2 GRPO; with `fork_cache/` bundled locally, `loom-fuzz eval-cegis` resolves every storage slot, bytecode, and block header 100% offline from disk.
+> **CRITICAL AIR-GAP RULE**: Always include `fork_cache/` (block-keyed `block_<N>.json` snapshots), `lep_cache/` (codehash-keyed `<sha>.lep` shards), `manifests/`, `code_cache/`, and the portable `x86-64-v3` `bin/loom-fuzz` binary inside the transfer bundle! Colab (Machine B) **cannot** reach your internal archive node IP during Phase 2 GRPO; `loom-fuzz eval-cegis --fork --fork-block <N> --fork-cache-dir <dir> --lep-cache-dir <dir>` runs **100% offline with NO `--fork-url`**.
 
 ```bash
 export TRANSFER_DIR="$HARVEST_ROOT/transfer"
@@ -229,8 +239,11 @@ cp "$HARVEST_ROOT/full/grpo_tasks_dedup.jsonl"      "$TRANSFER_DIR/quarantined_m
 cp "$HARVEST_ROOT/full/checkpoint.json"             "$TRANSFER_DIR/checkpoint.json"
 cp ./target/release/loom-fuzz                       "$TRANSFER_DIR/bin/loom-fuzz"
 cp -a "$FORK_CACHE"                                 "$TRANSFER_DIR/fork_cache"
+cp -a "$LEP_CACHE"                                  "$TRANSFER_DIR/lep_cache"
+cp -a "$HARVEST_ROOT/full/manifests"                "$TRANSFER_DIR/manifests"
+cp -a "$HARVEST_ROOT/full/code_cache"               "$TRANSFER_DIR/code_cache"
 
-# Pack self-contained bundle (or use harvest_archive.py --pack-tarball --include-bin for single-dir runs)
+# Pack self-contained bundle (single-dir runs can also use `harvest_archive.py --pack-tarball ... --include-bin ...`)
 tar -czvf "$HARVEST_ROOT/dataset_bundle.tar.gz" -C "$TRANSFER_DIR" .
 ls -lh "$HARVEST_ROOT/dataset_bundle.tar.gz"
 sha256sum "$HARVEST_ROOT/dataset_bundle.tar.gz"
@@ -291,27 +304,19 @@ if [ -f "$DRIVE_OUT/grpo_tasks.jsonl" ] && [ ! -f "$DRIVE_OUT/quarantined_mainne
   cp "$DRIVE_OUT/grpo_tasks.jsonl" "$DRIVE_OUT/quarantined_mainnet_tasks.jsonl"
 fi
 
-# 4. Copy loom-fuzz binary + fork_cache to fast local NVMe SSD and wrap with offline --fork-cache-dir
-cp "$DRIVE_OUT/bin/loom-fuzz" /content/work/loom-fuzz.real
-chmod +x /content/work/loom-fuzz.real
+# 4. Stage loom-fuzz binary + caches onto fast local NVMe SSD
+cp "$DRIVE_OUT/bin/loom-fuzz" /content/work/loom-fuzz
+chmod +x /content/work/loom-fuzz
 if [ -d "$DRIVE_OUT/fork_cache" ] && [ ! -d /content/work/fork_cache ]; then
   cp -a "$DRIVE_OUT/fork_cache" /content/work/fork_cache
 fi
-
-# Air-gapped wrapper: automatically injects `--fork-cache-dir /content/work/fork_cache` on every eval-cegis call
-cat > /content/work/loom-fuzz-offline <<'SH'
-#!/usr/bin/env bash
-if [ "${1:-}" = "eval-cegis" ] && [ -d /content/work/fork_cache ]; then
-  shift
-  exec /content/work/loom-fuzz.real eval-cegis --fork-cache-dir /content/work/fork_cache "$@"
+if [ -d "$DRIVE_OUT/lep_cache" ] && [ ! -d /content/work/lep_cache ]; then
+  cp -a "$DRIVE_OUT/lep_cache" /content/work/lep_cache
 fi
-exec /content/work/loom-fuzz.real "$@"
-SH
-chmod +x /content/work/loom-fuzz-offline
-/content/work/loom-fuzz-offline --help
+/content/work/loom-fuzz --help
 ```
 
-**Gate B.0**: `z3 --version` succeeds, `/content/work/loom-fuzz-offline --help` succeeds, `$DRIVE_OUT/sft_train.jsonl`, `$DRIVE_OUT/quarantined_mainnet_tasks.jsonl`, and `/content/work/fork_cache` are all present.
+**Gate B.0**: `z3 --version` succeeds, `/content/work/loom-fuzz --help` succeeds, and `$DRIVE_OUT/sft_train.jsonl`, `$DRIVE_OUT/quarantined_mainnet_tasks.jsonl`, `/content/work/fork_cache`, and `/content/work/lep_cache` are all present.
 
 ### Step B.1 — Phase 0 (`phase0_smoke_3b`, L4 24 GB, ~20 CU)
 
@@ -326,14 +331,16 @@ PYTHONPATH=python python3 -m loom_synth.train_grpo \
   --corpus "$DRIVE_OUT/quarantined_mainnet_tasks.jsonl" \
   --sft-ckpt "$DRIVE_OUT/sft-3b-smoke" \
   --out "$DRIVE_OUT/loom-synth-3b-smoke" \
-  --loom-fuzz-bin /content/work/loom-fuzz-offline \
+  --loom-fuzz-bin /content/work/loom-fuzz \
+  --fork-cache-dir /content/work/fork_cache \
+  --lep-cache-dir /content/work/lep_cache \
   --preset smoke-3b-l4 --auto-resume \
   --group-size 8 --epochs 1 --save-every 25 --max-steps 50
 ```
 
 **Pass/Fail Gate before Phase 1 (DO NOT advance to A100 unless ALL pass)**:
 1. `sft-3b-smoke/config.json`, `graph_encoder.safetensors`, and `lora_adapter/` saved to Drive; SFT loss decreases monotonically.
-2. `train_grpo` invokes `/content/work/loom-fuzz-offline eval-cegis` with `0` RPC network crashes and logs non-zero `sat_confirmed` rewards (`sat_spurious == 0`).
+2. `train_grpo` invokes `/content/work/loom-fuzz eval-cegis --fork --fork-block <N> --fork-cache-dir ... --lep-cache-dir ...` with `0` RPC network crashes and logs non-zero `sat_confirmed` rewards (`sat_spurious == 0`).
 3. Re-running with `--auto-resume` resumes cleanly from the latest `ckpt-<N>`.
 
 ### Step B.2 — Phase 1 (`phase1_sft_7b`, A100-80GB, ~320 CU)
@@ -356,7 +363,9 @@ PYTHONPATH=python python3 -m loom_synth.train_grpo \
   --corpus "$DRIVE_OUT/quarantined_mainnet_tasks.jsonl" \
   --sft-ckpt "$DRIVE_OUT/sft-7b" \
   --out "$DRIVE_OUT/loom-synth-7b" \
-  --loom-fuzz-bin /content/work/loom-fuzz-offline \
+  --loom-fuzz-bin /content/work/loom-fuzz \
+  --fork-cache-dir /content/work/fork_cache \
+  --lep-cache-dir /content/work/lep_cache \
   --preset prod-7b-a100 --auto-resume \
   --group-size 8 --epochs 1 --lr-lora 5e-6 --lr-graph 2e-5 \
   --kl-beta 0.04 --save-every 50
