@@ -36,9 +36,10 @@ pub use cascade::{
     UnshardedReturnEncoding,
 };
 pub use engine::{
-    compute_depth1_unsat_cones, fuzz_bundle, parse_pillar1_witness_json, train_step_on_bundle,
-    warmstart_pillar1_on_bundle, FuzzBundleResult, FuzzerConfig, Pillar1WarmstartReport,
-    Pillar1WitnessStep, TrainStepReport, WinningPath,
+    collect_rl_rollout_grads, collect_warmstart_grads, compute_depth1_unsat_cones, fuzz_bundle,
+    parse_pillar1_witness_json, train_step_on_bundle, warmstart_pillar1_on_bundle,
+    FuzzBundleResult, FuzzerConfig, Pillar1WarmstartReport, Pillar1WitnessStep, TrainStepReport,
+    WinningPath,
 };
 pub use recorder::{
     CallBoundaryRecorder, CallSpineEdge, DirtyStorageTouch, MidCallCheckpoint, SpineCallKind,

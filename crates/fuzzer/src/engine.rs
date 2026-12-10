@@ -486,6 +486,249 @@ pub fn train_step_on_bundle(
     }
 }
 
+/// Lock-free worker variant of [`train_step_on_bundle`] for bounded data-parallel training:
+/// runs `config.max_episodes` closed-loop Gumbel-PUCT + Depth-`>= 2` causal-cone HER rollouts
+/// against an immutable `&RelMpnn`, accumulates exact analytical mini-batch gradients into a
+/// single `Vec<f32>`, and drops the local `StateTree` & `HerReplayBuffer` before returning so
+/// peak RSS stays strictly bounded across thousands of offline corpus bundles.
+pub fn collect_rl_rollout_grads(
+    bundle: &AnalysisBundle,
+    base_state: Arc<BaseState>,
+    bundle_id: u64,
+    mpnn: &RelMpnn,
+    config: &FuzzerConfig,
+    batch_size: usize,
+) -> (Option<Vec<f32>>, TrainStepReport) {
+    let hg = LepHypergraph::from_bundle(bundle);
+    let (node_types, node_feats, edges) = hg.static_node_features();
+    let static_emb = mpnn.encode_static(&node_types, &node_feats, &edges);
+
+    let mut tree = StateTree::new(base_state, bundle, &hg, config.state_tree.clone());
+    let tracked_tokens = collect_tracked_tokens(&tree, &config.tracked_tokens);
+    let initial_equity = {
+        let mut root_db = tree.world_db_at(tree.root_id());
+        let coalition = tree.coalition();
+        snapshot_initial_equity(
+            &mut root_db,
+            &coalition,
+            &tracked_tokens,
+            config.state_tree.initial_timestamp,
+            config.state_tree.initial_block_number,
+        )
+    };
+
+    let depth1_unsat_cones = compute_depth1_unsat_cones(&hg, bundle, &tree);
+
+    let mut cascade = CascadeExecutor::new();
+    cascade.enable_tier1 = config.enable_tier1;
+    let planner = GumbelPuct::new(config.gumbel_puct);
+    let mut rng = DeterministicRng::from_seed(
+        config.rng_seed ^ bundle_id.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+    );
+    let mut local_replay = HerReplayBuffer::new(loom_fuzz_rl::HerConfig::default());
+
+    let mut total_mpnn_us = 0u128;
+    let mut total_mpnn_calls = 0u64;
+    let mut total_expansions = 0u64;
+    let mut agg_ingest = IngestStats::default();
+    let mut econ_wins = 0usize;
+    let mut episodes_collected = 0usize;
+
+    for ep in 0..config.max_episodes.max(1) {
+        episodes_collected += 1;
+        let start_state = select_episode_root(&tree, ep, &mut rng);
+        let ep_out = run_single_episode(
+            bundle,
+            &hg,
+            mpnn,
+            &static_emb,
+            &mut tree,
+            &mut cascade,
+            &planner,
+            &initial_equity,
+            &tracked_tokens,
+            config,
+            start_state,
+            bundle_id,
+            &mut rng,
+            &mut total_mpnn_us,
+            &mut total_mpnn_calls,
+            &mut total_expansions,
+        );
+        if ep_out.trajectory.econ_win {
+            econ_wins += 1;
+        }
+
+        let step_actions_per_t = ep_out.raw_actions_per_step.clone();
+        let hop_fn = |step_idx: usize, guard_node_id: u32| -> Vec<u32> {
+            let guard_base =
+                (hg.morphisms.len() + hg.slot_families.len() + hg.call_sites.len()) as u32;
+            let fg_idx = guard_node_id.saturating_sub(guard_base);
+            let m_hops = hg.shortest_causal_hop_distances(&CausalGoal::Guard(fg_idx));
+            step_actions_per_t
+                .get(step_idx)
+                .map(|acts| {
+                    acts.iter()
+                        .map(|a| a.causal_hop_distance(&hg, &m_hops))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let st = local_replay.ingest_episode_with_goal_hops(
+            &ep_out.trajectory,
+            &depth1_unsat_cones,
+            Some(&hop_fn),
+        );
+        accumulate_ingest(&mut agg_ingest, st);
+    }
+
+    let samples = local_replay.samples();
+    let mut loss = 0.0f32;
+    let mut samples_trained = 0usize;
+    let out_grads = if !samples.is_empty() && batch_size > 0 {
+        let eff_batch = batch_size.min(samples.len()).max(1);
+        let (emb, sc) = mpnn.encode_static_with_cache(&node_types, &node_feats, &edges);
+        let mut grads = vec![0.0f32; mpnn.param_count()];
+        let grad_scale = 1.0 / (eff_batch as f32);
+
+        for b in 0..eff_batch {
+            let pick = if samples.len() <= eff_batch {
+                b % samples.len()
+            } else {
+                rng.gen_range_usize(samples.len())
+            };
+            let sample = &samples[pick];
+            let neg_prior = (!sample.prior_hop_distances.is_empty()).then(|| {
+                hop_distances_to_neg_prior(
+                    &sample.prior_hop_distances,
+                    DEFAULT_UNREACHABLE_PENALTY,
+                )
+            });
+            let lb = mpnn.loss_and_backward(
+                &emb,
+                Some(&sc),
+                &sample.state_delta,
+                sample.goal,
+                &sample.legal_actions,
+                neg_prior.as_deref(),
+                &sample.pi_gumbel,
+                sample.target_z,
+                grad_scale,
+                &mut grads,
+            );
+            loss += lb.total * grad_scale;
+            samples_trained += 1;
+        }
+        Some(grads)
+    } else {
+        None
+    };
+
+    let rep = TrainStepReport {
+        episodes_collected,
+        econ_wins,
+        ingest_stats: agg_ingest,
+        samples_trained,
+        initial_loss: loss,
+        final_loss: loss,
+        last_grad_norm: 0.0,
+        state_tree_nodes: tree.len(),
+    };
+    (out_grads, rep)
+}
+
+/// Lock-free worker variant of [`warmstart_pillar1_on_bundle`]: evaluates 1 Pillar-1 trajectory
+/// against an immutable `&RelMpnn` and returns `(grads, avg_loss, matched_steps)`.
+pub fn collect_warmstart_grads(
+    bundle: &AnalysisBundle,
+    witness_steps: &[Pillar1WitnessStep],
+    mpnn: &RelMpnn,
+) -> Option<(Vec<f32>, f32, usize)> {
+    let hg = LepHypergraph::from_bundle(bundle);
+    if hg.morphisms.is_empty() || witness_steps.is_empty() {
+        return None;
+    }
+
+    let (node_types, node_feats, edges) = hg.static_node_features();
+    let m_hops = hg.shortest_causal_hop_distances(&CausalGoal::Econ);
+
+    let mut expert_actions: Vec<Action> = Vec::new();
+    for ws in witness_steps {
+        if ws.is_splice {
+            if let Some(cs) = hg.call_sites.iter().find(|cs| {
+                cs.contract_id == ws.contract_id
+                    && (ws.call_site.is_none() || Some(cs.call_instance) == ws.call_site)
+            }) {
+                let mut cb_mids = Vec::new();
+                for &(cb_c, cb_sel) in &ws.cb_calls {
+                    if let Some(m) = find_matching_morphism(&hg, cb_c, cb_sel) {
+                        cb_mids.push(m);
+                    }
+                }
+                expert_actions.push(Action::Splice {
+                    call_site_id: cs.id,
+                    cb_morphisms: cb_mids,
+                });
+                continue;
+            }
+        }
+        if let Some(mid) = find_matching_morphism(&hg, ws.contract_id, ws.selector) {
+            expert_actions.push(Action::Step { morphism_id: mid });
+        }
+    }
+
+    if expert_actions.is_empty() {
+        return None;
+    }
+    let matched_steps = expert_actions.len();
+    expert_actions.push(Action::CommitTx {
+        warp_delta: 0,
+        roll_delta: 0,
+    });
+
+    let unsat_empty = loom_fuzz_rl::UnsatMaskState::new();
+    let (emb, sc) = mpnn.encode_static_with_cache(&node_types, &node_feats, &edges);
+    let mut grads = vec![0.0f32; mpnn.param_count()];
+    let grad_scale = 1.0 / (expert_actions.len() as f32);
+    let mut total_loss = 0.0f32;
+
+    for (t, exp_act) in expert_actions.iter().enumerate() {
+        let (mut cand_acts, _) = enumerate_actions(&hg, None, &unsat_empty, t > 0, 3);
+        let idx = if let Some(pos) = cand_acts.iter().position(|a| a == exp_act) {
+            pos
+        } else {
+            cand_acts.push(exp_act.clone());
+            cand_acts.len() - 1
+        };
+        let rl_targets: Vec<ActionTarget> =
+            cand_acts.iter().map(|a| a.to_rl_target(&hg)).collect();
+        let hops: Vec<u32> = cand_acts
+            .iter()
+            .map(|a| a.causal_hop_distance(&hg, &m_hops))
+            .collect();
+        let neg_prior = hop_distances_to_neg_prior(&hops, DEFAULT_UNREACHABLE_PENALTY);
+        let mut one_hot = vec![0.0f32; cand_acts.len()];
+        one_hot[idx] = 1.0;
+
+        let lb = mpnn.loss_and_backward(
+            &emb,
+            Some(&sc),
+            &[],
+            GoalSpec::Econ,
+            &rl_targets,
+            Some(&neg_prior),
+            &one_hot,
+            1.0,
+            grad_scale,
+            &mut grads,
+        );
+        total_loss += lb.total * grad_scale;
+    }
+
+    Some((grads, total_loss, matched_steps))
+}
+
 /// Pillar-1 Trajectory Behavior-Cloning Warm-Start (`docs/design.md` §6.4 & `training-and-data-plan.md`):
 /// Maps verified historical complex trajectory `witness_steps` directly onto typed `LepHypergraph`
 /// actions and trains `mpnn` via exact `BCE(V_theta, 1) + D_KL(delta_{a*} || pi_theta)` (zero magic weights).

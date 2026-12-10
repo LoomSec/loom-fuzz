@@ -26,11 +26,10 @@ use loom_fuzz_cli::convert::{
     deployments_from_committed_txs, exec_concrete_steps, from_poc_deployments,
 };
 use loom_fuzz_fuzzer::{
-    eval_terminal_econ_delta, fuzz_bundle, materialize_callback_contract_staged,
-    parse_pillar1_witness_json, snapshot_initial_equity, train_step_on_bundle,
-    warmstart_pillar1_on_bundle, BaseState, BytecodeCache, Deployment, ForkConfig, ForkDb,
-    FuzzerConfig, MaterializedInnerCall, StateTreeConfig, WorldDb, CANONICAL_BLUECHIP_TOKENS,
-    MAINNET_WETH,
+    collect_rl_rollout_grads, collect_warmstart_grads, eval_terminal_econ_delta, fuzz_bundle,
+    materialize_callback_contract_staged, parse_pillar1_witness_json, snapshot_initial_equity,
+    BaseState, BytecodeCache, Deployment, ForkConfig, ForkDb, FuzzerConfig, MaterializedInnerCall,
+    StateTreeConfig, WorldDb, CANONICAL_BLUECHIP_TOKENS, MAINNET_WETH,
 };
 use loom_fuzz_oracle::{
     build_econ_poc, bytes_hex, hex_addr, hex_bytes, hex_word, judge_econ, Poc, PocBuildOptions,
@@ -38,7 +37,7 @@ use loom_fuzz_oracle::{
 };
 use loom_fuzz_pocgen::{generate_poc_with, PocgenParams};
 use loom_fuzz_rl::{
-    AdamWConfig, AdamWOptimizer, GumbelPuctConfig, HerConfig, HerReplayBuffer, RelMpnn,
+    AdamWConfig, AdamWOptimizer, DeterministicRng, GumbelPuctConfig, RelMpnn,
 };
 use serde::{Deserialize, Serialize};
 
@@ -177,6 +176,15 @@ struct TrainArgs {
     /// AdamW learning rate.
     #[arg(long, default_value_t = 1e-3)]
     lr: f32,
+    /// Number of worker threads for bounded streaming data-parallel mini-batches.
+    #[arg(long, default_value_t = 1)]
+    threads: usize,
+    /// Number of full passes over the interleaved Pillar-1 + Pillar-2 corpus in Phase 2 RL.
+    #[arg(long, default_value_t = 1)]
+    rl_passes: usize,
+    /// Save an atomic `.loom_mpnn` checkpoint and log progress every N bundles (`0` = end only).
+    #[arg(long, default_value_t = 50)]
+    checkpoint_every: usize,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 0x5EED_0400)]
     seed: u64,
@@ -687,6 +695,14 @@ struct CorpusRow {
     witness_steps: serde_json::Value,
 }
 
+struct CorpusIndexItem {
+    task_id: String,
+    pillar: u8,
+    fork_block: u64,
+    manifest_relpath: String,
+    witness_steps: serde_json::Value,
+}
+
 struct LoadedCorpusItem {
     task_id: String,
     pillar: u8,
@@ -698,13 +714,12 @@ struct LoadedCorpusItem {
     witness_steps: serde_json::Value,
 }
 
-fn load_corpus_split(
+fn parse_corpus_index(
     corpus_dir: &Path,
     jsonl_name: &str,
     pillar: u8,
     limit: usize,
-    bytecodes: Arc<BytecodeCache>,
-) -> Result<Vec<LoadedCorpusItem>, String> {
+) -> Result<Vec<CorpusIndexItem>, String> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -713,15 +728,11 @@ fn load_corpus_split(
         return Ok(Vec::new());
     }
 
-    let lep_cache_dir = corpus_dir.join("lep_cache");
     let fork_cache_dir = corpus_dir.join("fork_cache");
-    let lep_cache_opt = lep_cache_dir.is_dir().then_some(lep_cache_dir.as_path());
-
     let f = fs::File::open(&jsonl_path)
         .map_err(|e| format!("failed to open {}: {e}", jsonl_path.display()))?;
     let reader = BufReader::new(f);
     let mut items = Vec::new();
-    let empty_prestate = BTreeMap::new();
 
     for line_res in reader.lines() {
         if items.len() >= limit {
@@ -742,65 +753,115 @@ fn load_corpus_split(
         if row.manifest_relpath.is_empty() || row.fork_block == 0 {
             continue;
         }
-        let manifest_path = corpus_dir.join(&row.manifest_relpath);
-        if !manifest_path.is_file() {
+        if !corpus_dir.join(&row.manifest_relpath).is_file() {
             continue;
         }
         // Strictly air-gapped offline fork cache requirement (zero RPC calls!).
         if !ForkDb::disk_cache_path(&fork_cache_dir, row.fork_block).is_file() {
             continue;
         }
-
-        let bundle = match AnalysisBundle::from_manifest_file_with_lep_cache(
-            &manifest_path,
-            lep_cache_opt,
-        ) {
-            Ok(b) if !b.contracts.is_empty() => b,
-            _ => continue,
-        };
-
-        let fcfg = ForkConfig {
-            rpc_url: "offline".to_string(),
-            block_number: row.fork_block,
-            api_key: None,
-            disk_cache_dir: Some(fork_cache_dir.clone()),
-        };
-        let fdb = match ForkDb::shared(&fcfg, bytecodes.clone()) {
-            Ok(db) => db,
-            Err(_) => continue,
-        };
-        let pinned = fdb.pinned();
-        let gas_price = pinned
-            .base_fee_per_gas
-            .filter(|&bf| bf > 0)
-            .unwrap_or(DEFAULT_GAS_PRICE_WEI);
-        let state_cfg = StateTreeConfig {
-            initial_timestamp: pinned.timestamp,
-            initial_block_number: pinned.number,
-            gas_price_wei: gas_price,
-            ..StateTreeConfig::default()
-        };
-        let base_state = build_base_state_for_bundle(
-            &bundle,
-            &empty_prestate,
-            bytecodes.clone(),
-            Some(fdb),
-            &state_cfg,
-        );
-
-        items.push(LoadedCorpusItem {
+        items.push(CorpusIndexItem {
             task_id: row.task_id,
             pillar,
-            bundle,
-            base_state,
-            block_number: pinned.number,
-            block_timestamp: pinned.timestamp,
-            gas_price_wei: gas_price,
+            fork_block: row.fork_block,
+            manifest_relpath: row.manifest_relpath,
             witness_steps: row.witness_steps,
         });
     }
 
     Ok(items)
+}
+
+fn hydrate_corpus_item(
+    corpus_dir: &Path,
+    meta: &CorpusIndexItem,
+    bytecodes: Arc<BytecodeCache>,
+    need_base_state: bool,
+) -> Option<LoadedCorpusItem> {
+    let lep_cache_dir = corpus_dir.join("lep_cache");
+    let fork_cache_dir = corpus_dir.join("fork_cache");
+    let lep_cache_opt = lep_cache_dir.is_dir().then_some(lep_cache_dir.as_path());
+    let manifest_path = corpus_dir.join(&meta.manifest_relpath);
+
+    let bundle =
+        AnalysisBundle::from_manifest_file_with_lep_cache(&manifest_path, lep_cache_opt).ok()?;
+    if bundle.contracts.is_empty() {
+        return None;
+    }
+
+    if !need_base_state {
+        let empty = BaseState::build(&[], &BTreeMap::new(), &[], &[], bytecodes, None);
+        return Some(LoadedCorpusItem {
+            task_id: meta.task_id.clone(),
+            pillar: meta.pillar,
+            bundle,
+            base_state: empty,
+            block_number: meta.fork_block,
+            block_timestamp: 0,
+            gas_price_wei: DEFAULT_GAS_PRICE_WEI,
+            witness_steps: meta.witness_steps.clone(),
+        });
+    }
+
+    let fcfg = ForkConfig {
+        rpc_url: "offline".to_string(),
+        block_number: meta.fork_block,
+        api_key: None,
+        disk_cache_dir: Some(fork_cache_dir),
+    };
+    let fdb = ForkDb::shared(&fcfg, bytecodes.clone()).ok()?;
+    let pinned = fdb.pinned();
+    let gas_price = pinned
+        .base_fee_per_gas
+        .filter(|&bf| bf > 0)
+        .unwrap_or(DEFAULT_GAS_PRICE_WEI);
+    let state_cfg = StateTreeConfig {
+        initial_timestamp: pinned.timestamp,
+        initial_block_number: pinned.number,
+        gas_price_wei: gas_price,
+        ..StateTreeConfig::default()
+    };
+    let empty_prestate = BTreeMap::new();
+    let base_state = build_base_state_for_bundle(
+        &bundle,
+        &empty_prestate,
+        bytecodes,
+        Some(fdb),
+        &state_cfg,
+    );
+
+    Some(LoadedCorpusItem {
+        task_id: meta.task_id.clone(),
+        pillar: meta.pillar,
+        bundle,
+        base_state,
+        block_number: pinned.number,
+        block_timestamp: pinned.timestamp,
+        gas_price_wei: gas_price,
+        witness_steps: meta.witness_steps.clone(),
+    })
+}
+
+fn save_weights_atomic(mpnn: &RelMpnn, path: &Path) -> Result<u64, String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+    }
+    let tmp = path.with_extension("loom_mpnn.tmp");
+    mpnn.save_binary(&tmp)
+        .map_err(|e| format!("failed to save temp weights {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path)
+        .map_err(|e| format!("failed to rename {} -> {}: {e}", tmp.display(), path.display()))?;
+    Ok(fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+}
+
+fn deterministic_shuffle(indices: &mut [usize], rng: &mut DeterministicRng) {
+    for i in (1..indices.len()).rev() {
+        let j = rng.gen_range_usize(i + 1);
+        indices.swap(i, j);
+    }
 }
 
 fn cmd_train(args: TrainArgs) -> Result<(), String> {
@@ -812,23 +873,21 @@ fn cmd_train(args: TrainArgs) -> Result<(), String> {
         ));
     }
 
-    let bytecodes = Arc::new(BytecodeCache::new());
-    let pillar1 = load_corpus_split(
+    let eff_threads = args.threads.max(1);
+    let pillar1_idx = parse_corpus_index(
         &args.corpus_dir,
         "pillar1_trajectories.jsonl",
         1,
         args.pillar1_limit,
-        bytecodes.clone(),
     )?;
-    let pillar2 = load_corpus_split(
+    let pillar2_idx = parse_corpus_index(
         &args.corpus_dir,
         "pillar2_clusters.jsonl",
         2,
         args.pillar2_limit,
-        bytecodes.clone(),
     )?;
 
-    if pillar1.is_empty() && pillar2.is_empty() {
+    if pillar1_idx.is_empty() && pillar2_idx.is_empty() {
         return Err(format!(
             "no valid offline corpus bundles found in {} (checked pillar1_trajectories.jsonl and pillar2_clusters.jsonl)",
             args.corpus_dir.display()
@@ -844,124 +903,290 @@ fn cmd_train(args: TrainArgs) -> Result<(), String> {
         lr: args.lr,
         ..AdamWConfig::default()
     });
-    let mut replay_buffer = HerReplayBuffer::new(HerConfig::default());
+    let mut shuffle_rng = DeterministicRng::from_seed(args.seed ^ 0xA5A5_5A5A_1234_5678);
+    let param_count = mpnn.param_count();
+    let mut avg_grads = vec![0.0f32; param_count];
 
-    // Phase 1: Pillar-1 Trajectory Behavior-Cloning Warm-Start.
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "event": "train_start",
+            "pillar1_indexed": pillar1_idx.len(),
+            "pillar2_indexed": pillar2_idx.len(),
+            "threads": eff_threads,
+            "pillar1_epochs": args.pillar1_epochs,
+            "rl_passes": args.rl_passes,
+            "rl_episodes": args.rl_episodes,
+            "sim_budget": args.sim_budget,
+            "max_steps": args.max_steps,
+            "lr": args.lr,
+            "checkpoint_every": args.checkpoint_every,
+            "param_count": param_count,
+        })
+    );
+
+    // Phase 1: Pillar-1 Trajectory Behavior-Cloning Warm-Start (streaming mini-batches).
     let mut p1_bundles_warmed = 0usize;
     let mut p1_matched_steps = 0usize;
-    let mut p1_init_loss_sum = 0.0f64;
-    let mut p1_final_loss_sum = 0.0f64;
+    let mut p1_first_epoch_loss_sum = 0.0f64;
+    let mut p1_first_epoch_count = 0usize;
+    let mut p1_last_epoch_loss_sum = 0.0f64;
+    let mut p1_last_epoch_count = 0usize;
 
-    if args.pillar1_epochs > 0 {
-        for item in &pillar1 {
-            let steps = parse_pillar1_witness_json(&item.witness_steps);
-            if steps.is_empty() {
-                continue;
+    if args.pillar1_epochs > 0 && !pillar1_idx.is_empty() {
+        let mut order: Vec<usize> = (0..pillar1_idx.len()).collect();
+        for ep in 0..args.pillar1_epochs {
+            deterministic_shuffle(&mut order, &mut shuffle_rng);
+            let mut ep_loss_sum = 0.0f64;
+            let mut ep_count = 0usize;
+            let mut since_ckpt = 0usize;
+
+            for chunk in order.chunks(eff_threads) {
+                let mpnn_ref = &mpnn;
+                let corpus_dir = &args.corpus_dir;
+                let batch_out: Vec<Option<(Vec<f32>, f32, usize)>> = std::thread::scope(|s| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|&idx| {
+                            let meta = &pillar1_idx[idx];
+                            s.spawn(move || {
+                                let steps = parse_pillar1_witness_json(&meta.witness_steps);
+                                if steps.is_empty() {
+                                    return None;
+                                }
+                                let bc = Arc::new(BytecodeCache::new());
+                                let item = hydrate_corpus_item(corpus_dir, meta, bc, false)?;
+                                let _ = (&item.task_id, item.pillar, &item.witness_steps);
+                                collect_warmstart_grads(&item.bundle, &steps, mpnn_ref)
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+                });
+
+                avg_grads.fill(0.0);
+                let mut valid = 0usize;
+                for res in batch_out.into_iter().flatten() {
+                    let (g, loss, steps) = res;
+                    for (dst, &src) in avg_grads.iter_mut().zip(g.iter()) {
+                        *dst += src;
+                    }
+                    valid += 1;
+                    ep_loss_sum += loss as f64;
+                    ep_count += 1;
+                    if ep == 0 {
+                        p1_bundles_warmed += 1;
+                        p1_matched_steps += steps;
+                        p1_first_epoch_loss_sum += loss as f64;
+                        p1_first_epoch_count += 1;
+                    }
+                    if ep + 1 == args.pillar1_epochs {
+                        p1_last_epoch_loss_sum += loss as f64;
+                        p1_last_epoch_count += 1;
+                    }
+                }
+                if valid > 0 {
+                    let inv = 1.0 / (valid as f32);
+                    for g in &mut avg_grads {
+                        *g *= inv;
+                    }
+                    let gnorm = optimizer.step(&mut mpnn, &mut avg_grads);
+                    since_ckpt += valid;
+                    if args.checkpoint_every > 0 && since_ckpt >= args.checkpoint_every {
+                        since_ckpt = 0;
+                        let _ = save_weights_atomic(&mpnn, &args.save_weights);
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({
+                                "event": "p1_progress",
+                                "epoch": ep + 1,
+                                "epochs": args.pillar1_epochs,
+                                "bundles_done_in_epoch": ep_count,
+                                "bundles_total": pillar1_idx.len(),
+                                "avg_loss": ep_loss_sum / (ep_count.max(1) as f64),
+                                "grad_norm": gnorm,
+                                "elapsed_sec": t0.elapsed().as_secs(),
+                            })
+                        );
+                    }
+                }
             }
-            let rep = warmstart_pillar1_on_bundle(
-                &item.bundle,
-                &steps,
-                &mut mpnn,
-                &mut optimizer,
-                args.pillar1_epochs,
+
+            let _ = save_weights_atomic(&mpnn, &args.save_weights);
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "p1_epoch_done",
+                    "epoch": ep + 1,
+                    "epochs": args.pillar1_epochs,
+                    "bundles_done": ep_count,
+                    "avg_loss": if ep_count > 0 { ep_loss_sum / (ep_count as f64) } else { 0.0 },
+                    "elapsed_sec": t0.elapsed().as_secs(),
+                })
             );
-            if rep.matched_steps > 0 {
-                p1_bundles_warmed += 1;
-                p1_matched_steps += rep.matched_steps;
-                p1_init_loss_sum += rep.initial_loss as f64;
-                p1_final_loss_sum += rep.final_loss as f64;
-            }
         }
     }
 
-    // Phase 2: Pillar-1 + Pillar-2 Closed-Loop Gumbel-PUCT + Depth>=2 Causal-Cone HER AdamW Self-Play.
+    // Phase 2: Pillar-1 + Pillar-2 Closed-Loop Gumbel-PUCT + Depth>=2 Causal-Cone HER Self-Play.
     let mut rl_bundles_trained = 0usize;
     let mut total_episodes = 0usize;
     let mut total_econ_wins = 0usize;
     let mut total_her_samples = 0usize;
     let mut total_her_guards = 0usize;
     let mut total_samples_trained = 0usize;
-    let mut rl_init_loss_sum = 0.0f64;
-    let mut rl_final_loss_sum = 0.0f64;
-    let mut rl_loss_count = 0usize;
+    let mut rl_first_window_loss_sum = 0.0f64;
+    let mut rl_first_window_count = 0usize;
+    let mut rl_recent_loss_sum = 0.0f64;
+    let mut rl_recent_count = 0usize;
 
-    let all_items = pillar1.iter().chain(pillar2.iter());
-    if args.rl_episodes > 0 {
-        for (idx, item) in all_items.enumerate() {
-            let bundle_id = (item.pillar as u64) * 1_000_000 + (idx as u64) + 1;
-            let cfg = FuzzerConfig {
-                max_episodes: args.rl_episodes,
-                max_horizon: args.max_steps,
-                gumbel_puct: GumbelPuctConfig {
-                    sim_budget: args.sim_budget,
-                    ..GumbelPuctConfig::default()
-                },
-                state_tree: StateTreeConfig {
-                    initial_timestamp: item.block_timestamp,
-                    initial_block_number: item.block_number,
-                    gas_price_wei: item.gas_price_wei,
-                    ..StateTreeConfig::default()
-                },
-                enable_tier1: false,
-                rng_seed: args.seed ^ bundle_id.wrapping_mul(0x9E37_79B9_7F4A_7C15),
-                ..FuzzerConfig::default()
-            };
+    let all_meta: Vec<&CorpusIndexItem> = pillar1_idx.iter().chain(pillar2_idx.iter()).collect();
+    if args.rl_episodes > 0 && args.rl_passes > 0 && !all_meta.is_empty() {
+        let mut order: Vec<usize> = (0..all_meta.len()).collect();
+        let total_rl_target = all_meta.len() * args.rl_passes;
+        let first_window_cap = (total_rl_target / 10).max(10).min(200);
 
-            let rep = train_step_on_bundle(
-                &item.bundle,
-                item.base_state.clone(),
-                bundle_id,
-                &mut mpnn,
-                &mut optimizer,
-                &mut replay_buffer,
-                &cfg,
-                8,
-                2,
-            );
-            rl_bundles_trained += 1;
-            total_episodes += rep.episodes_collected;
-            total_econ_wins += rep.econ_wins;
-            total_her_samples += rep.ingest_stats.her_samples;
-            total_her_guards += rep.ingest_stats.her_accepted_guards;
-            total_samples_trained += rep.samples_trained;
-            if rep.samples_trained > 0 {
-                rl_init_loss_sum += rep.initial_loss as f64;
-                rl_final_loss_sum += rep.final_loss as f64;
-                rl_loss_count += 1;
+        for pass in 0..args.rl_passes {
+            deterministic_shuffle(&mut order, &mut shuffle_rng);
+            let mut since_ckpt = 0usize;
+            let mut pass_done = 0usize;
+
+            for chunk in order.chunks(eff_threads) {
+                let mpnn_ref = &mpnn;
+                let corpus_dir = &args.corpus_dir;
+                let rl_episodes = args.rl_episodes;
+                let max_steps = args.max_steps;
+                let sim_budget = args.sim_budget;
+                let seed = args.seed;
+
+                let batch_out: Vec<Option<(Option<Vec<f32>>, loom_fuzz_fuzzer::TrainStepReport)>> =
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|&idx| {
+                                let meta = all_meta[idx];
+                                let bundle_id = (pass as u64 + 1) * 10_000_000
+                                    + (meta.pillar as u64) * 1_000_000
+                                    + (idx as u64)
+                                    + 1;
+                                s.spawn(move || {
+                                    let bc = Arc::new(BytecodeCache::new());
+                                    let item = hydrate_corpus_item(corpus_dir, meta, bc, true)?;
+                                    let cfg = FuzzerConfig {
+                                        max_episodes: rl_episodes,
+                                        max_horizon: max_steps,
+                                        gumbel_puct: GumbelPuctConfig {
+                                            sim_budget,
+                                            ..GumbelPuctConfig::default()
+                                        },
+                                        state_tree: StateTreeConfig {
+                                            initial_timestamp: item.block_timestamp,
+                                            initial_block_number: item.block_number,
+                                            gas_price_wei: item.gas_price_wei,
+                                            ..StateTreeConfig::default()
+                                        },
+                                        enable_tier1: false,
+                                        rng_seed: seed
+                                            ^ bundle_id.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                                        ..FuzzerConfig::default()
+                                    };
+                                    let _ = (&item.task_id, item.pillar, &item.witness_steps);
+                                    Some(collect_rl_rollout_grads(
+                                        &item.bundle,
+                                        item.base_state,
+                                        bundle_id,
+                                        mpnn_ref,
+                                        &cfg,
+                                        16,
+                                    ))
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+                    });
+
+                avg_grads.fill(0.0);
+                let mut grad_contributors = 0usize;
+                let mut batch_loss_sum = 0.0f64;
+
+                for (maybe_g, rep) in batch_out.into_iter().flatten() {
+                    rl_bundles_trained += 1;
+                    pass_done += 1;
+                    since_ckpt += 1;
+                    total_episodes += rep.episodes_collected;
+                    total_econ_wins += rep.econ_wins;
+                    total_her_samples += rep.ingest_stats.her_samples;
+                    total_her_guards += rep.ingest_stats.her_accepted_guards;
+                    total_samples_trained += rep.samples_trained;
+                    if let Some(g) = maybe_g {
+                        for (dst, &src) in avg_grads.iter_mut().zip(g.iter()) {
+                            *dst += src;
+                        }
+                        grad_contributors += 1;
+                        batch_loss_sum += rep.final_loss as f64;
+                        if rl_first_window_count < first_window_cap {
+                            rl_first_window_loss_sum += rep.final_loss as f64;
+                            rl_first_window_count += 1;
+                        }
+                        rl_recent_loss_sum += rep.final_loss as f64;
+                        rl_recent_count += 1;
+                    }
+                }
+
+                let mut gnorm = 0.0f32;
+                if grad_contributors > 0 {
+                    let inv = 1.0 / (grad_contributors as f32);
+                    for g in &mut avg_grads {
+                        *g *= inv;
+                    }
+                    gnorm = optimizer.step(&mut mpnn, &mut avg_grads);
+                }
+
+                if args.checkpoint_every > 0 && since_ckpt >= args.checkpoint_every {
+                    since_ckpt = 0;
+                    let _ = save_weights_atomic(&mpnn, &args.save_weights);
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "rl_progress",
+                            "pass": pass + 1,
+                            "rl_passes": args.rl_passes,
+                            "bundles_done": rl_bundles_trained,
+                            "bundles_total": total_rl_target,
+                            "pass_done": pass_done,
+                            "episodes": total_episodes,
+                            "econ_wins": total_econ_wins,
+                            "her_guards": total_her_guards,
+                            "her_samples": total_her_samples,
+                            "batch_avg_loss": if grad_contributors > 0 { batch_loss_sum / (grad_contributors as f64) } else { 0.0 },
+                            "cum_avg_loss": if rl_recent_count > 0 { rl_recent_loss_sum / (rl_recent_count as f64) } else { 0.0 },
+                            "grad_norm": gnorm,
+                            "elapsed_sec": t0.elapsed().as_secs(),
+                        })
+                    );
+                }
             }
-            let _ = &item.task_id;
         }
     }
 
-    if let Some(parent) = args.save_weights.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-        }
-    }
-    mpnn.save_binary(&args.save_weights)
-        .map_err(|e| format!("failed to save weights {}: {e}", args.save_weights.display()))?;
-    let ckpt_bytes = fs::metadata(&args.save_weights)
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let ckpt_bytes = save_weights_atomic(&mpnn, &args.save_weights)?;
 
-    let p1_avg_init = if p1_bundles_warmed > 0 {
-        p1_init_loss_sum / (p1_bundles_warmed as f64)
+    let p1_avg_init = if p1_first_epoch_count > 0 {
+        p1_first_epoch_loss_sum / (p1_first_epoch_count as f64)
     } else {
         0.0
     };
-    let p1_avg_final = if p1_bundles_warmed > 0 {
-        p1_final_loss_sum / (p1_bundles_warmed as f64)
+    let p1_avg_final = if p1_last_epoch_count > 0 {
+        p1_last_epoch_loss_sum / (p1_last_epoch_count as f64)
     } else {
         0.0
     };
-    let rl_avg_init = if rl_loss_count > 0 {
-        rl_init_loss_sum / (rl_loss_count as f64)
+    let rl_avg_init = if rl_first_window_count > 0 {
+        rl_first_window_loss_sum / (rl_first_window_count as f64)
     } else {
         0.0
     };
-    let rl_avg_final = if rl_loss_count > 0 {
-        rl_final_loss_sum / (rl_loss_count as f64)
+    let rl_avg_final = if rl_recent_count > 0 {
+        rl_recent_loss_sum / (rl_recent_count as f64)
     } else {
         0.0
     };
@@ -969,9 +1194,10 @@ fn cmd_train(args: TrainArgs) -> Result<(), String> {
     let summary = serde_json::json!({
         "status": "train_ok",
         "air_gapped": true,
-        "param_count": mpnn.param_count(),
-        "pillar1_loaded": pillar1.len(),
-        "pillar2_loaded": pillar2.len(),
+        "param_count": param_count,
+        "threads": eff_threads,
+        "pillar1_loaded": pillar1_idx.len(),
+        "pillar2_loaded": pillar2_idx.len(),
         "pillar1_warmstart": {
             "bundles_warmed": p1_bundles_warmed,
             "matched_steps": p1_matched_steps,
@@ -986,7 +1212,6 @@ fn cmd_train(args: TrainArgs) -> Result<(), String> {
             "her_accepted_guards": total_her_guards,
             "her_samples": total_her_samples,
             "samples_trained": total_samples_trained,
-            "replay_buffer_len": replay_buffer.len(),
             "avg_initial_loss": rl_avg_init,
             "avg_final_loss": rl_avg_final,
         },
