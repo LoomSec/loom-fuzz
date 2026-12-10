@@ -1,0 +1,25 @@
+[package]
+name = "loom-fuzz-fuzzer"
+description = "3-level CoW revm 42 state tree, 2-tier algebraic/SMT cascade, bilevel prefix continuous optimizer, and single-process stateful RL fuzzing engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+alloy-eips = "2"
+alloy-primitives = { version = "1.7", features = ["serde"] }
+alloy-provider = "2"
+alloy-rpc-client = "2"
+alloy-transport-http = { version = "2", features = ["reqwest"] }
+dashmap = "6"
+loom-evm = { path = "../../../loom-evm" }
+loom-fuzz-bridge = { version = "0.4.0", path = "../bridge" }
+loom-fuzz-oracle = { version = "0.4.0", path = "../oracle" }
+loom-fuzz-rl = { version = "0.4.0", path = "../rl" }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+revm = { version = "42.0.1", default-features = false, features = ["std", "secp256k1", "optional_balance_check", "optional_eip3607", "alloydb"] }
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread"] }

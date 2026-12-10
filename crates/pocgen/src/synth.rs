@@ -1,986 +1,446 @@
-//! Foundry PoC project synthesizer over `loom-fuzz-oracle` (`loom-fuzz-poc@3`).
+//! Mechanical Foundry project synthesizer directly from `loom-fuzz-poc@4` committed traces
+//! `(W_0 -> W_T)`.
 //!
-//! Dispatches confirmed witnesses across both `goal_kind == "econ"` (terminal ETH/token profit
-//! delta verification) and `goal_kind == "loom_hit"` (all 23 `VulnFamily` classes):
-//! - Economic conservation violations (`goal_kind == "econ"`) -> fork `test/Profit.t.sol` or
-//!   local `test/PoC.t.sol` with coalition ETH/token profit checks, `vm.warp`/`vm.roll`, and
-//!   `vm.etch` for SMT-materialized callback deployments.
-//! - Single-step `ArbitraryCall` / `UncheckedCall` with ERC-20 `transfer`/`transferFrom`
-//!   or dynamic-tail call shape -> L2 `MockERC20` balance-impact verification (`test/PoC.t.sol`).
-//! - Multi-step witnesses (`steps.len() >= 2`) -> L3 `src/Attacker.sol` + `test/PoC.t.sol`
-//!   (or fork-direct `test/Profit.t.sol` when `fork == true`).
-//! - All remaining families -> self-contained `test/PoC.t.sol` reproducing prestate,
-//!   deployments, `vm.warp`/`vm.roll` advances, and family assertions.
+//! Emits a self-contained Foundry project containing:
+//! - `src/Attacker.sol`: mechanical sequence/callback driver for the committed trace;
+//! - `src/Vm.sol`: minimal zero-dependency Foundry cheatcode interface;
+//! - `test/PoC.t.sol`: deterministic replay harness etching materialized router/callback
+//!   contracts, applying `prestate`/`warp`/`roll`, replaying every committed transaction step,
+//!   and asserting strict economic conservation violation (`\Delta V_{net} > 0`) across the
+//!   coalition's native ETH and tracked ERC-20 holdings;
+//! - `foundry.toml`, `run.sh`, and `README.md`.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use alloy_primitives::U256;
-use loom_fuzz_bridge::detect::VulnFamily;
-use loom_fuzz_oracle::{hex_addr, hex_bytes, hex_word, Poc, TxStep, GOAL_KIND_ECON, POC_FORMAT};
+use loom_fuzz_oracle::{hex_addr, hex_bytes, Poc, TxStep, POC_FORMAT};
 
-use crate::l3::{build_l3_artifacts, build_l3_general_artifacts};
-use crate::profit::build_fork_profit_artifacts;
 use crate::project::forge_test;
 use crate::sol::{
-    addr_expr, foundry_toml, hex_literal, ierc20_sol, mapping_slot_addr, mock_erc20_sol,
-    nested_mapping_slot_addr, render_deploy_etches, render_prestate_stores,
-    render_step_env_advances, run_sh, selector_u32, u256_hex64, vm_sol, write_project,
-    ProjectArtifacts, VM_ADDRESS,
+    addr_expr, foundry_toml, hex_literal, render_deploy_etches, render_prestate_stores,
+    render_step_env_advances, run_sh, u256_hex64, vm_sol, write_project, ProjectArtifacts,
+    VM_ADDRESS,
 };
 
-/// Default fallback contract address when a witness does not bind an explicit on-chain address.
-pub const ROUTER_ADDRESS: [u8; 20] = [0x22; 20];
-
-/// Default MockERC20 balance minted to the target contract in L2 verification tests (`1_000_000e18`).
-pub fn default_balance() -> U256 {
-    U256::from(1_000_000u64) * U256::from(10u64).pow(U256::from(18u64))
-}
-
-/// Default test beneficiary/caller address (`address(uint160(0xBEEF))`).
-pub fn default_attacker() -> [u8; 20] {
-    let mut a = [0u8; 20];
-    a[18] = 0xbe;
-    a[19] = 0xef;
-    a
-}
-
-/// Synthesis configuration passed to [`generate_exploit_with`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExploitParams {
-    /// MockERC20 balance minted in L2 token-impact tests.
-    pub balance: U256,
-    /// Test caller / beneficiary address.
-    pub attacker: [u8; 20],
-    /// Whether to execute `forge test` after writing the Foundry project (default: `true`).
-    pub run_forge: bool,
-}
-
-impl Default for ExploitParams {
-    fn default() -> Self {
-        Self {
-            balance: default_balance(),
-            attacker: default_attacker(),
-            run_forge: true,
-        }
-    }
-}
-
-/// Typed fail-closed error surface for `loom-fuzz-pocgen`.
+/// Typed error returned by `loom-fuzz-pocgen`.
 #[derive(Debug)]
 pub enum PocgenError {
-    NotConfirmed { verdict: String },
-    BadShape(String),
-    BadCode(String),
     BadPoc(String),
-    ForgeUnavailable(std::io::Error),
+    Io(io::Error),
+    ForgeUnavailable(io::Error),
     ForgeFailed { output: String },
-    Io(std::io::Error),
-    NoGenericAction(String),
 }
 
-impl std::fmt::Display for PocgenError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for PocgenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotConfirmed { verdict } => {
-                write!(f, "refusing to synthesize PoC for non-confirmed verdict: {verdict:?}")
-            }
-            Self::BadShape(s) => write!(f, "invalid witness calldata ABI shape: {s}"),
-            Self::BadCode(s) => write!(f, "invalid runtime bytecode hex: {s}"),
-            Self::BadPoc(s) => write!(f, "invalid PoC artifact: {s}"),
-            Self::ForgeUnavailable(e) => write!(f, "forge binary not found on PATH: {e}"),
-            Self::ForgeFailed { output } => write!(f, "forge test failed:\n{output}"),
+            Self::BadPoc(msg) => write!(f, "invalid PoC artifact: {msg}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
-            Self::NoGenericAction(s) => write!(f, "no generic action available: {s}"),
+            Self::ForgeUnavailable(e) => write!(f, "Foundry `forge` unavailable on PATH: {e}"),
+            Self::ForgeFailed { output } => write!(f, "`forge test` failed:\n{output}"),
         }
     }
 }
 
 impl std::error::Error for PocgenError {}
 
-/// Selected verification strategy for a confirmed [`Poc`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HarmfulAction {
-    /// Dynamic-tail ERC-20 `transferFrom(victim, beneficiary, balance)` impact test.
-    Erc20Drain,
-    /// Witness convicting call is already `IERC20.transferFrom(from, to, amount)`.
-    Erc20TransferFrom {
-        from: [u8; 20],
-        to: [u8; 20],
-        amount: U256,
-    },
-    /// Witness convicting call is already `IERC20.transfer(to, amount)`.
-    Erc20Transfer { to: [u8; 20], amount: U256 },
-    /// General concrete witness reproduction + family postcondition assertions.
-    WitnessReplay { family: VulnFamily },
+/// Parameters controlling mechanical Foundry PoC synthesis and verification.
+#[derive(Clone, Debug)]
+pub struct PocgenParams {
+    /// Whether to execute `forge test` after writing the Foundry project.
+    pub run_forge: bool,
+    /// Optional local ETH endowment (wei) applied to the victim contract in non-fork mode when
+    /// its initial balance is zero (`default: 10 ether`).
+    pub local_victim_eth_wei: U256,
 }
 
-/// Mechanically selects the verification action from a confirmed [`Poc`].
-pub fn select_action(poc: &Poc) -> Result<HarmfulAction, PocgenError> {
-    if poc.verdict != "confirmed" {
-        return Err(PocgenError::NotConfirmed {
-            verdict: poc.verdict.clone(),
-        });
-    }
-
-    // 1. If the convicting call's input matches standard ERC-20 transferFrom / transfer, use it directly.
-    if let Some(call) = &poc.evidence.convicting_call {
-        if let Ok(input) = hex_bytes(&call.input) {
-            if let Some(action) = match_erc20_call(&input) {
-                return Ok(action);
-            }
+impl Default for PocgenParams {
+    fn default() -> Self {
+        Self {
+            run_forge: true,
+            local_victim_eth_wei: U256::from(10u64) * U256::from(10u64).pow(U256::from(18u64)),
         }
     }
-
-    // 2. For ArbitraryCall / UncheckedCall with a replaceable target slot + dynamic tail, use MockERC20 drain model.
-    if matches!(
-        poc.hit_meta.family,
-        VulnFamily::ArbitraryCall | VulnFamily::UncheckedCall
-    ) {
-        if let (Some(call), Some(last_step)) = (&poc.evidence.convicting_call, poc.steps.last()) {
-            if let (Ok(to_addr), Ok(cd)) = (hex_addr(&call.to), hex_bytes(&last_step.calldata)) {
-                if let Ok(shape) = parse_head_shape(&cd) {
-                    if let Some(target_slot) = find_target_slot(&shape, to_addr) {
-                        if shape.tail_slot.is_some_and(|t| t != target_slot) {
-                            return Ok(HarmfulAction::Erc20Drain);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Generalized concrete witness verification for all 23 families.
-    Ok(HarmfulAction::WitnessReplay {
-        family: poc.hit_meta.family.clone(),
-    })
 }
 
-fn match_erc20_call(input: &[u8]) -> Option<HarmfulAction> {
-    if input.len() < 4 || !(input.len() - 4).is_multiple_of(32) {
-        return None;
-    }
-    let sel = u32::from_be_bytes([input[0], input[1], input[2], input[3]]);
-    let rest = &input[4..];
-    let words = rest.len() / 32;
-
-    let addr_at = |idx: usize| -> [u8; 20] {
-        let mut a = [0u8; 20];
-        a.copy_from_slice(&rest[idx * 32 + 12..idx * 32 + 32]);
-        a
-    };
-    let word_at = |idx: usize| -> U256 {
-        let mut w = [0u8; 32];
-        w.copy_from_slice(&rest[idx * 32..idx * 32 + 32]);
-        U256::from_be_bytes(w)
-    };
-
-    let tf_sel = selector_u32("transferFrom(address,address,uint256)");
-    let t_sel = selector_u32("transfer(address,uint256)");
-
-    if sel == tf_sel && words == 3 {
-        let amount = word_at(2);
-        if amount > U256::ZERO {
-            return Some(HarmfulAction::Erc20TransferFrom {
-                from: addr_at(0),
-                to: addr_at(1),
-                amount,
-            });
-        }
-    }
-    if sel == t_sel && words == 2 {
-        let amount = word_at(1);
-        if amount > U256::ZERO {
-            return Some(HarmfulAction::Erc20Transfer {
-                to: addr_at(0),
-                amount,
-            });
-        }
-    }
-    None
-}
-
-/// Synthesizes a Foundry PoC project into `out_dir` with default [`ExploitParams`]
-/// and verifies it with `forge test`.
-pub fn generate_exploit(
-    poc: &Poc,
-    code_hex: &str,
-    out_dir: &Path,
-    fork: bool,
-) -> Result<(PathBuf, String), PocgenError> {
-    generate_exploit_with(poc, code_hex, out_dir, fork, &ExploitParams::default())
-}
-
-/// Synthesizes a Foundry PoC project into `out_dir` with custom [`ExploitParams`],
-/// optionally running `forge test` (`params.run_forge`).
-pub fn generate_exploit_with(
-    poc: &Poc,
-    code_hex: &str,
-    out_dir: &Path,
-    fork: bool,
-    params: &ExploitParams,
-) -> Result<(PathBuf, String), PocgenError> {
-    let artifacts = synthesize_artifacts(poc, code_hex, fork, params)?;
-    write_project(out_dir, &artifacts)?;
-
-    if !params.run_forge {
-        return Ok((out_dir.to_path_buf(), "skipped forge test".to_string()));
-    }
-
-    let summary = forge_test(out_dir, fork, poc.fork.as_ref())?;
-    Ok((out_dir.to_path_buf(), summary))
-}
-
-/// Synthesizes and writes the Foundry PoC project to `out_dir` WITHOUT invoking `forge test`.
+/// Synthesizes a Foundry PoC project to `out_dir` without running `forge test`.
 pub fn synthesize_project(
     poc: &Poc,
     code_hex: &str,
     out_dir: &Path,
     fork: bool,
-    params: &ExploitParams,
+    params: &PocgenParams,
 ) -> Result<PathBuf, PocgenError> {
-    let artifacts = synthesize_artifacts(poc, code_hex, fork, params)?;
-    write_project(out_dir, &artifacts)?;
-    Ok(out_dir.to_path_buf())
-}
-
-fn synthesize_artifacts(
-    poc: &Poc,
-    code_hex: &str,
-    fork: bool,
-    params: &ExploitParams,
-) -> Result<ProjectArtifacts, PocgenError> {
-    if poc.verdict != "confirmed" {
-        return Err(PocgenError::NotConfirmed {
-            verdict: poc.verdict.clone(),
-        });
-    }
     if poc.format != POC_FORMAT {
         return Err(PocgenError::BadPoc(format!(
-            "unsupported poc format {:?} (expected {POC_FORMAT:?})",
+            "unsupported format {:?} (expected {POC_FORMAT:?})",
             poc.format
         )));
     }
-
-    let runtime_code = if fork && code_hex.trim().is_empty() {
-        Vec::new()
-    } else {
-        let bytes = hex_bytes(code_hex).map_err(PocgenError::BadCode)?;
-        if !fork && bytes.is_empty() {
-            return Err(PocgenError::BadCode("empty runtime bytecode in local mode".into()));
-        }
-        bytes
-    };
-
     let steps = poc
         .decode_steps()
         .map_err(|e| PocgenError::BadPoc(e.to_string()))?;
-    let prestate_map = poc
+    let contract = poc
+        .decode_contract_addr()
+        .map_err(|e| PocgenError::BadPoc(e.to_string()))?;
+    let prestate_raw = poc
         .decode_prestate()
         .map_err(|e| PocgenError::BadPoc(e.to_string()))?;
-    let prestate: Vec<(U256, U256)> = prestate_map
+    let prestate: Vec<(U256, U256)> = prestate_raw
         .into_iter()
         .map(|(k, v)| (U256::from_be_bytes(k), U256::from_be_bytes(v)))
         .collect();
 
-    let contract = poc
-        .decode_contract_addr()
-        .map_err(|e| PocgenError::BadPoc(e.to_string()))?;
-    let contract = if contract == [0u8; 20] {
-        ROUTER_ADDRESS
+    let runtime_code = if code_hex.trim().is_empty() {
+        Vec::new()
     } else {
-        contract
+        hex_bytes(code_hex).map_err(|e| PocgenError::BadPoc(format!("invalid code_hex: {e}")))?
     };
 
-    // Economic conservation goals (`goal_kind == "econ"`) always verify terminal ETH/token profit.
-    if poc.goal_kind == GOAL_KIND_ECON {
-        if fork {
-            return build_fork_profit_artifacts(poc, &steps, contract);
-        }
-        return build_l3_general_artifacts(poc, &steps, &runtime_code, &prestate, contract, params);
+    if !fork && runtime_code.is_empty() && poc.deployments.is_empty() {
+        return Err(PocgenError::BadPoc(
+            "local non-fork synthesis requires non-empty contract runtime bytecode or deployments"
+                .into(),
+        ));
     }
 
-    // Multi-step witnesses dispatch to L3 Attacker.sol / Fork ProfitTest.
-    if steps.len() >= 2 {
-        return build_l3_artifacts(poc, &steps, &runtime_code, fork, &prestate, contract, params);
-    }
-
-    // Fork-mode single-step witnesses dispatch to Fork ProfitTest.
-    if fork {
-        return build_fork_profit_artifacts(poc, &steps, contract);
-    }
-
-    // Single-step local synthesis dispatched by action.
-    let step = &steps[0];
-    match select_action(poc)? {
-        HarmfulAction::Erc20Drain => {
-            build_l2_erc20_drain_artifacts(poc, step, &runtime_code, &prestate, contract, params)
-        }
-        HarmfulAction::Erc20TransferFrom { from, to, amount } => {
-            build_l2_erc20_transfer_from_artifacts(
-                poc,
-                step,
-                &runtime_code,
-                &prestate,
-                contract,
-                from,
-                to,
-                amount,
-            )
-        }
-        HarmfulAction::Erc20Transfer { to, amount } => build_l2_erc20_transfer_artifacts(
-            poc,
-            step,
-            &runtime_code,
-            &prestate,
-            contract,
-            to,
-            amount,
-        ),
-        HarmfulAction::WitnessReplay { .. } => {
-            build_single_step_general_artifacts(poc, step, &runtime_code, &prestate, contract)
-        }
-    }
+    let artifacts = build_mechanical_artifacts(
+        poc,
+        &steps,
+        &runtime_code,
+        &prestate,
+        contract,
+        fork,
+        params,
+    )?;
+    write_project(out_dir, &artifacts)?;
+    Ok(out_dir.to_path_buf())
 }
 
-// ---------------------------------------------------------------------------
-// L2 Single-Tx ERC-20 Impact Templates
-// ---------------------------------------------------------------------------
-
-fn build_l2_erc20_drain_artifacts(
+/// Synthesizes a Foundry PoC project and runs `forge test` with default [`PocgenParams`].
+pub fn generate_poc(
     poc: &Poc,
-    step: &TxStep,
-    runtime_code: &[u8],
-    prestate: &[(U256, U256)],
-    contract: [u8; 20],
-    params: &ExploitParams,
-) -> Result<ProjectArtifacts, PocgenError> {
-    let convicting = poc
-        .evidence
-        .convicting_call
-        .as_ref()
-        .ok_or_else(|| PocgenError::BadShape("missing convicting_call".into()))?;
-    let evidence_target = hex_addr(&convicting.to)
-        .map_err(|e| PocgenError::BadPoc(format!("convicting_call.to: {e}")))?;
-
-    let shape = parse_head_shape(&step.calldata)?;
-    let target_slot = find_target_slot(&shape, evidence_target)
-        .ok_or_else(|| PocgenError::BadShape("could not locate target slot in calldata head".into()))?;
-    let tail_slot = shape
-        .tail_slot
-        .ok_or_else(|| PocgenError::BadShape("no dynamic tail slot in calldata head".into()))?;
-
-    let head = head_words_of(&shape);
-    let mut arg_exprs = Vec::with_capacity(head.len());
-    for (idx, w) in head.iter().enumerate() {
-        if idx == target_slot {
-            arg_exprs.push("address(token)".to_string());
-        } else if idx == tail_slot {
-            arg_exprs.push("request".to_string());
-        } else {
-            arg_exprs.push(format!("uint256({})", u256_hex64(*w)));
-        }
-    }
-    let encoded_call = encode_with_selector(shape.selector, &arg_exprs);
-    let deploy_etches = render_deploy_etches(&poc.deployments)?;
-    let step_val = U256::from_be_bytes(step.value);
-    let allow_slot = nested_mapping_slot_addr(contract, contract, U256::from(1u64));
-
-    let mut sol = String::new();
-    let _ = writeln!(sol, "// SPDX-License-Identifier: MIT");
-    let _ = writeln!(sol, "pragma solidity ^0.8.19;\n");
-    let _ = writeln!(sol, "import \"../src/Vm.sol\";");
-    let _ = writeln!(sol, "import \"../src/IERC20.sol\";");
-    let _ = writeln!(sol, "import \"../src/MockERC20.sol\";\n");
-    let _ = writeln!(
-        sol,
-        "/// L2 ERC-20 impact verification test for {:?} ({}).",
-        poc.hit_meta.family, poc.hit_meta.predicate
-    );
-    let _ = writeln!(sol, "contract PoCTest {{");
-    let _ = writeln!(sol, "    Vm internal constant vm = Vm({VM_ADDRESS});");
-    let _ = writeln!(sol, "    address internal constant VICTIM = {};", addr_expr(contract));
-    let _ = writeln!(sol, "    address internal constant BENEFICIARY = {};", addr_expr(params.attacker));
-    let _ = writeln!(
-        sol,
-        "    uint256 internal constant BALANCE = uint256({});\n",
-        u256_hex64(params.balance),
-    );
-    let _ = writeln!(sol, "    MockERC20 internal token;\n");
-    let _ = writeln!(sol, "    function setUp() public {{");
-    let _ = writeln!(sol, "        token = new MockERC20();");
-    let _ = writeln!(sol, "        token.mint(VICTIM, BALANCE);");
-    let _ = writeln!(sol, "        vm.etch(VICTIM, {});", hex_literal(runtime_code));
-    if !deploy_etches.is_empty() {
-        sol.push_str(&deploy_etches);
-    }
-    sol.push_str(&render_prestate_stores("VICTIM", prestate));
-    sol.push_str(&rewrite_prestate_for_mock_asset(
-        "VICTIM",
-        "address(token)",
-        evidence_target,
-        prestate,
-    ));
-    let _ = writeln!(
-        sol,
-        "        vm.store(address(token), bytes32(uint256({})), bytes32(BALANCE));",
-        u256_hex64(allow_slot),
-    );
-    if step_val > U256::ZERO {
-        let _ = writeln!(
-            sol,
-            "        vm.deal(BENEFICIARY, uint256({}) + 1 ether);",
-            u256_hex64(step_val),
-        );
-    }
-    let _ = writeln!(sol, "    }}\n");
-    let _ = writeln!(sol, "    function testExploit() public {{");
-    let _ = writeln!(
-        sol,
-        "        require(token.balanceOf(VICTIM) == BALANCE, \"initial balance mismatch\");"
-    );
-    let _ = writeln!(
-        sol,
-        "        bytes memory request = abi.encodeCall(IERC20.transferFrom, (VICTIM, BENEFICIARY, BALANCE));"
-    );
-    sol.push_str(&render_step_env_advances("        ", step));
-    let _ = writeln!(sol, "        vm.prank(BENEFICIARY, BENEFICIARY);");
-    if step_val == U256::ZERO {
-        let _ = writeln!(sol, "        (bool ok, ) = VICTIM.call({encoded_call});");
-    } else {
-        let _ = writeln!(
-            sol,
-            "        (bool ok, ) = VICTIM.call{{value: uint256({})}}({encoded_call});",
-            u256_hex64(step_val),
-        );
-    }
-    let _ = writeln!(sol, "        require(ok, \"target call reverted\");");
-    let _ = writeln!(
-        sol,
-        "        require(token.balanceOf(VICTIM) == 0, \"victim balance not zero\");"
-    );
-    let _ = writeln!(
-        sol,
-        "        require(token.balanceOf(BENEFICIARY) == BALANCE, \"beneficiary balance mismatch\");"
-    );
-    let _ = writeln!(sol, "    }}");
-    let _ = writeln!(sol, "}}");
-
-    let readme = format!(
-        "# Loom Fuzz L2 Foundry Verification (ERC-20 Drain Model)\n\n\
-         - Family: `{:?}` (`{}`)\n\
-         - Target: `{}`\n\
-         - Evidence: {}\n",
-        poc.hit_meta.family, poc.hit_meta.predicate, poc.contract_addr, poc.evidence.summary
-    );
-
-    Ok(ProjectArtifacts {
-        foundry_toml: foundry_toml(false),
-        run_sh: Some(run_sh(poc, false)),
-        readme_md: readme,
-        extra_src: vec![
-            ("Vm.sol".into(), vm_sol()),
-            ("IERC20.sol".into(), ierc20_sol()),
-            ("MockERC20.sol".into(), mock_erc20_sol()),
-        ],
-        extra_test: vec![("PoC.t.sol".into(), sol)],
-    })
+    code_hex: &str,
+    out_dir: &Path,
+    fork: bool,
+) -> Result<(PathBuf, String), PocgenError> {
+    generate_poc_with(poc, code_hex, out_dir, fork, &PocgenParams::default())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_l2_erc20_transfer_from_artifacts(
+/// Synthesizes a Foundry PoC project and optionally executes `forge test`.
+pub fn generate_poc_with(
     poc: &Poc,
-    step: &TxStep,
-    runtime_code: &[u8],
-    prestate: &[(U256, U256)],
-    contract: [u8; 20],
-    from: [u8; 20],
-    to: [u8; 20],
-    amount: U256,
-) -> Result<ProjectArtifacts, PocgenError> {
-    let convicting = poc
-        .evidence
-        .convicting_call
-        .as_ref()
-        .ok_or_else(|| PocgenError::BadShape("missing convicting_call".into()))?;
-    let token_addr = hex_addr(&convicting.to)
-        .map_err(|e| PocgenError::BadPoc(format!("convicting_call.to: {e}")))?;
-
-    let deploy_etches = render_deploy_etches(&poc.deployments)?;
-    let step_val = U256::from_be_bytes(step.value);
-    let bal_slot = mapping_slot_addr(from, U256::ZERO);
-    let allow_slot = nested_mapping_slot_addr(from, contract, U256::from(1u64));
-
-    let mut sol = String::new();
-    let _ = writeln!(sol, "// SPDX-License-Identifier: MIT");
-    let _ = writeln!(sol, "pragma solidity ^0.8.19;\n");
-    let _ = writeln!(sol, "import \"../src/Vm.sol\";");
-    let _ = writeln!(sol, "import \"../src/IERC20.sol\";");
-    let _ = writeln!(sol, "import \"../src/MockERC20.sol\";\n");
-    let _ = writeln!(sol, "contract PoCTest {{");
-    let _ = writeln!(sol, "    Vm internal constant vm = Vm({VM_ADDRESS});");
-    let _ = writeln!(sol, "    address internal constant VICTIM = {};", addr_expr(contract));
-    let _ = writeln!(sol, "    address internal constant TOKEN = {};", addr_expr(token_addr));
-    let _ = writeln!(sol, "    address internal constant HOLDER = {};", addr_expr(from));
-    let _ = writeln!(sol, "    address internal constant RECIPIENT = {};", addr_expr(to));
-    let _ = writeln!(
-        sol,
-        "    uint256 internal constant AMOUNT = uint256({});\n",
-        u256_hex64(amount),
-    );
-    let _ = writeln!(sol, "    function setUp() public {{");
-    let _ = writeln!(sol, "        MockERC20 impl = new MockERC20();");
-    let _ = writeln!(sol, "        vm.etch(TOKEN, address(impl).code);");
-    let _ = writeln!(
-        sol,
-        "        vm.store(TOKEN, bytes32(uint256({})), bytes32(AMOUNT));",
-        u256_hex64(bal_slot),
-    );
-    let _ = writeln!(
-        sol,
-        "        vm.store(TOKEN, bytes32(uint256({})), bytes32(AMOUNT));",
-        u256_hex64(allow_slot),
-    );
-    let _ = writeln!(sol, "        vm.etch(VICTIM, {});", hex_literal(runtime_code));
-    if !deploy_etches.is_empty() {
-        sol.push_str(&deploy_etches);
+    code_hex: &str,
+    out_dir: &Path,
+    fork: bool,
+    params: &PocgenParams,
+) -> Result<(PathBuf, String), PocgenError> {
+    let dir = synthesize_project(poc, code_hex, out_dir, fork, params)?;
+    if !params.run_forge {
+        return Ok((
+            dir,
+            format!(
+                "synthesized Foundry PoC ({} step(s), fork={fork}); skipped forge test",
+                poc.steps.len()
+            ),
+        ));
     }
-    sol.push_str(&render_prestate_stores("VICTIM", prestate));
-    if step_val > U256::ZERO {
-        let _ = writeln!(
-            sol,
-            "        vm.deal({}, uint256({}) + 1 ether);",
-            addr_expr(step.caller),
-            u256_hex64(step_val),
-        );
-    }
-    let _ = writeln!(sol, "    }}\n");
-    let _ = writeln!(sol, "    function testExploit() public {{");
-    let _ = writeln!(sol, "        uint256 beforeBal = IERC20(TOKEN).balanceOf(RECIPIENT);");
-    sol.push_str(&render_step_env_advances("        ", step));
-    let caller_expr = addr_expr(step.caller);
-    let _ = writeln!(sol, "        vm.prank({caller_expr}, {caller_expr});");
-    if step_val == U256::ZERO {
-        let _ = writeln!(
-            sol,
-            "        (bool ok, ) = VICTIM.call({});",
-            hex_literal(&step.calldata),
-        );
-    } else {
-        let _ = writeln!(
-            sol,
-            "        (bool ok, ) = VICTIM.call{{value: uint256({})}}({});",
-            u256_hex64(step_val),
-            hex_literal(&step.calldata),
-        );
-    }
-    let _ = writeln!(sol, "        require(ok, \"target call reverted\");");
-    if from != to {
-        let _ = writeln!(
-            sol,
-            "        require(IERC20(TOKEN).balanceOf(RECIPIENT) == beforeBal + AMOUNT, \"transferFrom delta mismatch\");"
-        );
-    } else {
-        let _ = writeln!(
-            sol,
-            "        require(IERC20(TOKEN).balanceOf(RECIPIENT) == beforeBal, \"self-transfer balance mismatch\");"
-        );
-    }
-    let _ = writeln!(sol, "    }}");
-    let _ = writeln!(sol, "}}");
-
-    Ok(ProjectArtifacts {
-        foundry_toml: foundry_toml(false),
-        run_sh: Some(run_sh(poc, false)),
-        readme_md: format!(
-            "# Loom Fuzz L2 Foundry Verification (ERC-20 transferFrom)\n\n- Family: `{:?}`\n- Target: `{}`\n",
-            poc.hit_meta.family, poc.contract_addr
-        ),
-        extra_src: vec![
-            ("Vm.sol".into(), vm_sol()),
-            ("IERC20.sol".into(), ierc20_sol()),
-            ("MockERC20.sol".into(), mock_erc20_sol()),
-        ],
-        extra_test: vec![("PoC.t.sol".into(), sol)],
-    })
+    let summary = forge_test(&dir, fork, poc.fork.as_ref())?;
+    Ok((dir, summary))
 }
 
-fn build_l2_erc20_transfer_artifacts(
-    poc: &Poc,
-    step: &TxStep,
-    runtime_code: &[u8],
-    prestate: &[(U256, U256)],
-    contract: [u8; 20],
-    to: [u8; 20],
-    amount: U256,
-) -> Result<ProjectArtifacts, PocgenError> {
-    let convicting = poc
-        .evidence
-        .convicting_call
-        .as_ref()
-        .ok_or_else(|| PocgenError::BadShape("missing convicting_call".into()))?;
-    let token_addr = hex_addr(&convicting.to)
-        .map_err(|e| PocgenError::BadPoc(format!("convicting_call.to: {e}")))?;
-
-    let deploy_etches = render_deploy_etches(&poc.deployments)?;
-    let step_val = U256::from_be_bytes(step.value);
-    let bal_slot = mapping_slot_addr(contract, U256::ZERO);
-
-    let mut sol = String::new();
-    let _ = writeln!(sol, "// SPDX-License-Identifier: MIT");
-    let _ = writeln!(sol, "pragma solidity ^0.8.19;\n");
-    let _ = writeln!(sol, "import \"../src/Vm.sol\";");
-    let _ = writeln!(sol, "import \"../src/IERC20.sol\";");
-    let _ = writeln!(sol, "import \"../src/MockERC20.sol\";\n");
-    let _ = writeln!(sol, "contract PoCTest {{");
-    let _ = writeln!(sol, "    Vm internal constant vm = Vm({VM_ADDRESS});");
-    let _ = writeln!(sol, "    address internal constant VICTIM = {};", addr_expr(contract));
-    let _ = writeln!(sol, "    address internal constant TOKEN = {};", addr_expr(token_addr));
-    let _ = writeln!(sol, "    address internal constant RECIPIENT = {};", addr_expr(to));
-    let _ = writeln!(
-        sol,
-        "    uint256 internal constant AMOUNT = uint256({});\n",
-        u256_hex64(amount),
-    );
-    let _ = writeln!(sol, "    function setUp() public {{");
-    let _ = writeln!(sol, "        MockERC20 impl = new MockERC20();");
-    let _ = writeln!(sol, "        vm.etch(TOKEN, address(impl).code);");
-    let _ = writeln!(
-        sol,
-        "        vm.store(TOKEN, bytes32(uint256({})), bytes32(AMOUNT));",
-        u256_hex64(bal_slot),
-    );
-    let _ = writeln!(sol, "        vm.etch(VICTIM, {});", hex_literal(runtime_code));
-    if !deploy_etches.is_empty() {
-        sol.push_str(&deploy_etches);
-    }
-    sol.push_str(&render_prestate_stores("VICTIM", prestate));
-    if step_val > U256::ZERO {
-        let _ = writeln!(
-            sol,
-            "        vm.deal({}, uint256({}) + 1 ether);",
-            addr_expr(step.caller),
-            u256_hex64(step_val),
-        );
-    }
-    let _ = writeln!(sol, "    }}\n");
-    let _ = writeln!(sol, "    function testExploit() public {{");
-    let _ = writeln!(sol, "        uint256 beforeBal = IERC20(TOKEN).balanceOf(RECIPIENT);");
-    sol.push_str(&render_step_env_advances("        ", step));
-    let caller_expr = addr_expr(step.caller);
-    let _ = writeln!(sol, "        vm.prank({caller_expr}, {caller_expr});");
-    if step_val == U256::ZERO {
-        let _ = writeln!(
-            sol,
-            "        (bool ok, ) = VICTIM.call({});",
-            hex_literal(&step.calldata),
-        );
-    } else {
-        let _ = writeln!(
-            sol,
-            "        (bool ok, ) = VICTIM.call{{value: uint256({})}}({});",
-            u256_hex64(step_val),
-            hex_literal(&step.calldata),
-        );
-    }
-    let _ = writeln!(sol, "        require(ok, \"target call reverted\");");
-    if contract != to {
-        let _ = writeln!(
-            sol,
-            "        require(IERC20(TOKEN).balanceOf(RECIPIENT) == beforeBal + AMOUNT, \"transfer delta mismatch\");"
-        );
-    }
-    let _ = writeln!(sol, "    }}");
-    let _ = writeln!(sol, "}}");
-
-    Ok(ProjectArtifacts {
-        foundry_toml: foundry_toml(false),
-        run_sh: Some(run_sh(poc, false)),
-        readme_md: format!(
-            "# Loom Fuzz L2 Foundry Verification (ERC-20 transfer)\n\n- Family: `{:?}`\n- Target: `{}`\n",
-            poc.hit_meta.family, poc.contract_addr
-        ),
-        extra_src: vec![
-            ("Vm.sol".into(), vm_sol()),
-            ("IERC20.sol".into(), ierc20_sol()),
-            ("MockERC20.sol".into(), mock_erc20_sol()),
-        ],
-        extra_test: vec![("PoC.t.sol".into(), sol)],
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Generalized Single-Tx Foundry Verification Template (All 23 Families)
-// ---------------------------------------------------------------------------
-
-fn build_single_step_general_artifacts(
-    poc: &Poc,
-    step: &TxStep,
-    runtime_code: &[u8],
-    prestate: &[(U256, U256)],
-    contract: [u8; 20],
-) -> Result<ProjectArtifacts, PocgenError> {
-    let deploy_etches = render_deploy_etches(&poc.deployments)?;
-    let step_val = U256::from_be_bytes(step.value);
-    let write_slot: Option<U256> = poc
-        .evidence
-        .convicting_write_slot
-        .as_deref()
-        .and_then(|s| hex_word(s).ok())
-        .map(U256::from_be_bytes);
-
-    let eth_call_value: Option<([u8; 20], U256)> = poc
-        .evidence
-        .convicting_call
-        .as_ref()
-        .and_then(|c| {
-            let to = hex_addr(&c.to).ok()?;
-            let v = hex_word(&c.value).ok().map(U256::from_be_bytes)?;
-            (v > U256::ZERO && to != [0u8; 20]).then_some((to, v))
-        });
-
-    let mut sol = String::new();
-    let _ = writeln!(sol, "// SPDX-License-Identifier: MIT");
-    let _ = writeln!(sol, "pragma solidity ^0.8.19;\n");
-    let _ = writeln!(sol, "import \"../src/Vm.sol\";\n");
-    let _ = writeln!(
-        sol,
-        "/// Self-contained Foundry witness verification test for `{:?}` (`{}`).",
-        poc.hit_meta.family, poc.hit_meta.predicate
-    );
-    let _ = writeln!(sol, "contract PoCTest {{");
-    let _ = writeln!(sol, "    Vm internal constant vm = Vm({VM_ADDRESS});");
-    let _ = writeln!(sol, "    address internal constant VICTIM = {};", addr_expr(contract));
-    let _ = writeln!(sol, "    address internal constant CALLER = {};\n", addr_expr(step.caller));
-    let _ = writeln!(sol, "    function setUp() public {{");
-    let _ = writeln!(sol, "        vm.etch(VICTIM, {});", hex_literal(runtime_code));
-    if !deploy_etches.is_empty() {
-        sol.push_str(&deploy_etches);
-    }
-    sol.push_str(&render_prestate_stores("VICTIM", prestate));
-    if let Some(fork) = &poc.fork {
-        if fork.block_number > 0 {
-            let _ = writeln!(sol, "        vm.roll({});", fork.block_number);
-        }
-        if fork.timestamp > 0 {
-            let _ = writeln!(sol, "        vm.warp({});", fork.timestamp);
+fn collect_tracked_tokens(poc: &Poc) -> Vec<[u8; 20]> {
+    let mut out = Vec::new();
+    for liq in &poc.econ_valuation.token_liquidations {
+        if liq.token != [0u8; 20] && !out.contains(&liq.token) {
+            out.push(liq.token);
         }
     }
-    if step_val > U256::ZERO {
-        let _ = writeln!(
-            sol,
-            "        vm.deal(CALLER, uint256({}) + 10 ether);",
-            u256_hex64(step_val),
-        );
-    }
-    if let Some((_, val)) = eth_call_value {
-        let _ = writeln!(
-            sol,
-            "        vm.deal(VICTIM, uint256({}) + 10 ether);",
-            u256_hex64(val),
-        );
-    }
-    let _ = writeln!(sol, "    }}\n");
-    let _ = writeln!(sol, "    function testWitness() public {{");
-    if let Some(slot) = write_slot {
-        let _ = writeln!(
-            sol,
-            "        bytes32 slotBefore = vm.load(VICTIM, bytes32(uint256({})));",
-            u256_hex64(slot),
-        );
-    }
-    if let Some((eth_to, _)) = eth_call_value {
-        let _ = writeln!(
-            sol,
-            "        uint256 recipientEthBefore = {}.balance;",
-            addr_expr(eth_to),
-        );
-    }
-    sol.push_str(&render_step_env_advances("        ", step));
-    let _ = writeln!(sol, "        vm.prank(CALLER, CALLER);");
-    if step_val == U256::ZERO {
-        let _ = writeln!(
-            sol,
-            "        (bool ok, ) = VICTIM.call({});",
-            hex_literal(&step.calldata),
-        );
-    } else {
-        let _ = writeln!(
-            sol,
-            "        (bool ok, ) = VICTIM.call{{value: uint256({})}}({});",
-            u256_hex64(step_val),
-            hex_literal(&step.calldata),
-        );
-    }
-    let _ = writeln!(sol, "        require(ok, \"witness step reverted\");");
-    if let Some(slot) = write_slot {
-        let _ = writeln!(
-            sol,
-            "        bytes32 slotAfter = vm.load(VICTIM, bytes32(uint256({})));",
-            u256_hex64(slot),
-        );
-        let _ = writeln!(
-            sol,
-            "        require(slotAfter != slotBefore || slotAfter != bytes32(0), \"expected target slot mutation\");"
-        );
-    }
-    if let Some((eth_to, val)) = eth_call_value {
-        let _ = writeln!(
-            sol,
-            "        require({}.balance >= recipientEthBefore + uint256({}), \"expected ETH payout delta\");",
-            addr_expr(eth_to),
-            u256_hex64(val),
-        );
-    }
-    let _ = writeln!(sol, "    }}");
-    let _ = writeln!(sol, "}}");
-
-    let readme = format!(
-        "# Loom Fuzz Foundry Witness Verification\n\n\
-         - Family: `{:?}` (`{}`)\n\
-         - Target: `{}` (PC `{:#x}`)\n\
-         - Evidence: {}\n",
-        poc.hit_meta.family,
-        poc.hit_meta.predicate,
-        poc.contract_addr,
-        poc.hit_meta.target_pc,
-        poc.evidence.summary
-    );
-
-    Ok(ProjectArtifacts {
-        foundry_toml: foundry_toml(false),
-        run_sh: Some(run_sh(poc, false)),
-        readme_md: readme,
-        extra_src: vec![("Vm.sol".into(), vm_sol())],
-        extra_test: vec![("PoC.t.sol".into(), sol)],
-    })
-}
-
-// ---------------------------------------------------------------------------
-// ABI Head Shape Parser & Prestate Rewriting Helpers
-// ---------------------------------------------------------------------------
-
-const HEAD_MAX: usize = 24;
-const TAIL_LEN_CAP: u64 = 4096;
-
-/// Parsed generalized ABI calldata head: 4-byte selector + up to `HEAD_MAX` 32B words,
-/// with at most one dynamic `bytes`/`string` tail offset slot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HeadShape {
-    pub(crate) selector: u32,
-    pub(crate) words: Vec<U256>,
-    pub(crate) tail_slot: Option<usize>,
-}
-
-pub(crate) fn head_words_of(shape: &HeadShape) -> &[U256] {
-    let head_len = match shape.tail_slot {
-        Some(k) => shape.words[k].to::<u64>() as usize / 32,
-        None => shape.words.len(),
-    };
-    &shape.words[..head_len.min(shape.words.len())]
-}
-
-pub(crate) fn parse_head_shape(calldata: &[u8]) -> Result<HeadShape, PocgenError> {
-    if calldata.len() < 4 + 32 {
-        return Err(PocgenError::BadShape(format!(
-            "calldata shorter than 36 bytes: {}",
-            calldata.len()
-        )));
-    }
-    let selector = u32::from_be_bytes([calldata[0], calldata[1], calldata[2], calldata[3]]);
-    let rest = &calldata[4..];
-    let full_words = rest.len() / 32;
-    let mut words = Vec::with_capacity(full_words.min(HEAD_MAX));
-    for i in 0..full_words.min(HEAD_MAX) {
-        let mut buf = [0u8; 32];
-        buf.copy_from_slice(&rest[i * 32..(i + 1) * 32]);
-        words.push(U256::from_be_bytes(buf));
-    }
-
-    // Identify a valid dynamic bytes/string offset slot pointing inside `rest`.
-    let mut tail_slot = None;
-    for (i, w) in words.iter().enumerate() {
-        let Ok(off) = u64::try_from(*w) else {
-            continue;
-        };
-        if off == 0 || !off.is_multiple_of(32) {
-            continue;
-        }
-        let off_usize = off as usize;
-        // Must point at or after slot `i + 1`, and have room for a 32-byte length word.
-        if off_usize < (i + 1) * 32 || off_usize + 32 > rest.len() {
-            continue;
-        }
-        let mut len_buf = [0u8; 32];
-        len_buf.copy_from_slice(&rest[off_usize..off_usize + 32]);
-        let len_u256 = U256::from_be_bytes(len_buf);
-        let Ok(len) = u64::try_from(len_u256) else {
-            continue;
-        };
-        if len <= TAIL_LEN_CAP && off_usize + 32 + (len as usize) <= rest.len() {
-            tail_slot = Some(i);
-            break;
-        }
-    }
-
-    Ok(HeadShape {
-        selector,
-        words,
-        tail_slot,
-    })
-}
-
-/// Finds the unique head word matching `evidence_target` (low 20 bytes).
-pub(crate) fn find_target_slot(shape: &HeadShape, evidence_target: [u8; 20]) -> Option<usize> {
-    let mut expected = [0u8; 32];
-    expected[12..32].copy_from_slice(&evidence_target);
-    let target_word = U256::from_be_bytes(expected);
-
-    let head = head_words_of(shape);
-    let matches: Vec<usize> = head
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| **w == target_word)
-        .map(|(i, _)| i)
-        .collect();
-    if matches.len() == 1 {
-        Some(matches[0])
-    } else {
-        None
-    }
-}
-
-/// Renders `abi.encodeWithSelector(bytes4(0x...), arg0, arg1, ...)`.
-pub(crate) fn encode_with_selector(selector: u32, args: &[String]) -> String {
-    let mut s = format!("abi.encodeWithSelector(bytes4(0x{selector:08x})");
-    for arg in args {
-        let _ = write!(s, ", {arg}");
-    }
-    s.push(')');
-    s
-}
-
-/// Mirrors any prestate `mapping(address => T)` entry keyed on `old_target` (for base slots `0..16`)
-/// onto the newly deployed `MockERC20` address `new_target_expr` so registry checks pass.
-pub(crate) fn rewrite_prestate_for_mock_asset(
-    victim_expr: &str,
-    new_target_expr: &str,
-    old_target: [u8; 20],
-    prestate: &[(U256, U256)],
-) -> String {
-    let mut out = String::new();
-    for &(slot, val) in prestate {
-        for base in 0u64..16 {
-            let expected = mapping_slot_addr(old_target, U256::from(base));
-            if slot == expected {
-                let _ = writeln!(
-                    out,
-                    "        vm.store({victim_expr}, keccak256(abi.encode({new_target_expr}, uint256({base}))), bytes32(uint256({})));",
-                    u256_hex64(val),
-                );
-                break;
+    for call in &poc.trace_calls {
+        if let Ok(addr) = hex_addr(&call.to) {
+            if addr != [0u8; 20] && !out.contains(&addr) {
+                out.push(addr);
             }
         }
     }
     out
+}
+
+fn build_mechanical_artifacts(
+    poc: &Poc,
+    steps: &[TxStep],
+    runtime_code: &[u8],
+    prestate: &[(U256, U256)],
+    contract: [u8; 20],
+    fork: bool,
+    params: &PocgenParams,
+) -> Result<ProjectArtifacts, PocgenError> {
+    let deploy_etches = render_deploy_etches(&poc.deployments)?;
+    let last_caller = steps.last().map(|s| s.caller).unwrap_or([0xaa; 20]);
+    let coalition: Vec<[u8; 20]> = if poc.econ_valuation.coalition.is_empty() {
+        vec![last_caller]
+    } else {
+        poc.econ_valuation.coalition.clone()
+    };
+    let tokens = collect_tracked_tokens(poc);
+
+    // 1. Mechanical `src/Attacker.sol` sequence driver.
+    let mut attacker_sol = String::new();
+    let _ = writeln!(attacker_sol, "// SPDX-License-Identifier: MIT");
+    let _ = writeln!(attacker_sol, "pragma solidity ^0.8.19;\n");
+    let _ = writeln!(attacker_sol, "/// Mechanical committed-trace driver synthesized by loom-fuzz v0.4.");
+    let _ = writeln!(attacker_sol, "contract Attacker {{");
+    let _ = writeln!(attacker_sol, "    address public immutable primaryTarget;\n");
+    let _ = writeln!(attacker_sol, "    constructor(address _primaryTarget) {{");
+    let _ = writeln!(attacker_sol, "        primaryTarget = _primaryTarget;");
+    let _ = writeln!(attacker_sol, "    }}\n");
+    let _ = writeln!(attacker_sol, "    receive() external payable {{}}\n");
+    let _ = writeln!(
+        attacker_sol,
+        "    function execStep(address target, bytes calldata data) external payable returns (bool ok, bytes memory ret) {{"
+    );
+    let _ = writeln!(
+        attacker_sol,
+        "        (ok, ret) = target.call{{value: msg.value}}(data);"
+    );
+    let _ = writeln!(attacker_sol, "    }}");
+    let _ = writeln!(attacker_sol, "}}");
+
+    // 2. Mechanical `test/PoC.t.sol` replaying `(W_0 -> W_T)` and asserting `\varphi_{econ}`.
+    let mut test_sol = String::new();
+    let _ = writeln!(test_sol, "// SPDX-License-Identifier: MIT");
+    let _ = writeln!(test_sol, "pragma solidity ^0.8.19;\n");
+    let _ = writeln!(test_sol, "import \"../src/Vm.sol\";");
+    let _ = writeln!(test_sol, "import \"../src/Attacker.sol\";\n");
+    let _ = writeln!(
+        test_sol,
+        "/// Mechanical Foundry replay & economic conservation verification test (`{}`).",
+        poc.format
+    );
+    let _ = writeln!(test_sol, "/// Digest: {}", poc.digest);
+    let _ = writeln!(test_sol, "/// Net Econ Delta (wei): {}", poc.econ_delta_wei);
+    let _ = writeln!(test_sol, "contract PoCTest {{");
+    let _ = writeln!(test_sol, "    Vm internal constant vm = Vm({VM_ADDRESS});");
+    let _ = writeln!(
+        test_sol,
+        "    address internal constant PRIMARY_TARGET = {};",
+        addr_expr(contract)
+    );
+    let _ = writeln!(test_sol, "    Attacker internal driver;");
+    let _ = writeln!(
+        test_sol,
+        "    event AssetDelta(address indexed asset, string kind, uint256 beforeBal, uint256 afterBal);"
+    );
+    let _ = writeln!(
+        test_sol,
+        "    event StepExecuted(uint256 indexed idx, address indexed target, bool ok);\n"
+    );
+
+    let _ = writeln!(test_sol, "    function setUp() public {{");
+    if !fork && !runtime_code.is_empty() {
+        let _ = writeln!(
+            test_sol,
+            "        vm.etch(PRIMARY_TARGET, {});",
+            hex_literal(runtime_code)
+        );
+    }
+    if !deploy_etches.is_empty() {
+        test_sol.push_str(&deploy_etches);
+    }
+    if !fork && !prestate.is_empty() {
+        test_sol.push_str(&render_prestate_stores("PRIMARY_TARGET", prestate));
+    }
+    if let Some(f) = &poc.fork {
+        if !fork && f.block_number > 0 {
+            let _ = writeln!(test_sol, "        vm.roll({});", f.block_number);
+        }
+        if f.timestamp > 0 {
+            let _ = writeln!(test_sol, "        vm.warp({});", f.timestamp);
+        }
+    }
+    let mut dealt = Vec::new();
+    for step in steps {
+        let val = U256::from_be_bytes(step.value);
+        if val > U256::ZERO && !dealt.contains(&step.caller) {
+            dealt.push(step.caller);
+            let _ = writeln!(
+                test_sol,
+                "        vm.deal({}, uint256({}) + 10 ether);",
+                addr_expr(step.caller),
+                u256_hex64(val),
+            );
+        }
+    }
+    if !fork && !params.local_victim_eth_wei.is_zero() {
+        let _ = writeln!(
+            test_sol,
+            "        if (PRIMARY_TARGET.balance == 0) {{ vm.deal(PRIMARY_TARGET, uint256({})); }}",
+            u256_hex64(params.local_victim_eth_wei),
+        );
+    }
+    let _ = writeln!(test_sol, "        driver = new Attacker(PRIMARY_TARGET);");
+    let _ = writeln!(test_sol, "    }}\n");
+
+    let _ = writeln!(
+        test_sol,
+        "    function _coalitionEthBalance() internal view returns (uint256 total) {{"
+    );
+    for &m in &coalition {
+        let _ = writeln!(test_sol, "        total += {}.balance;", addr_expr(m));
+    }
+    let _ = writeln!(test_sol, "    }}\n");
+
+    let _ = writeln!(
+        test_sol,
+        "    function _erc20Balance(address asset, address who) internal view returns (bool ok, uint256 bal) {{"
+    );
+    let _ = writeln!(
+        test_sol,
+        "        (bool s, bytes memory r) = asset.staticcall{{gas: 100_000}}(abi.encodeWithSelector(0x70a08231, who));"
+    );
+    let _ = writeln!(
+        test_sol,
+        "        if (!s || r.length != 32) return (false, 0);"
+    );
+    let _ = writeln!(
+        test_sol,
+        "        return (true, abi.decode(r, (uint256)));"
+    );
+    let _ = writeln!(test_sol, "    }}\n");
+
+    let _ = writeln!(
+        test_sol,
+        "    function _coalitionTokenBalance(address asset) internal view returns (bool ok, uint256 total) {{"
+    );
+    for &m in &coalition {
+        let _ = writeln!(
+            test_sol,
+            "        {{ (bool s, uint256 b) = _erc20Balance(asset, {}); if (s) {{ ok = true; total += b; }} }}",
+            addr_expr(m),
+        );
+    }
+    let _ = writeln!(test_sol, "    }}\n");
+
+    let _ = writeln!(test_sol, "    function testEconPoC() public {{");
+    let _ = writeln!(test_sol, "        uint256 ethBefore = _coalitionEthBalance();");
+    if !tokens.is_empty() {
+        let _ = writeln!(
+            test_sol,
+            "        bool[] memory tokOk = new bool[]({});",
+            tokens.len()
+        );
+        let _ = writeln!(
+            test_sol,
+            "        uint256[] memory tokBefore = new uint256[]({});",
+            tokens.len()
+        );
+        for (i, &tok) in tokens.iter().enumerate() {
+            let _ = writeln!(
+                test_sol,
+                "        (tokOk[{i}], tokBefore[{i}]) = _coalitionTokenBalance({});",
+                addr_expr(tok),
+            );
+        }
+    }
+
+    for (idx, step) in steps.iter().enumerate() {
+        let val = U256::from_be_bytes(step.value);
+        let target_expr = if step.target == contract {
+            "PRIMARY_TARGET".to_string()
+        } else {
+            addr_expr(step.target)
+        };
+        let _ = writeln!(test_sol, "        {{");
+        test_sol.push_str(&render_step_env_advances("            ", step));
+        let caller_expr = addr_expr(step.caller);
+        let _ = writeln!(
+            test_sol,
+            "            vm.prank({caller_expr}, {caller_expr});"
+        );
+        if val == U256::ZERO {
+            let _ = writeln!(
+                test_sol,
+                "            (bool ok, ) = {target_expr}.call({});",
+                hex_literal(&step.calldata),
+            );
+        } else {
+            let _ = writeln!(
+                test_sol,
+                "            (bool ok, ) = {target_expr}.call{{value: uint256({})}}({});",
+                u256_hex64(val),
+                hex_literal(&step.calldata),
+            );
+        }
+        let _ = writeln!(
+            test_sol,
+            "            emit StepExecuted({idx}, {target_expr}, ok);"
+        );
+        let _ = writeln!(
+            test_sol,
+            "            require(ok, \"committed step {idx} reverted\");"
+        );
+        let _ = writeln!(test_sol, "        }}");
+    }
+
+    let _ = writeln!(test_sol, "        uint256 ethAfter = _coalitionEthBalance();");
+    let _ = writeln!(test_sol, "        bool econProfited = ethAfter > ethBefore;");
+    let _ = writeln!(test_sol, "        if (ethAfter > ethBefore) {{");
+    let _ = writeln!(
+        test_sol,
+        "            emit AssetDelta(address(0), \"ETH\", ethBefore, ethAfter);"
+    );
+    let _ = writeln!(test_sol, "        }}");
+    for (i, &tok) in tokens.iter().enumerate() {
+        let _ = writeln!(test_sol, "        if (tokOk[{i}]) {{");
+        let _ = writeln!(
+            test_sol,
+            "            (, uint256 balAfter) = _coalitionTokenBalance({});",
+            addr_expr(tok),
+        );
+        let _ = writeln!(test_sol, "            if (balAfter > tokBefore[{i}]) {{");
+        let _ = writeln!(test_sol, "                econProfited = true;");
+        let _ = writeln!(
+            test_sol,
+            "                emit AssetDelta({}, \"ERC20\", tokBefore[{i}], balAfter);",
+            addr_expr(tok),
+        );
+        let _ = writeln!(test_sol, "            }}");
+        let _ = writeln!(test_sol, "        }}");
+    }
+    let _ = writeln!(
+        test_sol,
+        "        require(econProfited, \"econ conservation invariant phi_econ requires strictly positive coalition profit\");"
+    );
+    let _ = writeln!(test_sol, "    }}");
+    let _ = writeln!(test_sol, "}}");
+
+    let readme = format!(
+        "# Loom Fuzz Mechanical Foundry PoC (`{}`)\n\n\
+         - Digest: `{}`\n\
+         - Primary Target: `{}`\n\
+         - Committed Steps: `{}`\n\
+         - Materialized Router/Callback Deployments: `{}`\n\
+         - Net Econ Delta (wei): `{}`\n\
+         - Evidence: {}\n",
+        poc.format,
+        poc.digest,
+        poc.contract_addr,
+        steps.len(),
+        poc.deployments.len(),
+        poc.econ_delta_wei,
+        poc.evidence.summary,
+    );
+
+    Ok(ProjectArtifacts {
+        foundry_toml: foundry_toml(fork),
+        run_sh: Some(run_sh(poc, fork)),
+        readme_md: readme,
+        extra_src: vec![
+            ("Vm.sol".into(), vm_sol()),
+            ("Attacker.sol".into(), attacker_sol),
+        ],
+        extra_test: vec![("PoC.t.sol".into(), test_sol)],
+    })
 }

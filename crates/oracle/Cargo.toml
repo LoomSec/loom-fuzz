@@ -1,13 +1,12 @@
 [package]
 name = "loom-fuzz-oracle"
-description = "Multi-family concrete witness oracle, three-valued verdict, and PoC/report artifacts over loom-fuzz-bridge"
-version = "0.3.0"
+description = "Fail-closed universal economic conservation oracle (phi_econ) and deterministic loom-fuzz-poc@4 artifact schema"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-loom-fuzz-bridge = { version = "0.3.0", path = "../bridge" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tiny-keccak = { version = "2", features = ["keccak"] }

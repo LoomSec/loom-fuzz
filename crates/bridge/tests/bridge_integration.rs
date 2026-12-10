@@ -1,21 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
-use loom_evm::ep::model::EffectKind;
 use loom_evm::term::model::{BinaryOp, CopySource, MemoryChain, StorageChain, Term, UnaryOp};
 use loom_evm::word::Word;
 use loom_fuzz_bridge::{
-    analyze_guards_with_reduced_product, analyze_hit_feasibility, build_intercontract_callgraph,
-    decompile_entry_abi, detect_bundle, discover_topology, eval_bytes, eval_guard, eval_word,
-    export_bundle_graph, extract_contract_dictionary, extract_contract_operators,
-    extract_hit_guard_slots, parse_abi_signature, parse_eip1167_target, reachable_entries,
+    analyze_guards_with_reduced_product, build_intercontract_callgraph, decompile_entry_abi,
+    discover_topology, eval_bytes, eval_guard, eval_word, extract_contract_dictionary,
+    extract_contract_operators, parse_abi_signature, parse_eip1167_target, reachable_entries,
     recover_contract_abis, word_from_address, AbiType, AnalysisBundle, BridgeError, CallEdgeKind,
-    ConcreteCallResponse, ConcreteEnv, ContractInput, DetectOptions, DiscoverySource,
-    ExportEdgeKind, ExportNodeKind, FuzzAnalysis, GraphExportOptions, GuardConstraint, HitFilter,
-    RawDepGraph, SlotRoot, StateFetcher, TopologyConfig, VulnFamily, EIP1967_BEACON_SLOT,
-    EIP1967_IMPL_SLOT, GRAPH_EXPORT_SCHEMA, NODE_FEATURE_DIM, SEL_FACET_ADDRESSES,
-    SEL_IMPLEMENTATION,
+    ConcreteCallResponse, ConcreteEnv, ContractInput, DiscoverySource, GuardConstraint,
+    RawDepGraph, SlotRoot, StateFetcher, TopologyConfig, EIP1967_BEACON_SLOT, EIP1967_IMPL_SLOT,
+    SEL_FACET_ADDRESSES, SEL_IMPLEMENTATION,
 };
 use tiny_keccak::{Hasher, Keccak};
 
@@ -59,94 +54,29 @@ fn load_raw_bytecode_and_lep_roundtrip_parity() {
     assert_eq!(unit.icfg, lep_unit.icfg);
 }
 
-/// LoomQL pack expressing the TRV bare-calldata forwarding class against `loom-evm v0.21.0`
-/// (`public_entry` + `state_changing_call` + dynamic calldata input without fixed 4-byte selector
-/// + no `caller_checked` guard). Note: `loom-evm v0.21.0` `FeasiblePostDom` soundly recognizes
-/// `require(ok)` on `TrvLikeRouter` and `GuardBoundaryRouter`, eliminating `v0.20`'s `UncheckedCall` FP.
-const TRV_BARE_FORWARD_LQ: &str = r#"
-.include "../generic/auth.lq"
-.decl vuln_arbitrary_call_target(c:contract, f:func, i:node, t:expr).
-vuln_arbitrary_call_target(c, f, i, t) :-
-    public_entry(f, c),
-    state_changing_call(f, i),
-    effect_arg(f, i, "target", t),
-    effect_arg(f, i, "input", data),
-    subterm(f, data, cd), source(f, cd, "calldata"),
-    not bytes_at(f, data, 0, 4, _),
-    not caller_checked(f, i).
-.query vuln_arbitrary_call_target.
-"#;
-
 #[test]
-fn trv_like_detection_raw_dep_and_abi() {
+fn trv_like_raw_dep_abi_and_dictionary() {
     let path = fixture_path("trv-like/TrvLikeRouter.bin-runtime");
     let bundle = AnalysisBundle::from_runtime_hex_file(&path).expect("load trv-like");
-
-    // 1. Run LoomQL detection across built-in packs + TRV bare-calldata forwarding query.
-    // In `loom-evm v0.21.0`, `FeasiblePostDom` recognizes `require(ok)` (0 `UncheckedCall` FP),
-    // while `TRV_BARE_FORWARD_LQ` pinpoints `forwardRequest` as `VulnFamily::ArbitraryCall`.
-    let mut opts = DetectOptions::with_families(vec![
-        VulnFamily::UncheckedCall,
-        VulnFamily::ArbitraryCall,
-        VulnFamily::AccessControl,
-    ]);
-    opts.custom_pack_sources
-        .push(("trv_bare_forward.lq".into(), TRV_BARE_FORWARD_LQ.into()));
-    let analysis = FuzzAnalysis::analyze(bundle, &opts).expect("FuzzAnalysis::analyze");
 
     let fwd_sel = selector_of("forwardRequest(address,bytes)");
     let reg_sel = selector_of("registerService(address)");
 
-    assert!(
-        !analysis
-            .detection
-            .hits
-            .iter()
-            .any(|h| h.family == VulnFamily::UncheckedCall),
-        "loom-evm v0.21.0 FeasiblePostDom must not emit UncheckedCall FP on require(ok)"
-    );
-
-    let call_hits: Vec<_> = analysis
-        .detection
-        .hits
-        .iter()
-        .filter(|h| h.family == VulnFamily::ArbitraryCall && h.selector == Some(fwd_sel))
-        .collect();
-    assert!(
-        !call_hits.is_empty(),
-        "expected ArbitraryCall hit on forwardRequest, got hits: {:?}",
-        analysis.detection.hits
-    );
-    let hit = call_hits[0];
-    assert!(hit.target.pc > 0, "target PC must be non-zero");
-    assert_eq!(hit.target.effect_kind, Some(EffectKind::Call));
-    assert!(
-        hit.target.effect_args.contains_key("target"),
-        "Call effect must expose target term"
-    );
-    assert!(
-        !hit.dominating_guards.is_empty(),
-        "forwardRequest Call must have structured dominating guards"
-    );
-
-    // 2. Verify RawDepGraph: registerService writes mapping(slot 0), forwardRequest reads mapping(slot 0) in guard!
-    let guard_slots = extract_hit_guard_slots(&analysis.bundle.contracts[0].program, hit);
-    assert!(
-        guard_slots
-            .iter()
-            .any(|s| matches!(s, SlotRoot::Mapping { root, depth: 1, .. } if *root == Word::ZERO.0)),
-        "expected mapping slot 0 in forwardRequest guard_slots, got: {guard_slots:?}"
-    );
-    let slice = analysis
-        .raw_deps
-        .backward_slice(0, Some(fwd_sel), &guard_slots, 2);
+    let raw_deps = RawDepGraph::extract_fast(&bundle);
+    let slot0_mapping: BTreeSet<SlotRoot> = [SlotRoot::Mapping {
+        root: Word::ZERO.0,
+        depth: 1,
+        field_off: None,
+    }]
+    .into_iter()
+    .collect();
+    let slice = raw_deps.backward_slice(0, Some(fwd_sel), &slot0_mapping, 2);
     assert!(
         slice.contains(&Some(reg_sel)),
         "backward RAW slice for forwardRequest must find registerService ({reg_sel:02x?}), got: {slice:?}"
     );
 
-    // 3. Verify ABI recovery: forwardRequest is payable, registerService is non-payable.
-    let abis = &analysis.abis[0];
+    let abis = recover_contract_abis(&bundle.contracts[0].program);
     let fwd_abi = abis.get(&Some(fwd_sel)).expect("forwardRequest ABI");
     assert!(fwd_abi.payable, "forwardRequest is payable");
     assert!(fwd_abi.head_width >= 64, "forwardRequest has 2 head words");
@@ -154,71 +84,14 @@ fn trv_like_detection_raw_dep_and_abi() {
     let reg_abi = abis.get(&Some(reg_sel)).expect("registerService ABI");
     assert!(!reg_abi.payable, "registerService is non-payable");
     assert!(reg_abi.head_width >= 32);
-}
 
-#[test]
-fn guard_boundary_reduced_product_seeding_and_dictionary() {
-    let path = fixture_path("guard-boundary/GuardBoundaryRouter.bin-runtime");
-    let bundle = AnalysisBundle::from_runtime_hex_file(&path).expect("load guard-boundary");
-    let mut opts = DetectOptions::with_families(Vec::new());
-    opts.custom_pack_sources
-        .push(("trv_bare_forward.lq".into(), TRV_BARE_FORWARD_LQ.into()));
-    let report = detect_bundle(&bundle, &opts).expect("detect guard-boundary");
-
-    let fwd_sel = selector_of("forwardRequest(address,uint256,uint256,bytes)");
-    let hit = report
-        .hits
-        .iter()
-        .find(|h| h.selector == Some(fwd_sel))
-        .expect("expected ArbitraryCall hit on GuardBoundaryRouter::forwardRequest");
-
-    let abis = recover_contract_abis(&bundle.contracts[0].program);
-    let plan = analyze_hit_feasibility(
-        &bundle.contracts[0].program,
-        hit,
-        abis.get(&Some(fwd_sel)),
-    );
-    assert!(plan.feasible, "GuardBoundaryRouter::forwardRequest must be feasible");
-
-    // `nonce == 0x42` is calldata word at offset 68 (4 + 32*2).
-    let nonce_c = plan
-        .word_constraints
-        .get(&68)
-        .expect("expected ReducedProduct constraint on nonce at offset 68");
-    assert_eq!(
-        nonce_c.exact,
-        Some(Word::from_u64(0x42).0),
-        "nonce must be solved exactly to 0x42"
-    );
-
-    // `amount < 1000` is calldata word at offset 36 (4 + 32*1) -> max <= 999.
-    let amount_c = plan
-        .word_constraints
-        .get(&36)
-        .expect("expected ReducedProduct constraint on amount at offset 36");
-    assert!(
-        Word(amount_c.max) <= Word::from_u64(999),
-        "amount upper bound must be <= 999, got {:?}",
-        Word(amount_c.max)
-    );
-
-    // Initial synthesized calldata must embed selector, amount < 1000, and nonce == 0x42!
-    assert!(!plan.initial_calldata.is_empty());
-    let seed0 = &plan.initial_calldata[0];
-    assert_eq!(&seed0[..4], &fwd_sel);
-    assert!(seed0.len() >= 100);
-    let mut seed_amount = [0u8; 32];
-    seed_amount.copy_from_slice(&seed0[36..68]);
-    assert!(Word(seed_amount) < Word::from_u64(1000));
-    let mut seed_nonce = [0u8; 32];
-    seed_nonce.copy_from_slice(&seed0[68..100]);
-    assert_eq!(Word(seed_nonce), Word::from_u64(0x42));
-
-    // Contract dictionary must contain 0x42 and 1000.
-    let dict = extract_contract_dictionary(&bundle.contracts[0].program);
+    let gb_path = fixture_path("guard-boundary/GuardBoundaryRouter.bin-runtime");
+    let gb_bundle = AnalysisBundle::from_runtime_hex_file(&gb_path).expect("load guard-boundary");
+    let gb_sel = selector_of("forwardRequest(address,uint256,uint256,bytes)");
+    let dict = extract_contract_dictionary(&gb_bundle.contracts[0].program);
     assert!(dict.words.contains(&Word::from_u64(0x42).0));
     assert!(dict.words.contains(&Word::from_u64(1000).0));
-    assert!(dict.selectors.contains(&fwd_sel));
+    assert!(dict.selectors.contains(&gb_sel));
 }
 
 #[test]
@@ -311,7 +184,7 @@ fn sigdb_and_abi_signature_parsing() {
 }
 
 #[test]
-fn multi_contract_bundle_and_negative_control() {
+fn multi_contract_bundle_loads_and_preserves_links() {
     let minibank = fixture_path("simple/minibank/MiniBank.bin-runtime");
     let deputy = fixture_path("simple/deputy-vault/DeputyVault.bin-runtime");
 
@@ -334,52 +207,6 @@ fn multi_contract_bundle_and_negative_control() {
     assert_eq!(bundle.contracts[0].address, addr0);
     assert_eq!(bundle.contracts[1].address, addr1);
     assert_eq!(bundle.links, vec![(1, 0)]);
-
-    // MiniBank should have 0 ArbitraryCall hits, while DeputyVault (contract 1) has ArbitraryCall hits.
-    let opts = DetectOptions::with_families(vec![VulnFamily::ArbitraryCall]);
-    let report = detect_bundle(&bundle, &opts).expect("detect multi-contract");
-    assert!(
-        !report.hits.iter().any(|h| h.contract == 0),
-        "MiniBank negative control should have 0 ArbitraryCall hits"
-    );
-    assert!(
-        report.hits.iter().any(|h| h.contract == 1),
-        "DeputyVault (contract 1) should have ArbitraryCall hits"
-    );
-}
-
-#[test]
-fn all_23_packs_execute_cleanly_in_process() {
-    let trv_path = fixture_path("trv-like/TrvLikeRouter.bin-runtime");
-    let dep_path = fixture_path("simple/deputy-vault/DeputyVault.bin-runtime");
-    let bundle = AnalysisBundle::load(
-        vec![
-            ContractInput::from_runtime_hex_path(&trv_path)
-                .with_address([0x11u8; 20])
-                .with_role("trv_router"),
-            ContractInput::from_runtime_hex_path(&dep_path)
-                .with_address([0x22u8; 20])
-                .with_role("deputy_vault"),
-        ],
-        Vec::new(),
-    )
-    .expect("load trv-like + deputy-vault");
-    let report = detect_bundle(&bundle, &DetectOptions::default()).expect("run all 23 packs");
-    assert!(!report.truncated);
-    assert!(
-        !report
-            .hits
-            .iter()
-            .any(|h| h.contract == 0 && h.family == VulnFamily::UncheckedCall),
-        "loom-evm v0.21.0 FeasiblePostDom must not flag require(ok) on TrvLikeRouter as UncheckedCall"
-    );
-    assert!(
-        report
-            .hits
-            .iter()
-            .any(|h| h.contract == 1 && h.family == VulnFamily::ArbitraryCall),
-        "all-23 pack run must include ArbitraryCall hit on DeputyVault"
-    );
 }
 
 #[test]
@@ -715,59 +542,7 @@ fn abi_decompiler_recovers_lifi_cbridge_facet_without_sigdb() {
     );
 }
 
-#[test]
-fn analyze_filtered_finishes_fast_on_conic_exp() {
-    let shard = Path::new(
-        "/crypto/LoomSec/loom-evm/experiments/defihacklabs/shards/cases/2023-07_Conic_exp/shards/dc/bd/dcbd4e0d3dad5ca6c4b40b5991c2110bd53789bab14df970c81f17c67462afd0.lep",
-    );
-    if !shard.exists() {
-        eprintln!("skipping conic_exp test: shard not found at {}", shard.display());
-        return;
-    }
 
-    let bundle = AnalysisBundle::from_lep_file(shard).expect("load conic_exp lep");
-    let sel = [0x43, 0xa0, 0xd0, 0x66];
-    let opts = DetectOptions::with_families(vec![VulnFamily::Reentrancy]);
-    let filter = HitFilter {
-        selectors: Some([sel].into_iter().collect()),
-        families: Some([VulnFamily::Reentrancy].into_iter().collect()),
-        deduplicate: true,
-        skip_uncallable_helpers: true,
-        call_graph_closure: true,
-    };
-
-    let t0 = Instant::now();
-    let analysis = FuzzAnalysis::analyze_filtered(bundle, &opts, &filter)
-        .expect("analyze_filtered conic_exp");
-    let elapsed = t0.elapsed();
-    eprintln!(
-        "Conic_exp analyze_filtered(0x43a0d066, Reentrancy): {} hits, {} seed_plans, {} abis in {:.3}s",
-        analysis.detection.hits.len(),
-        analysis.seed_plans.len(),
-        analysis.abis[0].len(),
-        elapsed.as_secs_f64()
-    );
-
-    assert!(
-        elapsed.as_secs_f64() < 2.0,
-        "analyze_filtered on Conic_exp must complete in < 2.0s, took {:.3}s",
-        elapsed.as_secs_f64()
-    );
-    assert!(
-        !analysis.detection.hits.is_empty(),
-        "Conic_exp 0x43a0d066 must still report Reentrancy hit(s)"
-    );
-    let mut unique_keys = BTreeSet::new();
-    for hit in &analysis.detection.hits {
-        assert_eq!(hit.family, VulnFamily::Reentrancy);
-        assert_eq!(hit.selector, Some(sel));
-        assert!(
-            unique_keys.insert((hit.contract, hit.family.clone(), hit.selector, hit.target.pc)),
-            "deduplicated hits must be unique by (contract, family, selector, pc)"
-        );
-    }
-    assert_eq!(analysis.seed_plans.len(), analysis.detection.hits.len());
-}
 
 #[test]
 fn intercontract_callgraph_closure_proxy_delegatecall_and_router_call() {
@@ -1154,94 +929,7 @@ fn topology_discovers_proxy_beacon_diamond_storage_push20_logs_and_dedups_codeha
     assert_eq!(parse_eip1167_target(&eip1167), Some(impl_addr));
 }
 
-#[test]
-fn graph_export_emits_canonical_loom_graph_v1_schema() {
-    // Combine CEI reentrancy victim + a router calling it so ALL 6 node kinds & ALL 7 edge kinds appear!
-    let cei_code = build_cei_reentrancy_bytecode();
-    let mut router_code = vec![
-        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73,
-    ];
-    router_code.extend_from_slice(&[0xaa; 20]);
-    router_code.extend_from_slice(&[0x5a, 0xf1, 0x50, 0x00]);
 
-    let bundle = AnalysisBundle::load(
-        vec![
-            ContractInput::from_runtime_bytes(cei_code)
-                .with_address([0xaa; 20])
-                .with_role("victim"),
-            ContractInput::from_runtime_bytes(router_code)
-                .with_address([0xbb; 20])
-                .with_role("router"),
-        ],
-        vec![],
-    )
-    .expect("load cei+router bundle");
-
-    let opts = GraphExportOptions {
-        fork_block: Some(17_366_979),
-        ..Default::default()
-    };
-    let g1 = export_bundle_graph(&bundle, opts);
-    let g2 = export_bundle_graph(&bundle, opts);
-
-    // Determinism / permutation-canonical check.
-    let j1 = serde_json::to_string(&g1).expect("serialize g1");
-    let j2 = serde_json::to_string(&g2).expect("serialize g2");
-    assert_eq!(j1, j2, "export_bundle_graph must be byte-for-byte deterministic");
-
-    // Verify exact §7.1 JSON contract fields.
-    let val: serde_json::Value = serde_json::from_str(&j1).expect("parse json");
-    assert_eq!(val["schema"], GRAPH_EXPORT_SCHEMA);
-    assert_eq!(val["fork_block"], 17_366_979);
-    assert_eq!(g1.contracts.len(), 2);
-    assert!(!g1.contracts[0].entries.is_empty());
-    assert!(g1.contracts[0].entries[0].compact_lep_ir.contains("fn fallback"));
-
-    // Verify all 6 node kinds & fixed feature dim with no NaNs.
-    let node_kinds: BTreeSet<ExportNodeKind> = g1.nodes.iter().map(|n| n.kind).collect();
-    for k in [
-        ExportNodeKind::Contract,
-        ExportNodeKind::Entry,
-        ExportNodeKind::Branch,
-        ExportNodeKind::SlotRoot,
-        ExportNodeKind::Guard,
-        ExportNodeKind::CallSite,
-    ] {
-        assert!(
-            node_kinds.contains(&k),
-            "expected node kind {k:?} in exported graph, got: {node_kinds:?}"
-        );
-    }
-    for n in &g1.nodes {
-        assert_eq!(n.features.len(), NODE_FEATURE_DIM);
-        assert!(n.features.iter().all(|f| f.is_finite()));
-        if n.kind == ExportNodeKind::Guard {
-            let gid = n.guard_id.as_deref().expect("Guard node must carry guard_id");
-            let expected_prefix = format!("c{}_", n.contract);
-            assert!(
-                gid.starts_with(&expected_prefix) && gid.contains("_pc"),
-                "unexpected guard_id format: {gid}"
-            );
-        }
-    }
-
-    // Verify all 7 edge kinds (including CallbackSplitPre, CallbackSplitPost, InterContractCall)!
-    let edge_kinds: BTreeSet<ExportEdgeKind> = g1.edges.iter().map(|e| e.kind).collect();
-    for k in [
-        ExportEdgeKind::Contains,
-        ExportEdgeKind::RawRead,
-        ExportEdgeKind::RawWrite,
-        ExportEdgeKind::GuardOf,
-        ExportEdgeKind::CallbackSplitPre,
-        ExportEdgeKind::CallbackSplitPost,
-        ExportEdgeKind::InterContractCall,
-    ] {
-        assert!(
-            edge_kinds.contains(&k),
-            "expected edge kind {k:?} in exported graph, got: {edge_kinds:?}"
-        );
-    }
-}
 
 #[test]
 fn lep_codehash_disk_cache_writes_and_reloads_cleanly() {

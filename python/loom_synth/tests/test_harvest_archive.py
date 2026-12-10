@@ -20,7 +20,6 @@ _PY_ROOT = str(Path(__file__).resolve().parents[2])
 if _PY_ROOT not in sys.path:
     sys.path.insert(0, _PY_ROOT)
 
-from loom_synth.grammar import parse_skeleton, validate_against_graph
 from loom_synth.harvest_archive import (
     CHECKPOINT_SCHEMA,
     DEFAULT_ATTACKER_ADDR,
@@ -63,8 +62,122 @@ from loom_synth.harvest_archive import (
     trace_uses_ecrecover,
 )
 from loom_synth.sample_mainnet_rl import QuarantineIndex
-from loom_synth.schema import ExportedGraph
-from loom_synth.synth_data import generate_random_multicontract_system
+
+
+class _MockEntry:
+    def __init__(self, selector: str, name: str, params: list[dict[str, Any]]) -> None:
+        self.selector = selector
+        self.name = name
+        self.params = params
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "selector": self.selector,
+            "name": self.name,
+            "params": self.params,
+            "payable": False,
+            "compact_lep_ir": f"fn {self.name}()",
+        }
+
+
+class _MockContract:
+    def __init__(self, cid: int, address: str, codehash: str, entries: list[_MockEntry]) -> None:
+        self.id = cid
+        self.address = address
+        self.codehash = codehash
+        self.entries = entries
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "address": self.address,
+            "codehash": self.codehash,
+            "role": "victim" if self.id == 0 else "peer",
+            "entries": [e.to_dict() for e in self.entries],
+        }
+
+
+class _MockGraph:
+    def __init__(self, contracts: list[_MockContract]) -> None:
+        self.contracts = contracts
+
+    def model_dump(self, **_: Any) -> dict[str, Any]:
+        nodes: list[dict[str, Any]] = []
+        edges: list[dict[str, Any]] = []
+        nid = 0
+        for c in self.contracts:
+            slot_nid = nid
+            nodes.append({"id": slot_nid, "kind": "SlotRoot", "contract": c.id})
+            nid += 1
+            for e_idx, e in enumerate(c.entries):
+                entry_nid = nid
+                nodes.append(
+                    {
+                        "id": entry_nid,
+                        "kind": "Entry",
+                        "contract": c.id,
+                        "selector": e.selector,
+                    }
+                )
+                edges.append({"src": entry_nid, "dst": slot_nid, "kind": "RawWrite"})
+                nid += 1
+                if e_idx == 2:
+                    nodes.append(
+                        {
+                            "id": nid,
+                            "kind": "CallSite",
+                            "contract": c.id,
+                            "selector": e.selector,
+                            "call_site": 0,
+                        }
+                    )
+                    nid += 1
+        return {
+            "schema": "loom-graph@1",
+            "contracts": [c.to_dict() for c in self.contracts],
+            "nodes": nodes,
+            "edges": edges,
+        }
+
+
+class _MockSample:
+    def __init__(self, graph: _MockGraph) -> None:
+        self.graph = graph
+
+
+def generate_random_multicontract_system(
+    *,
+    seed: int = 0,
+    min_contracts: int = 2,
+    max_contracts: int = 3,
+    mechanism_hint: str | None = None,
+) -> _MockSample:
+    """Lightweight deterministic mock multi-contract graph fixture (zero LLM/synth_data dependency)."""
+    del mechanism_hint
+    n = max(min_contracts, min(max_contracts, 3))
+    contracts: list[_MockContract] = []
+    for idx in range(n):
+        addr = f"0x{(seed * 17 + idx + 1) & 0xffffffff:08x}" + f"{idx + 1:032x}"
+        ch = "0x" + hashlib.sha256(f"{seed}:{idx}".encode("utf-8")).hexdigest()
+        entries = [
+            _MockEntry(
+                f"0x{(0x10000000 + idx * 0x100 + 1):08x}",
+                f"fn_{idx}_0",
+                [{"name": "a0", "ty": "address"}, {"name": "a1", "ty": "uint256"}],
+            ),
+            _MockEntry(
+                f"0x{(0x10000000 + idx * 0x100 + 2):08x}",
+                f"fn_{idx}_1",
+                [{"name": "a0", "ty": "uint256"}, {"name": "a1", "ty": "address"}, {"name": "a2", "ty": "uint256"}],
+            ),
+            _MockEntry(
+                f"0x{(0x10000000 + idx * 0x100 + 3):08x}",
+                f"fn_{idx}_2",
+                [{"name": "a0", "ty": "uint256"}],
+            ),
+        ]
+        contracts.append(_MockContract(idx, addr, ch, entries))
+    return _MockSample(_MockGraph(contracts))
 
 
 class _MockRpcServer:
@@ -533,7 +646,6 @@ def test_geth_and_parity_multicontract_callback_tree_lifts_to_valid_splice() -> 
         assert val.is_multi_contract_value_extracting is True
         sk_src, sk_dict = abstract_call_tree_to_lambda_evm(tx.root, graph_dict, attacker_addrs={eoa, atk_helper})
         assert "splice(" in sk_src
-        assert validate_against_graph(parse_skeleton(sk_src), ExportedGraph.model_validate(graph_dict)) == []
         # Verify recursive selector collection and concrete calldata/value enrichment on witness_steps!
         steps = sk_dict["steps"]
         assert steps[2]["kind"] == "splice"

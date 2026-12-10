@@ -16,7 +16,6 @@ use loom_evm::word::Word;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
-use crate::detect::Hit;
 use crate::error::BridgeError;
 use crate::icfg::{format_selector, parse_selector_key};
 use crate::loader::AnalysisBundle;
@@ -403,11 +402,13 @@ impl RawDepGraph {
     }
 }
 
-/// Extracts every [`SlotRoot`] referenced inside a [`Hit`]'s dominating guards.
-pub fn extract_hit_guard_slots(program: &EpProgram, hit: &Hit) -> BTreeSet<SlotRoot> {
+use crate::operator::GuardConstraint;
+
+/// Extracts every [`SlotRoot`] referenced inside a slice of [`GuardConstraint`]s.
+pub fn extract_guard_slots(program: &EpProgram, guards: &[GuardConstraint]) -> BTreeSet<SlotRoot> {
     let graph = program.graph();
     let mut out = BTreeSet::new();
-    for g in &hit.dominating_guards {
+    for g in guards {
         collect_storage_slots_in_term(graph, &g.cond, &mut out, 0);
     }
     out

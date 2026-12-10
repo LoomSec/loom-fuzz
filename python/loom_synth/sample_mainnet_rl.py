@@ -30,9 +30,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from .schema import ExportedGraph, GoalSpec
-from .synth_data import apply_lep_perturbations
-
 DEFAULT_GROUNDTRUTH_PATH = Path("/tmp/loom-gt/all_groundtruth.json")
 _ADDR_RE = re.compile(r"^0x[0-9a-f]{40}$")
 _HASH32_RE = re.compile(r"^(?:0x)?([0-9a-f]{64})$")
@@ -211,15 +208,19 @@ class QuarantineIndex:
                         return f"quarantined_1hop_peer_codehash:{p_ch}"
         return None
 
-    def check_exported_graph(self, graph: ExportedGraph) -> str | None:
-        """Post-harvest quarantine check across EVERY contract & discovered 1-hop peer in `ExportedGraph`."""
-        for c in graph.contracts:
-            addr = normalize_address(c.address)
+    def check_exported_graph(self, graph: dict[str, Any]) -> str | None:
+        """Post-harvest quarantine check across EVERY contract & discovered 1-hop peer."""
+        contracts = graph.get("contracts", []) if isinstance(graph, dict) else []
+        for c in contracts:
+            if not isinstance(c, dict):
+                continue
+            cid = c.get("id", "?")
+            addr = normalize_address(c.get("address"))
             if addr and addr in self.addresses:
-                return f"quarantined_graph_contract_addr:c{c.id}:{addr}"
-            ch = normalize_codehash(c.codehash)
+                return f"quarantined_graph_contract_addr:c{cid}:{addr}"
+            ch = normalize_codehash(c.get("codehash"))
             if ch and ch in self.codehashes:
-                return f"quarantined_graph_contract_codehash:c{c.id}:{ch}"
+                return f"quarantined_graph_contract_codehash:c{cid}:{ch}"
         return None
 
 
@@ -265,8 +266,8 @@ def export_mainnet_graph(
     rpc_url: str | None = None,
     auto_topology: bool = True,
     timeout_secs: int = 120,
-) -> ExportedGraph:
-    """Runs `loom-fuzz export-graph` and parses its canonical `loom-graph@1` JSON stdout."""
+) -> dict[str, Any]:
+    """Runs `loom-fuzz` topology export and parses JSON stdout."""
     cmd = build_export_graph_command(
         loom_fuzz_bin=loom_fuzz_bin,
         contract_addr=contract_addr,
@@ -280,7 +281,7 @@ def export_mainnet_graph(
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_secs, env=env, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"export-graph failed (rc={proc.returncode}): {proc.stderr.strip()}")
-    return ExportedGraph.model_validate_json(proc.stdout.strip())
+    return json.loads(proc.stdout.strip())
 
 
 def load_candidates(path: Path) -> list[dict[str, Any]]:
@@ -355,14 +356,15 @@ def harvest_mainnet_rl_tasks(
                     q_post += 1
                     continue
 
-                if len(graph.contracts) < min_contracts:
+                contracts = graph.get("contracts", []) if isinstance(graph, dict) else []
+                if len(contracts) < min_contracts:
                     min_c_skip += 1
                     continue
 
                 goal = (
-                    GoalSpec.model_validate(cand["goal"])
+                    cand["goal"]
                     if isinstance(cand.get("goal"), dict)
-                    else GoalSpec(kind="econ", min_profit_wei=min_profit_wei)
+                    else {"kind": "econ", "min_profit_wei": min_profit_wei}
                 )
                 task_id = cand.get("id") or f"mainnet_{addr[2:10]}_{fork_block}"
                 rec: dict[str, Any] = {
@@ -371,29 +373,12 @@ def harvest_mainnet_rl_tasks(
                     "address": addr,
                     "fork_block": fork_block,
                     "rpc_url": rpc_url,
-                    "num_contracts": len(graph.contracts),
-                    "graph": graph.model_dump(by_alias=True),
-                    "goal": goal.model_dump(exclude_none=True),
+                    "num_contracts": len(contracts),
+                    "graph": graph,
+                    "goal": goal,
                 }
                 fh.write(json.dumps(rec) + "\n")
                 written += 1
-
-                if pert_fh is not None:
-                    for p_idx, pert in enumerate(apply_lep_perturbations(graph, seed=seed + idx * 19)):
-                        pert_rec = {
-                            "id": f"{task_id}_pert_{p_idx}_{pert.perturbation}",
-                            "source": "mainnet_lep_perturbation",
-                            "perturbation": pert.perturbation,
-                            "address": addr,
-                            "fork_block": fork_block,
-                            "rpc_url": rpc_url,
-                            "num_contracts": len(pert.graph.contracts),
-                            "graph": pert.graph.model_dump(by_alias=True),
-                            "goal": pert.goal.model_dump(exclude_none=True),
-                            "metadata": pert.metadata,
-                        }
-                        pert_fh.write(json.dumps(pert_rec) + "\n")
-                        written_pert += 1
     finally:
         if pert_fh is not None:
             pert_fh.close()

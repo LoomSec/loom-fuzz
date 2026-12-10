@@ -30,9 +30,18 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::callgraph::CallEdgeKind;
-use crate::detect::GuardConstraint;
 use crate::icfg::{format_selector, parse_selector_key};
 use crate::raw_dep::{classify_slot_term, RegionIndex, SlotRoot};
+
+/// One dominating guard resolved to a structured `loom_evm::term::model::Term`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GuardConstraint {
+    pub guard_id: u32,
+    pub pc: u32,
+    pub cond: Term,
+    pub polarity: bool,
+    pub rendered: String,
+}
 
 /// One symbolic storage write (`SSTORE` or EIP-1153 `TSTORE`) extracted from `ep::Graph`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

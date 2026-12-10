@@ -1,12 +1,13 @@
 [package]
 name = "loom-fuzz-bridge"
-description = "In-process static-to-dynamic bridge over loom-evm v0.21.0 (Forward Region-MemorySSA EP shards, ICFG, LoomQL, RAW deps, ReducedProduct seeding, ABI decompiler, Term evaluator)"
-version = "0.3.0"
+description = "In-process static-to-dynamic bridge over loom-evm v0.21.0 (Forward Region-MemorySSA EP shards, Quotiented .lep Hypergraph, .lep algebra, ICFG, topology, RAW deps, ABI decompiler)"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
+alloy-primitives = { version = "1.7", features = ["serde"] }
 loom-evm = { path = "../../../loom-evm" }
 num-bigint = "0.4"
 num-traits = "0.2"

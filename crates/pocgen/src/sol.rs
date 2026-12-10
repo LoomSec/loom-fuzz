@@ -6,7 +6,6 @@ use std::path::Path;
 
 use alloy_primitives::U256;
 use loom_fuzz_oracle::{hex_addr, hex_bytes, Poc, PocDeployment, TxStep};
-use tiny_keccak::{Hasher, Keccak};
 
 use crate::synth::PocgenError;
 
@@ -87,6 +86,7 @@ pub(crate) fn run_sh(poc: &Poc, fork: bool) -> String {
         .fork
         .as_ref()
         .map(|f| f.rpc_url.as_str())
+        .filter(|s| !s.is_empty() && *s != "offline")
         .unwrap_or("https://rpc-eth.blockmachine.io");
 
     if !fork {
@@ -144,79 +144,7 @@ interface Vm {
     .to_string()
 }
 
-/// Minimal ERC20 interface.
-pub(crate) fn ierc20_sol() -> String {
-    r#"// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.19;
-
-interface IERC20 {
-    function balanceOf(address account) external view returns (uint256);
-    function allowance(address owner, address spender) external view returns (uint256);
-    function approve(address spender, uint256 amount) external returns (bool);
-    function transfer(address to, uint256 amount) external returns (bool);
-    function transferFrom(address from, address to, uint256 amount) external returns (bool);
-}
-"#
-    .to_string()
-}
-
-/// Minimal ERC721 interface.
-pub(crate) fn ierc721_sol() -> String {
-    r#"// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.19;
-
-interface IERC721 {
-    function ownerOf(uint256 tokenId) external view returns (address);
-}
-"#
-    .to_string()
-}
-
-/// Self-contained MockERC20 with deterministic storage layout:
-/// - slot 0: `mapping(address => uint256) balanceOf`
-/// - slot 1: `mapping(address => mapping(address => uint256)) allowance`
-pub(crate) fn mock_erc20_sol() -> String {
-    r#"// SPDX-License-Identifier: MIT
-pragma solidity ^0.8.19;
-
-contract MockERC20 {
-    mapping(address => uint256) public balanceOf;
-    mapping(address => mapping(address => uint256)) public allowance;
-
-    function mint(address to, uint256 amount) external {
-        balanceOf[to] += amount;
-    }
-
-    function approve(address spender, uint256 amount) external returns (bool) {
-        allowance[msg.sender][spender] = amount;
-        return true;
-    }
-
-    function transfer(address to, uint256 amount) external returns (bool) {
-        require(balanceOf[msg.sender] >= amount, "MockERC20: insufficient balance");
-        balanceOf[msg.sender] -= amount;
-        balanceOf[to] += amount;
-        return true;
-    }
-
-    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
-        require(balanceOf[from] >= amount, "MockERC20: insufficient balance");
-        uint256 allowed = allowance[from][msg.sender];
-        if (allowed != type(uint256).max) {
-            require(allowed >= amount, "MockERC20: insufficient allowance");
-            allowance[from][msg.sender] = allowed - amount;
-        }
-        balanceOf[from] -= amount;
-        balanceOf[to] += amount;
-        return true;
-    }
-}
-"#
-    .to_string()
-}
-
 /// Formats a 20-byte address as a Solidity `address(uint160(0x00...))` expression.
-/// The leading `00` avoids Solc Error 9429 EIP-55 checksum checks on 40-hex literals.
 pub(crate) fn addr_expr(addr: [u8; 20]) -> String {
     let mut s = String::with_capacity(61);
     s.push_str("address(uint160(0x00");
@@ -264,7 +192,7 @@ pub(crate) fn render_prestate_stores(target_expr: &str, prestate: &[(U256, U256)
 }
 
 /// Renders `vm.warp(block.timestamp + dt);` and `vm.roll(block.number + db);` for steps
-/// with non-zero `timestamp_delta` / `block_delta` (`\lambda_{EVM}` `warp`/`roll`).
+/// with non-zero `timestamp_delta` / `block_delta`.
 pub(crate) fn render_step_env_advances(indent: &str, step: &TxStep) -> String {
     let mut out = String::new();
     if step.timestamp_delta > 0 {
@@ -280,7 +208,7 @@ pub(crate) fn render_step_env_advances(indent: &str, step: &TxStep) -> String {
     out
 }
 
-/// Renders `vm.etch(deployAddr, hex"...");` lines for every auxiliary deployment in `poc.deployments`.
+/// Renders `vm.etch(deployAddr, hex"...");` lines for every auxiliary router/callback deployment.
 pub(crate) fn render_deploy_etches(deployments: &[PocDeployment]) -> Result<String, PocgenError> {
     let mut out = String::new();
     for (idx, dep) in deployments.iter().enumerate() {
@@ -296,40 +224,4 @@ pub(crate) fn render_deploy_etches(deployments: &[PocDeployment]) -> Result<Stri
         );
     }
     Ok(out)
-}
-
-/// Computes `keccak256(abi.encode(key, base_slot))` for Solidity `mapping(address => T)`.
-pub(crate) fn mapping_slot_addr(key: [u8; 20], base_slot: U256) -> U256 {
-    let mut preimage = [0u8; 64];
-    preimage[12..32].copy_from_slice(&key);
-    preimage[32..64].copy_from_slice(&base_slot.to_be_bytes::<32>());
-    keccak256_u256(&preimage)
-}
-
-/// Computes `keccak256(abi.encode(inner_key, keccak256(abi.encode(outer_key, base_slot))))`
-/// for nested `mapping(address => mapping(address => T))` (ERC20 allowance layout).
-pub(crate) fn nested_mapping_slot_addr(
-    outer_key: [u8; 20],
-    inner_key: [u8; 20],
-    base_slot: U256,
-) -> U256 {
-    let first = mapping_slot_addr(outer_key, base_slot);
-    mapping_slot_addr(inner_key, first)
-}
-
-/// Computes 4-byte function selector via keccak256.
-pub(crate) fn selector_u32(sig: &str) -> u32 {
-    let mut h = Keccak::v256();
-    h.update(sig.as_bytes());
-    let mut out = [0u8; 32];
-    h.finalize(&mut out);
-    u32::from_be_bytes([out[0], out[1], out[2], out[3]])
-}
-
-pub(crate) fn keccak256_u256(bytes: &[u8]) -> U256 {
-    let mut h = Keccak::v256();
-    h.update(bytes);
-    let mut out = [0u8; 32];
-    h.finalize(&mut out);
-    U256::from_be_bytes(out)
 }

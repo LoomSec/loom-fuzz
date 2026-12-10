@@ -2,13 +2,18 @@
 resolver = "2"
 members = [
     "crates/bridge",
-    "crates/cegis",
+    "crates/rl",
+    "crates/fuzzer",
     "crates/oracle",
     "crates/pocgen",
     "crates/cli",
 ]
 
 [workspace.package]
+version = "0.4.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/LoomSec/loom-fuzz"
+
+[profile.dev.package.loom-fuzz-rl]
+opt-level = 2

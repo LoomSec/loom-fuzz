@@ -1,35 +1,28 @@
-//! Deterministic PoC artifact (`poc.json`) serialization & deserialization.
+//! Deterministic `loom-fuzz-poc@4` artifact (`poc.json`) serialization & deserialization.
 //!
-//! `loom-fuzz-oracle` stays decoupled from execution engines (`loom-fuzz-engine`): this module
-//! builds, validates, digests, and round-trips [`Poc`] JSON artifacts so `cli` and `pocgen`
-//! can replay witnesses and synthesize Foundry PoCs cleanly.
+//! Strictly enforces the sole universal economic conservation invariant `\varphi_{econ}`
+//! (`\Delta\mathcal{V}_{net}(W_0 \to W_T) - C_{gas} > 0`) over committed execution traces
+//! `(W_0 -> W_T)` from `loom-fuzz-fuzzer`.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
-use loom_fuzz_bridge::detect::VulnFamily;
 use serde::{Deserialize, Serialize};
 use tiny_keccak::{Hasher, Keccak};
 
 use crate::econ::{judge_econ, EconValuation};
-use crate::family::Evidence;
 use crate::trace::{
     addr_hex, bytes_hex, hex_addr, hex_bytes, hex_word, word_hex, CallKind, TxStep, WitnessTrace,
 };
-use crate::verdict::{HitReport, Verdict};
+use crate::verdict::Verdict;
 
-/// Schema identifier for v0.3 PoC JSON artifacts (strictly `loom-fuzz-poc@3`, no legacy compat).
-pub const POC_FORMAT: &str = "loom-fuzz-poc@3";
-
-/// Canonical `goal_kind` values for `loom-fuzz-poc@3`.
-pub const GOAL_KIND_ECON: &str = "econ";
-pub const GOAL_KIND_LOOM_HIT: &str = "loom_hit";
+/// Schema identifier for v0.4 PoC JSON artifacts (`loom-fuzz-poc@4`).
+pub const POC_FORMAT: &str = "loom-fuzz-poc@4";
 
 /// Typed error for PoC construction and validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OracleError {
     NotConfirmed { status: String },
-    MissingTrace,
     EmptySteps,
     UnsupportedFormat { found: String, expected: &'static str },
     InvalidField { field: &'static str, reason: String },
@@ -41,7 +34,6 @@ impl fmt::Display for OracleError {
             Self::NotConfirmed { status } => {
                 write!(f, "cannot build PoC for non-confirmed verdict: {status}")
             }
-            Self::MissingTrace => write!(f, "confirmed HitReport is missing WitnessTrace"),
             Self::EmptySteps => write!(f, "witness trace has zero transaction steps"),
             Self::UnsupportedFormat { found, expected } => {
                 write!(f, "unsupported PoC format {found:?} (expected {expected:?})")
@@ -53,7 +45,7 @@ impl fmt::Display for OracleError {
 
 impl std::error::Error for OracleError {}
 
-/// Single transaction step in `poc.json`.
+/// Single committed transaction step in `poc.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PocStep {
     pub target: String,
@@ -111,14 +103,14 @@ pub struct PocFork {
     pub timestamp: u64,
 }
 
-/// Deployed harness/attacker contract etched into EVM state.
+/// Materialized router/callback contract etched into EVM state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PocDeployment {
     pub address: String,
     pub runtime_hex: String,
 }
 
-/// Summary of an observed call recorded in `poc.json` (used by `pocgen` for asset inventory).
+/// Summary of an observed inner/router call recorded in `poc.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PocCall {
     pub step_idx: usize,
@@ -132,91 +124,49 @@ pub struct PocCall {
     pub success: bool,
 }
 
-/// Static hit metadata persisted in `poc.json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PocHitMeta {
-    pub contract: u32,
-    pub family: VulnFamily,
-    pub predicate: String,
-    pub func_display: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selector: Option<String>,
-    pub target_node: String,
-    pub target_pc: u32,
-}
-
-/// Concrete witness evidence persisted in `poc.json`.
+/// Concrete economic witness evidence persisted in `poc.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PocEvidence {
     pub trigger_step: usize,
-    pub target_pc: u32,
     pub summary: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub convicting_call: Option<PocCall>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub convicting_write_slot: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evaluated_target: Option<String>,
-    pub guards_verified: usize,
-    pub guards_skipped: usize,
+    pub steps_verified: usize,
 }
 
-/// Configuration passed into [`build_poc`] / [`build_econ_poc`].
+/// Configuration passed into [`build_econ_poc`].
 #[derive(Clone, Debug, Default)]
 pub struct PocBuildOptions {
     pub seed: u64,
-    pub max_runs: u64,
-    pub time_budget_secs: u64,
     pub fork: Option<PocFork>,
     pub deployments: Vec<PocDeployment>,
-    pub entry: Option<[u8; 20]>,
     pub poc_filename: String,
-    /// `"econ"` or `"loom_hit"` (defaults to `"loom_hit"` for [`build_poc`], `"econ"` for [`build_econ_poc`]).
-    pub goal_kind: String,
-    /// Optional canonical `\lambda_{EVM}` witness skeleton source string.
-    pub skeleton_lambda_evm: Option<String>,
-    /// Optional net profit delta in wei (for `econ` or profit-enriched `loom_hit` witnesses).
-    pub econ_delta_wei: Option<String>,
-    /// Optional full liquidation-anchored [`EconValuation`] breakdown.
-    pub econ_valuation: Option<EconValuation>,
 }
 
-/// Deterministic, self-contained v0.3 PoC JSON artifact (`loom-fuzz-poc@3`).
+/// Deterministic, self-contained v0.4 PoC JSON artifact (`loom-fuzz-poc@4`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Poc {
     pub format: String,
     pub digest: String,
     pub verdict: String,
-    /// Verification goal kind (`"econ"` | `"loom_hit"`).
-    pub goal_kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skeleton_lambda_evm: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub econ_delta_wei: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub econ_valuation: Option<EconValuation>,
     pub contract_addr: String,
     pub victim_code_addr: String,
-    pub hit_meta: PocHitMeta,
+    pub econ_delta_wei: String,
+    pub econ_valuation: EconValuation,
     pub evidence: PocEvidence,
     pub steps: Vec<PocStep>,
+    #[serde(default)]
     pub prestate: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<PocFork>,
     #[serde(default)]
     pub deployments: Vec<PocDeployment>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry: Option<String>,
     #[serde(default)]
     pub trace_calls: Vec<PocCall>,
     pub seed: u64,
-    pub max_runs: u64,
-    pub time_budget_secs: u64,
     pub replay_cmd: String,
 }
 
 impl Poc {
-    /// Parses all [`PocStep`] entries into typed [`TxStep`]s.
+    /// Parses all [`PocStep`] entries into typed [`TxStep`]s after validating `loom-fuzz-poc@4`.
     pub fn decode_steps(&self) -> Result<Vec<TxStep>, OracleError> {
         if self.format != POC_FORMAT {
             return Err(OracleError::UnsupportedFormat {
@@ -264,12 +214,11 @@ impl Poc {
     }
 }
 
-/// Computes a deterministic keccak-256 digest over `(contract_addr, victim_code_addr, target_pc, steps, prestate)`.
-pub fn witness_digest(target_pc: u32, trace: &WitnessTrace) -> String {
+/// Computes a deterministic keccak-256 digest over `(contract_addr, victim_code_addr, steps, prestate)`.
+pub fn witness_digest(trace: &WitnessTrace) -> String {
     let mut hasher = Keccak::v256();
     hasher.update(&trace.contract_addr);
     hasher.update(&trace.victim_code_addr);
-    hasher.update(&target_pc.to_be_bytes());
     hasher.update(&(trace.steps.len() as u64).to_be_bytes());
     for s in &trace.steps {
         hasher.update(&s.step.target);
@@ -289,125 +238,8 @@ pub fn witness_digest(target_pc: u32, trace: &WitnessTrace) -> String {
     word_hex(out)
 }
 
-/// Builds a serializable [`Poc`] from a confirmed [`HitReport`].
-pub fn build_poc(report: &HitReport, opts: &PocBuildOptions) -> Result<Poc, OracleError> {
-    let evidence: &Evidence = match &report.verdict {
-        Verdict::Confirmed { evidence } => evidence.as_ref(),
-        other => {
-            return Err(OracleError::NotConfirmed {
-                status: other.status_str().to_string(),
-            });
-        }
-    };
-    let trace = report.trace.as_ref().ok_or(OracleError::MissingTrace)?;
-    if trace.steps.is_empty() {
-        return Err(OracleError::EmptySteps);
-    }
-
-    let steps: Vec<PocStep> = trace
-        .steps
-        .iter()
-        .map(|s| PocStep::from_tx_step(&s.step))
-        .collect();
-
-    let prestate: BTreeMap<String, String> = trace
-        .prestate
-        .iter()
-        .map(|(&k, &v)| (word_hex(k), word_hex(v)))
-        .collect();
-
-    let trace_calls: Vec<PocCall> = trace
-        .steps
-        .iter()
-        .flat_map(|s| s.calls.iter())
-        .map(|c| PocCall {
-            step_idx: c.step_idx,
-            kind: c.kind,
-            from: addr_hex(c.from),
-            to: addr_hex(c.to),
-            code_addr: addr_hex(c.code_addr),
-            pc: c.pc,
-            value: word_hex(c.value),
-            input: bytes_hex(&c.input),
-            success: c.success,
-        })
-        .collect();
-
-    let poc_evidence = PocEvidence {
-        trigger_step: evidence.trigger_step,
-        target_pc: evidence.target_pc,
-        summary: evidence.summary.clone(),
-        convicting_call: evidence.convicting_call.as_ref().map(|c| PocCall {
-            step_idx: c.step_idx,
-            kind: c.kind,
-            from: addr_hex(c.from),
-            to: addr_hex(c.to),
-            code_addr: addr_hex(c.code_addr),
-            pc: c.pc,
-            value: word_hex(c.value),
-            input: bytes_hex(&c.input),
-            success: c.success,
-        }),
-        convicting_write_slot: evidence.convicting_write.as_ref().map(|w| word_hex(w.slot)),
-        evaluated_target: evidence.evaluated_target.map(addr_hex),
-        guards_verified: evidence.guards_verified,
-        guards_skipped: evidence.guards_skipped,
-    };
-
-    let hit_meta = PocHitMeta {
-        contract: report.hit.contract,
-        family: report.hit.family.clone(),
-        predicate: report.hit.predicate.clone(),
-        func_display: report.hit.func_display.clone(),
-        selector: report.hit.selector.map(|s| bytes_hex(&s)),
-        target_node: report.hit.target.raw_node.clone(),
-        target_pc: report.hit.target.pc,
-    };
-
-    let filename = if opts.poc_filename.is_empty() {
-        "poc.json"
-    } else {
-        &opts.poc_filename
-    };
-    let replay_cmd = if prestate.is_empty() {
-        format!("loom-fuzz replay {filename} --code <bytecode.hex>")
-    } else {
-        format!("loom-fuzz replay {filename} --code <bytecode.hex> --prestate <slots.json>")
-    };
-
-    let goal_kind = if opts.goal_kind.is_empty() {
-        GOAL_KIND_LOOM_HIT.to_string()
-    } else {
-        opts.goal_kind.clone()
-    };
-
-    Ok(Poc {
-        format: POC_FORMAT.to_string(),
-        digest: witness_digest(report.hit.target.pc, trace),
-        verdict: report.verdict.status_str().to_string(),
-        goal_kind,
-        skeleton_lambda_evm: opts.skeleton_lambda_evm.clone(),
-        econ_delta_wei: opts.econ_delta_wei.clone(),
-        econ_valuation: opts.econ_valuation.clone(),
-        contract_addr: addr_hex(trace.contract_addr),
-        victim_code_addr: addr_hex(trace.victim_code_addr),
-        hit_meta,
-        evidence: poc_evidence,
-        steps,
-        prestate,
-        fork: opts.fork.clone(),
-        deployments: opts.deployments.clone(),
-        entry: opts.entry.map(addr_hex),
-        trace_calls,
-        seed: opts.seed,
-        max_runs: opts.max_runs,
-        time_budget_secs: opts.time_budget_secs,
-        replay_cmd,
-    })
-}
-
-/// Builds a serializable `loom-fuzz-poc@3` artifact directly from a verified economic
-/// conservation violation (`goal_kind = "econ"`), fail-closed via [`judge_econ`].
+/// Builds a serializable `loom-fuzz-poc@4` artifact directly from a verified economic
+/// conservation violation (`\varphi_{econ}`), fail-closed via [`judge_econ`].
 pub fn build_econ_poc(
     val: &EconValuation,
     trace: &WitnessTrace,
@@ -453,32 +285,14 @@ pub fn build_econ_poc(
         })
         .collect();
 
-    let last_sel = trace.steps.last().and_then(|s| s.step.selector());
-    let hit_meta = PocHitMeta {
-        contract: 0,
-        family: VulnFamily::Custom("econ".to_string()),
-        predicate: "econ_conservation_violation".to_string(),
-        func_display: last_sel
-            .map(|s| bytes_hex(&s))
-            .unwrap_or_else(|| "fallback".to_string()),
-        selector: last_sel.map(|s| bytes_hex(&s)),
-        target_node: "econ@terminal".to_string(),
-        target_pc: 0,
-    };
-
     let poc_evidence = PocEvidence {
         trigger_step: evidence.trigger_step,
-        target_pc: 0,
         summary: evidence.summary.clone(),
-        convicting_call: None,
-        convicting_write_slot: None,
-        evaluated_target: None,
-        guards_verified: evidence.guards_verified,
-        guards_skipped: 0,
+        steps_verified: evidence.steps_verified,
     };
 
     let filename = if opts.poc_filename.is_empty() {
-        "poc-econ.json"
+        "poc.json"
     } else {
         &opts.poc_filename
     };
@@ -486,25 +300,19 @@ pub fn build_econ_poc(
 
     Ok(Poc {
         format: POC_FORMAT.to_string(),
-        digest: witness_digest(0, trace),
+        digest: witness_digest(trace),
         verdict: verdict.status_str().to_string(),
-        goal_kind: GOAL_KIND_ECON.to_string(),
-        skeleton_lambda_evm: opts.skeleton_lambda_evm.clone(),
-        econ_delta_wei: Some(val.net_delta_wei.clone()),
-        econ_valuation: Some(val.clone()),
         contract_addr: addr_hex(trace.contract_addr),
         victim_code_addr: addr_hex(trace.victim_code_addr),
-        hit_meta,
+        econ_delta_wei: val.net_delta_wei.clone(),
+        econ_valuation: val.clone(),
         evidence: poc_evidence,
         steps,
         prestate,
         fork: opts.fork.clone(),
         deployments: opts.deployments.clone(),
-        entry: opts.entry.map(addr_hex),
         trace_calls,
         seed: opts.seed,
-        max_runs: opts.max_runs,
-        time_budget_secs: opts.time_budget_secs,
         replay_cmd,
     })
 }

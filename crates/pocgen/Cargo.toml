@@ -1,14 +1,13 @@
 [package]
 name = "loom-fuzz-pocgen"
-description = "Foundry PoC synthesizer (L2 single-tx, L3 multi-tx Attacker.sol, fork ProfitTest, and generalized multi-family PoCs)"
-version = "0.3.0"
+description = "Mechanical Foundry PoC synthesizer (src/Attacker.sol, test/PoC.t.sol, foundry.toml, run.sh) from loom-fuzz-poc@4 traces"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-alloy-primitives = { version = "1.6.1", features = ["serde"] }
-loom-fuzz-bridge = { version = "0.3.0", path = "../bridge" }
-loom-fuzz-oracle = { version = "0.3.0", path = "../oracle" }
+alloy-primitives = { version = "1.7", features = ["serde"] }
+loom-fuzz-oracle = { version = "0.4.0", path = "../oracle" }
 serde_json = "1"
 tiny-keccak = { version = "2", features = ["keccak"] }

@@ -2724,8 +2724,9 @@ dependencies = [
 
 [[package]]
 name = "loom-fuzz-bridge"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "alloy-primitives",
  "loom-evm",
  "num-bigint",
  "num-traits",
@@ -2736,8 +2737,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "loom-fuzz-cegis"
-version = "0.3.0"
+name = "loom-fuzz-cli"
+version = "0.4.0"
+dependencies = [
+ "alloy-primitives",
+ "clap",
+ "loom-fuzz-bridge",
+ "loom-fuzz-fuzzer",
+ "loom-fuzz-oracle",
+ "loom-fuzz-pocgen",
+ "loom-fuzz-rl",
+ "revm",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "loom-fuzz-fuzzer"
+version = "0.4.0"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -2747,6 +2764,8 @@ dependencies = [
  "dashmap",
  "loom-evm",
  "loom-fuzz-bridge",
+ "loom-fuzz-oracle",
+ "loom-fuzz-rl",
  "reqwest",
  "revm",
  "rustc-hash 2.1.3",
@@ -2756,24 +2775,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "loom-fuzz-cli"
-version = "0.3.0"
-dependencies = [
- "alloy-primitives",
- "clap",
- "loom-fuzz-bridge",
- "loom-fuzz-cegis",
- "loom-fuzz-oracle",
- "loom-fuzz-pocgen",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "loom-fuzz-oracle"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
- "loom-fuzz-bridge",
  "serde",
  "serde_json",
  "tiny-keccak",
@@ -2781,13 +2785,20 @@ dependencies = [
 
 [[package]]
 name = "loom-fuzz-pocgen"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alloy-primitives",
- "loom-fuzz-bridge",
  "loom-fuzz-oracle",
  "serde_json",
  "tiny-keccak",
+]
+
+[[package]]
+name = "loom-fuzz-rl"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

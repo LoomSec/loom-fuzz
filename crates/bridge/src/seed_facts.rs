@@ -23,8 +23,8 @@ use num_traits::One;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::detect::{GuardConstraint, Hit};
 use crate::icfg::parse_selector_key;
+use crate::operator::GuardConstraint;
 use crate::raw_dep::{classify_slot_term, collect_storage_slots_in_term, SlotRoot};
 
 /// Parsed Solidity ABI parameter type.
@@ -391,21 +391,6 @@ fn layout_abi_params(types: &[AbiType]) -> (Vec<AbiParam>, usize) {
         offset += (ty.head_words() as u64) * 32;
     }
     (params, (offset as usize).saturating_sub(4))
-}
-
-/// Runs `loom_evm::reason::product::ReducedProduct` over a [`Hit`]'s dominating guards
-/// to prune statically infeasible targets and synthesize deterministic initial calldata seeds.
-pub fn analyze_hit_feasibility(
-    program: &EpProgram,
-    hit: &Hit,
-    abi: Option<&FunctionAbi>,
-) -> TargetSeedPlan {
-    analyze_guards_with_reduced_product(
-        program.graph(),
-        hit.selector,
-        &hit.dominating_guards,
-        abi,
-    )
 }
 
 /// Core `ReducedProduct` solver over an arbitrary list of [`GuardConstraint`]s.

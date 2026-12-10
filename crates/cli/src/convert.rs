@@ -1,237 +1,247 @@
-//! Clean conversion layer between `loom-fuzz-cegis` concrete execution types and
-//! `loom-fuzz-oracle` witness/PoC types (`loom-fuzz-poc@3`).
+//! Concrete `revm 42` execution & conversion helpers connecting `loom-fuzz-fuzzer::vm`
+//! and `loom-fuzz-oracle` (`loom-fuzz-poc@4`) for `concrete-check`, `fuzz`, and `replay`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use alloy_primitives::{Address, U256};
-use loom_fuzz_cegis::{
-    CallKind as CegisCallKind, Deployment, DiagnosticTrace, TerminalEconReport, TxSequence,
-};
+use alloy_primitives::{Address, Bytes, TxKind, U256};
+use loom_fuzz_fuzzer::{BaseState, CommittedTxRecord, Deployment, StateTreeConfig, WorldDb};
 use loom_fuzz_oracle::{
-    addr_hex, bytes_hex, CallEvent as OracleCallEvent, CallKind as OracleCallKind, EconValuation,
-    LogEvent as OracleLogEvent, PocDeployment, StepTrace, StorageWrite as OracleStorageWrite,
-    TokenLiquidation, TxStep as OracleTxStep, WitnessTrace,
+    addr_hex, bytes_hex, hex_addr, hex_bytes, PocDeployment, StepTrace, TxStep, WitnessTrace,
 };
+use revm::context::{BlockEnv, CfgEnv, Context, TxEnv};
+use revm::context_interface::result::ExecutionResult;
+use revm::database_interface::DatabaseCommit;
+use revm::primitives::hardfork::SpecId;
+use revm::{ExecuteEvm, MainBuilder, MainContext};
 
-/// Converts a `cegis` `DiagnosticTrace` + `TxSequence` into an `oracle::WitnessTrace`.
+/// Outcome of executing a concrete transaction sequence on `WorldDb`.
+pub struct ConcreteExecResult {
+    pub witness_trace: WitnessTrace,
+    pub total_gas_used: u64,
+    pub all_succeeded: bool,
+    pub final_timestamp: u64,
+    pub final_block: u64,
+    pub term_db: WorldDb,
+}
+
+/// Executes a concrete transaction sequence deterministically on `revm 42` (`WorldDb`),
+/// installing `deployments`, advancing `timestamp_delta`/`block_delta` before each step,
+/// and committing state transitions on success.
 #[allow(clippy::too_many_arguments)]
-pub fn to_witness_trace(
-    seq: &TxSequence,
-    trace: &DiagnosticTrace,
+pub fn exec_concrete_steps(
+    base: Arc<BaseState>,
+    deployments: &[Deployment],
+    steps: &[TxStep],
+    contract_addr: [u8; 20],
+    victim_code_addr: [u8; 20],
     prestate: &BTreeMap<[u8; 32], [u8; 32]>,
-    target_pcs: &[u32],
-    block_number: u64,
-    timestamp: u64,
-) -> WitnessTrace {
-    let mut steps = Vec::with_capacity(seq.steps.len());
+    gas_per_tx: u64,
+    gas_price_wei: u128,
+    initial_timestamp: u64,
+    initial_block: u64,
+) -> ConcreteExecResult {
+    let mut db = WorldDb::new(base);
+    for dep in deployments {
+        db.install_deployment(dep);
+    }
 
-    for (idx, step) in seq.steps.iter().enumerate() {
-        let outcome = trace.step_outcomes.get(idx).copied();
-        let success = outcome.is_some_and(|o| o.is_success());
-        let reverted = outcome.is_some_and(|o| !o.is_success());
-        let return_data = trace
-            .step_return_data
-            .get(idx)
-            .cloned()
-            .unwrap_or_default();
+    let mut cur_ts = initial_timestamp;
+    let mut cur_blk = initial_block;
+    let mut total_gas_used = 0u64;
+    let mut all_succeeded = !steps.is_empty();
+    let mut step_traces = Vec::with_capacity(steps.len());
 
-        let step_calls: Vec<OracleCallEvent> = trace
-            .calls
-            .iter()
-            .filter(|c| c.step as usize == idx)
-            .map(|c| {
-                let selector = c.input.get(..4).and_then(|s| s.try_into().ok());
-                OracleCallEvent {
-                    step_idx: idx,
-                    depth: c.depth,
-                    from: c.from.0 .0,
-                    to: c.to.0 .0,
-                    code_addr: c.code_addr.0 .0,
-                    kind: map_call_kind(c.kind),
-                    pc: c.pc.unwrap_or(0),
-                    selector,
-                    value: c.value.to_be_bytes::<32>(),
-                    input: c.input.clone(),
-                    output: c.output.clone(),
-                    success: c.success,
+    for step in steps {
+        cur_ts = cur_ts.saturating_add(step.timestamp_delta);
+        cur_blk = cur_blk.saturating_add(step.block_delta);
+
+        let caller = Address::from(step.caller);
+        let target = Address::from(step.target);
+        let value = U256::from_be_bytes(step.value);
+
+        let exec_res = {
+            let ctx = Context::mainnet()
+                .with_db(&mut db)
+                .modify_cfg_chained(|c: &mut CfgEnv| {
+                    c.set_spec_and_mainnet_gas_params(SpecId::CANCUN);
+                    c.disable_nonce_check = true;
+                    c.disable_eip3607 = true;
+                })
+                .modify_block_chained(|b: &mut BlockEnv| {
+                    b.timestamp = U256::from(cur_ts);
+                    b.number = U256::from(cur_blk);
+                });
+            let mut evm = ctx.build_mainnet();
+            let tx = match TxEnv::builder()
+                .caller(caller)
+                .kind(TxKind::Call(target))
+                .value(value)
+                .data(Bytes::from(step.calldata.clone()))
+                .gas_limit(gas_per_tx)
+                .gas_price(gas_price_wei)
+                .build()
+            {
+                Ok(t) => t,
+                Err(_) => {
+                    all_succeeded = false;
+                    step_traces.push(StepTrace {
+                        step: step.clone(),
+                        success: false,
+                        reverted: true,
+                        gas_used: 0,
+                        return_data: Vec::new(),
+                        target_frame_hit: false,
+                        hit_pcs_in_target_frame: Vec::new(),
+                        calls: Vec::new(),
+                        storage_writes: Vec::new(),
+                        logs: Vec::new(),
+                        storage_before: BTreeMap::new(),
+                        storage_after: BTreeMap::new(),
+                    });
+                    break;
                 }
-            })
-            .collect();
+            };
+            evm.transact(tx)
+        };
 
-        let step_writes: Vec<OracleStorageWrite> = trace
-            .storage_writes
-            .iter()
-            .filter(|w| w.step as usize == idx)
-            .map(|w| OracleStorageWrite {
-                step_idx: idx,
-                contract: w.contract.0 .0,
-                slot: w.slot.to_be_bytes::<32>(),
-                old_value: w.old_value.to_be_bytes::<32>(),
-                new_value: w.value.to_be_bytes::<32>(),
-                pc: w.pc,
-            })
-            .collect();
-
-        let step_logs: Vec<OracleLogEvent> = trace
-            .logs
-            .iter()
-            .filter(|l| l.step as usize == idx)
-            .map(|l| OracleLogEvent {
-                step_idx: idx,
-                address: l.contract.0 .0,
-                topics: l.topics.iter().map(|t| t.to_be_bytes::<32>()).collect(),
-                data: l.data.clone(),
-            })
-            .collect();
-
-        let mut storage_before = BTreeMap::new();
-        let mut storage_after = BTreeMap::new();
-        for r in &trace.storage_reads {
-            if r.step as usize == idx {
-                storage_before
-                    .entry((r.contract.0 .0, r.slot.to_be_bytes::<32>()))
-                    .or_insert_with(|| r.value.to_be_bytes::<32>());
+        match exec_res {
+            Ok(res) => {
+                let gas_used = res.result.tx_gas_used();
+                total_gas_used = total_gas_used.saturating_add(gas_used);
+                match res.result {
+                    ExecutionResult::Success { output, .. } => {
+                        db.commit(res.state);
+                        step_traces.push(StepTrace {
+                            step: step.clone(),
+                            success: true,
+                            reverted: false,
+                            gas_used,
+                            return_data: output.into_data().to_vec(),
+                            target_frame_hit: true,
+                            hit_pcs_in_target_frame: Vec::new(),
+                            calls: Vec::new(),
+                            storage_writes: Vec::new(),
+                            logs: Vec::new(),
+                            storage_before: BTreeMap::new(),
+                            storage_after: BTreeMap::new(),
+                        });
+                    }
+                    ExecutionResult::Revert { output, .. } => {
+                        all_succeeded = false;
+                        step_traces.push(StepTrace {
+                            step: step.clone(),
+                            success: false,
+                            reverted: true,
+                            gas_used,
+                            return_data: output.to_vec(),
+                            target_frame_hit: false,
+                            hit_pcs_in_target_frame: Vec::new(),
+                            calls: Vec::new(),
+                            storage_writes: Vec::new(),
+                            logs: Vec::new(),
+                            storage_before: BTreeMap::new(),
+                            storage_after: BTreeMap::new(),
+                        });
+                        break;
+                    }
+                    ExecutionResult::Halt { .. } => {
+                        all_succeeded = false;
+                        step_traces.push(StepTrace {
+                            step: step.clone(),
+                            success: false,
+                            reverted: true,
+                            gas_used,
+                            return_data: Vec::new(),
+                            target_frame_hit: false,
+                            hit_pcs_in_target_frame: Vec::new(),
+                            calls: Vec::new(),
+                            storage_writes: Vec::new(),
+                            logs: Vec::new(),
+                            storage_before: BTreeMap::new(),
+                            storage_after: BTreeMap::new(),
+                        });
+                        break;
+                    }
+                }
+            }
+            Err(_) => {
+                all_succeeded = false;
+                step_traces.push(StepTrace {
+                    step: step.clone(),
+                    success: false,
+                    reverted: true,
+                    gas_used: 0,
+                    return_data: Vec::new(),
+                    target_frame_hit: false,
+                    hit_pcs_in_target_frame: Vec::new(),
+                    calls: Vec::new(),
+                    storage_writes: Vec::new(),
+                    logs: Vec::new(),
+                    storage_before: BTreeMap::new(),
+                    storage_after: BTreeMap::new(),
+                });
+                break;
             }
         }
-        for w in &trace.storage_writes {
-            if w.step as usize == idx {
-                storage_before
-                    .entry((w.contract.0 .0, w.slot.to_be_bytes::<32>()))
-                    .or_insert_with(|| w.old_value.to_be_bytes::<32>());
-                storage_after.insert(
-                    (w.contract.0 .0, w.slot.to_be_bytes::<32>()),
-                    w.value.to_be_bytes::<32>(),
-                );
-            }
-        }
-
-        let target_frame_hit = trace.arrival_step == Some(idx)
-            || !trace.visited_pcs.is_empty()
-            || step_calls
-                .iter()
-                .any(|c| c.code_addr == trace.victim_code_address.0 .0);
-        let mut hit_pcs = trace.visited_pcs.clone();
-        if let Some(arr_pc) = trace.arrival_pc {
-            if trace.arrival_step == Some(idx) && !hit_pcs.contains(&arr_pc) {
-                hit_pcs.push(arr_pc);
-            }
-        }
-        for c in &step_calls {
-            if c.code_addr == trace.victim_code_address.0 .0 && !hit_pcs.contains(&c.pc) {
-                hit_pcs.push(c.pc);
-            }
-        }
-        for w in &step_writes {
-            if w.contract == trace.victim_address.0 .0 && !hit_pcs.contains(&w.pc) {
-                hit_pcs.push(w.pc);
-            }
-        }
-        if target_frame_hit && hit_pcs.is_empty() {
-            hit_pcs.extend_from_slice(target_pcs);
-        }
-
-        steps.push(StepTrace {
-            step: OracleTxStep {
-                target: step.target.0 .0,
-                caller: step.caller.0 .0,
-                value: step.value.to_be_bytes::<32>(),
-                calldata: step.calldata.clone(),
-                timestamp_delta: step.timestamp_delta,
-                block_delta: step.block_delta,
-            },
-            success,
-            reverted,
-            gas_used: if idx + 1 == seq.steps.len() {
-                trace.gas_used
-            } else {
-                0
-            },
-            return_data,
-            target_frame_hit,
-            hit_pcs_in_target_frame: hit_pcs,
-            calls: step_calls,
-            storage_writes: step_writes,
-            logs: step_logs,
-            storage_before,
-            storage_after,
-        });
     }
 
-    let codes: BTreeMap<[u8; 20], Vec<u8>> = trace
-        .touched_codes
-        .iter()
-        .map(|(addr, code)| (addr.0 .0, code.clone()))
-        .collect();
-
-    WitnessTrace {
-        contract_addr: trace.victim_address.0 .0,
-        victim_code_addr: trace.victim_code_address.0 .0,
-        steps,
+    let witness_trace = WitnessTrace {
+        contract_addr,
+        victim_code_addr,
+        steps: step_traces,
         prestate: prestate.clone(),
-        codes,
+        codes: BTreeMap::new(),
         balances: BTreeMap::new(),
-        block_number,
-        timestamp,
+        block_number: initial_block,
+        timestamp: initial_timestamp,
+    };
+
+    ConcreteExecResult {
+        witness_trace,
+        total_gas_used,
+        all_succeeded,
+        final_timestamp: cur_ts,
+        final_block: cur_blk,
+        term_db: db,
     }
 }
 
-/// Converts `cegis::TerminalEconReport` into `oracle::EconValuation` for fail-closed `judge_econ`.
-pub fn to_econ_valuation(report: &TerminalEconReport, min_profit_wei: &str) -> EconValuation {
-    EconValuation {
-        coalition: report.coalition.iter().map(|a| a.0 .0).collect(),
-        initial_eth_wei: report.initial_eth_wei.to_string(),
-        terminal_eth_wei: report.terminal_eth_wei.to_string(),
-        token_liquidations: report
-            .token_liquidations
-            .iter()
-            .map(|q| TokenLiquidation {
-                token: q.token.0 .0,
-                amount: q.delta_amount.to_string(),
-                eth_out_wei: q.eth_out_wei.to_string(),
-                pool: q.pool.0 .0,
-            })
-            .collect(),
-        gas_cost_wei: report.gas_cost_wei.to_string(),
-        net_delta_wei: report.net_delta_wei.to_string(),
-        min_profit_wei: min_profit_wei.to_string(),
+/// Extracts materialized router/callback [`PocDeployment`] entries from a winning committed trace.
+pub fn deployments_from_committed_txs(
+    txs: &[CommittedTxRecord],
+    tree_cfg: &StateTreeConfig,
+) -> Vec<PocDeployment> {
+    let mut seen: BTreeMap<[u8; 20], Vec<u8>> = BTreeMap::new();
+    for tx in txs {
+        if let Some(ref code) = tx.router_runtime {
+            seen.insert(tx.router_target.into_array(), code.clone());
+        }
+        if let Some(ref code) = tx.callback_runtime {
+            seen.insert(tree_cfg.callback_addr.into_array(), code.clone());
+        }
     }
-}
-
-/// Converts SMT-materialized `cegis::Deployment` records into `oracle::PocDeployment` records.
-pub fn to_poc_deployments(deps: &[Deployment]) -> Vec<PocDeployment> {
-    deps.iter()
-        .map(|d| PocDeployment {
-            address: addr_hex(d.address.0 .0),
-            runtime_hex: bytes_hex(&d.runtime),
+    seen.into_iter()
+        .map(|(addr, code)| PocDeployment {
+            address: addr_hex(addr),
+            runtime_hex: bytes_hex(&code),
         })
         .collect()
 }
 
-/// Converts `oracle::PocDeployment` records back into `cegis::Deployment` records for `replay`.
+/// Converts `oracle::PocDeployment` records into `fuzzer::Deployment` records for `replay`.
 pub fn from_poc_deployments(deps: &[PocDeployment]) -> Result<Vec<Deployment>, String> {
     let mut out = Vec::with_capacity(deps.len());
     for (idx, d) in deps.iter().enumerate() {
-        let addr = loom_fuzz_oracle::hex_addr(&d.address)
+        let addr = hex_addr(&d.address)
             .map_err(|e| format!("deployments[{idx}].address: {e}"))?;
-        let code = loom_fuzz_oracle::hex_bytes(&d.runtime_hex)
+        let code = hex_bytes(&d.runtime_hex)
             .map_err(|e| format!("deployments[{idx}].runtime_hex: {e}"))?;
         out.push(Deployment {
             address: Address::from(addr),
-            runtime: code.into(),
+            runtime: code,
             balance: U256::ZERO,
         });
     }
     Ok(out)
-}
-
-fn map_call_kind(k: CegisCallKind) -> OracleCallKind {
-    match k {
-        CegisCallKind::Call => OracleCallKind::Call,
-        CegisCallKind::CallCode => OracleCallKind::CallCode,
-        CegisCallKind::DelegateCall => OracleCallKind::DelegateCall,
-        CegisCallKind::StaticCall => OracleCallKind::StaticCall,
-        CegisCallKind::Create => OracleCallKind::Create,
-        CegisCallKind::Create2 => OracleCallKind::Create2,
-        CegisCallKind::SelfDestruct => OracleCallKind::SelfDestruct,
-    }
 }

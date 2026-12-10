@@ -15,9 +15,8 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-use crate::family::Evidence;
 use crate::trace::{addr_hex, is_degenerate_address, WitnessTrace};
-use crate::verdict::Verdict;
+use crate::verdict::{Evidence, Verdict};
 
 /// One concrete terminal on-chain DEX liquidation converting an attacker-held ERC-20 token
 /// into native ETH/numeraire through a verified non-degenerate pool at terminal state `W_L`.
@@ -227,13 +226,13 @@ pub fn judge_econ(val: &EconValuation, trace: &WitnessTrace) -> Verdict {
     Verdict::Confirmed {
         evidence: Box::new(Evidence {
             trigger_step,
-            target_pc: 0,
             summary,
-            convicting_call: None,
-            convicting_write: None,
-            evaluated_target: None,
-            guards_verified: trace.steps.len(),
-            guards_skipped: 0,
+            primary_call: trace
+                .steps
+                .get(trigger_step)
+                .and_then(|s| s.calls.first())
+                .cloned(),
+            steps_verified: trace.steps.len(),
         }),
     }
 }
